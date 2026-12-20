@@ -49,7 +49,8 @@ def _bed_size(v):
     return m if m and all(float(g) > 0 for g in m.groups()) else None
 
 
-SETTINGS_ALLOWED = {"theme": {"auto", "light", "dark"},
+SETTINGS_ALLOWED = {"processing": {"auto", "gpu", "cpu"},
+                    "theme": {"auto", "light", "dark"},
                     "update_check": {"on", "off"},       # look for a newer version at start-up
                     "skip_version": update_check.parse_version,   # "don't remind me about 0.3.21"
                     "printer_bed": _bed_size}            # for the "fits my printer" check
@@ -357,7 +358,8 @@ def make_handler(app: App):
                     S.preview(lambda parts: setattr(app, "preview_parts", parts))
                     return self._json({"ok": True})
                 if p == "/api/export":
-                    S.export(data["folder"], data.get("title") or "3D model from CT scan", data.get("scale", 1.0))
+                    S.export(data["folder"], data.get("title") or "3D model from CT scan", data.get("scale", 1.0),
+                             fill_hollows=data.get("fill_hollows") is True)
                     return self._json({"ok": True})
                 if p == "/api/quit":
                     tlog.closed_normally()

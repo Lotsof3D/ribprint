@@ -38,6 +38,8 @@ syndrome, looking at a model of their own body.
 - Converter and segmentation tests: `python tests/test_phantom.py`
 - 3MF and browser-export tests (use Node.js when available): `python tests/test_threemf.py`
 - Desktop engine tests: `python tests/test_app.py`
+- NVIDIA graphics card option, with a stand-in for the card: `python tests/test_acceleration.py`
+  (add `--require-gpu` on a computer with an NVIDIA card to run it on the real one)
 - Run the app from source: `python -m ribprint.app` (add `--browser` to skip pywebview)
 - Command line: `python -m ribprint SCAN OUTPUT_FOLDER` (`--anonymize-to FOLDER` for a shareable copy)
 - Package: `pyinstaller packaging/ribprint.spec --noconfirm`. The packaged app is checked
@@ -53,6 +55,14 @@ syndrome, looking at a model of their own body.
   live `peek` view read-only, holding masks only through `weakref`.
 - **Changing segmentation defaults:** synthetic phantoms aren't enough. Compare full,
   uncropped runs on real scans locally (never committed) before changing thresholds.
+- **NVIDIA graphics card (`accelerate.py`, `filters.cu`, `filters.ptx`):** the card may only
+  make the search faster. Its two kernels (smoothing and growing) must give the CPU's
+  numbers bit for bit: doubles, SciPy's order of sums, no fused multiply-add (`--fmad=false`).
+  `Driver.verify` compares them with the CPU at the start of every search and any failure
+  sends the search to the CPU, worded as a slowdown, never as an error. Keep both. After
+  editing `filters.cu`, rebuild with `packaging/compile_filters.py` (it also writes
+  `packaging/filters.sha256`; the build recompiles and compares). No CUDA Python package:
+  the driver is called through `ctypes`, and only NVIDIA's own library is ever loaded.
 - **Vertebrae (`spine.py`):** joints are only drawn where a dark line between end plates
   is seen (`find_joints`); never invent one to make the spacing look regular. Where no
   disc shows, vertebrae stay joined and `_check_spacing` notes it. The spine is its own
@@ -62,6 +72,14 @@ syndrome, looking at a model of their own body.
   multi-color 3MF parts meet flush without shrinking.
 - **Quick preview (`app/session.py`):** `_halve` uses a majority vote but keeps thin
   parts and calcium, so ribs aren't fattened and thin walls don't vanish.
+- **One height range per build (`app/session.py`):** the height sliders stay live while a
+  preview or an export is built, so `preview()` and `export()` read `z_range` once and pass
+  it down. A click on an out-of-date 3D model still has to land on the slice clicked, and
+  `slices_kept` has to name the slices the files hold.
+- **Sealed hollows in the print files (`mesh.fill_sealed_hollows`):** the hollows still in
+  the surfaces, after the search's own recorded fixes, are what the scan showed. Filling
+  them is only ever a choice (off by default), only in the one-color file, and only by
+  removing walls proven to be sealed inside solid, so the outside never changes.
 - **Window icon (`app/__main__.py`):** `window_icon()` stays Linux-only. Passing a
   `.png` icon to pywebview on Windows kills the app with no error.
 

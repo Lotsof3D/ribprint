@@ -287,6 +287,22 @@ def run(report_path: str | None = None) -> int:
             httpd.shutdown()
     check("app's local server", server)
 
+    def nvidia_filters():
+        from pathlib import Path
+        from ribprint import accelerate
+        code = Path(accelerate.__file__).with_name("filters.ptx").read_bytes()
+        assert b".entry blur(" in code and b".entry grow(" in code and b"\r" not in code, "filters.ptx is damaged"
+        state, said = {}, []
+        with accelerate.search("auto", said.append, state):
+            pass
+        packed = f"kernels packed in ({len(code):,} bytes)"
+        if state.get("no_gpu"):
+            return packed + "; no NVIDIA card on this computer, so searches use the CPU"
+        if state.get("reason"):
+            return packed + f"; NVIDIA card not used ({state['reason']}), so searches use the CPU"
+        return packed + f"; {state['device']} gave the same numbers as the CPU"
+    check("NVIDIA graphics card option", nvidia_filters)
+
     def troubleshooting_log():
         from ribprint import tlog
         folder = tempfile.mkdtemp(prefix="ribprint-log-")

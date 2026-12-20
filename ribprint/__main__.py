@@ -36,6 +36,9 @@ def main():
                    help="don't look for metal implants (screws, plates, wires); metal then shows as bone")
     p.add_argument("--keep-shoulders", action="store_true",
                    help="keep the shoulder blades, collar bones and arm bones (left out by default)")
+    p.add_argument("--fill-hollows", action="store_true",
+                   help="save the one-color file (all_parts.stl) with its sealed hollows filled in solid; "
+                        "its outside stays the same, and the 3MF and the separate parts keep the hollows")
     p.add_argument("--title", default="3D model from CT scan", help="title shown in viewer.html")
     p.add_argument("--no-viewer", action="store_true", help="don't make viewer.html")
     a = p.parse_args()
@@ -75,7 +78,8 @@ def main():
     with tlog.step("converting (command line)"):
         pipeline.convert(a.scan, a.out, region=a.region, z_range_mm=a.z_range, settings=s,
                          seeds_vox=a.seed, scale=a.scale, smooth_iters=a.smooth,
-                         make_viewer=not a.no_viewer, viewer_title=a.title, log=log)
+                         make_viewer=not a.no_viewer, viewer_title=a.title, log=log,
+                         fill_hollows=a.fill_hollows)
 
 
 if __name__ == "__main__":

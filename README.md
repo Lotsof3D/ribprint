@@ -93,6 +93,17 @@ to look for in the slicer preview. `report.json` lists the same for each file
 (`pieces`, `hollows`, and a `volume_ml` with the hollows taken away), with the print's
 size.
 
+**Sealed hollows** are closed pockets inside the model that can't be seen from
+outside, mostly marrow space the automatic fixes weren't sure enough to fill. They
+are part of what the scan showed, so ribprint leaves them in. A slicer prints them
+as empty spaces, and a resin printer can trap liquid resin in them. If you'd rather
+have them solid, check **Fill sealed hollows in the one-color model** before you
+export (it is off unless you check it). `all_parts.stl` is then saved with those
+hollows filled in. Its outside stays exactly the same, triangle for triangle; a
+hollow with a loose piece inside it is left as found; and `print_model.3mf` and the
+separate part files keep their hollows. `report.json` (`hollows_filled`) and
+viewer.html say what was filled.
+
 ### Printing in color with the 3MF
 
 Open `print_model.3mf` in your slicer. It comes in as **one model made of four parts**:
@@ -220,9 +231,19 @@ above). There is nothing to install first. Then:
    the time so far, how long that step usually takes for a scan of that size, and a
    **Stop** button. Finding bone and cartilage is the slow step: usually 2 to 5
    minutes for a 2 mm chest scan, and 4 to 11 minutes for a thin-slice one (under
-   1 mm), longer on older or busy computers. It uses one processor core at a time,
-   so a faster graphics card doesn't help. If a step runs past its usual time, the
+   1 mm), longer on older or busy computers. If a step runs past its usual time, the
    box says so; it is still working.
+   **Processing** (above the sliders in step 1): most of the search runs on one
+   processor core, but two of its slow steps, smoothing the scan and growing a
+   margin around what was found, can run on an NVIDIA graphics card instead.
+   **Automatic** uses a card for the big steps when the computer has one, and **CPU
+   only** never does. The card only changes how long the search takes, never the
+   model: it does the same sums as the processor, and at the start of every search
+   ribprint tries it on a small made-up volume and leaves it alone if a single
+   number differs. If the card fails part-way, that step is done again on the
+   processor. Without an NVIDIA card (and on a Mac) everything runs as before. The
+   card needs to be an RTX 20, GTX 16 or newer with an up-to-date driver; older
+   ones are skipped. The app and `report.json` say what each search ran on.
    While bone and cartilage are being found, the top-down view steps up and down
    through the scan and colors in what has been found so far, so you can watch it.
    Those colors are only a preview: the finished result replaces them, and if the
@@ -235,6 +256,11 @@ above). There is nothing to install first. Then:
    brings back the slices and settings; **Full screen** above the small 3D view, or
    the **3D model** tab, goes back to the model. Click a spot on the model to see it
    on the slices: the app goes back to the **Scan** page with the crosshairs there.
+   That also works while the 3D model is out of date, for example after painting:
+   click the next rib on the old model to jump to it on the slices and keep
+   painting, and press **Update 3D preview** when you want the model to show your
+   changes. Until then the 3D view says it is out of date, and deleting in 3D waits
+   for the update.
 2. **Find bone and cartilage** again only if you want other settings: the sliders
    set how bright bone, cartilage and calcium must be. The shoulder blades, collar
    bones and arm bones are left out, so the model is the rib cage, spine and
@@ -333,6 +359,8 @@ Useful options:
 - `--calcium-hu 200`: calcium sensitivity. Lower finds fainter calcium but may mark plain cartilage
 - `--no-discs`, `--no-calcium`, `--no-metal`, `--no-viewer`
 - `--scale 0.5`: print at half size
+- `--fill-hollows`: save `all_parts.stl` with its sealed hollows filled in solid (its
+  outside stays the same; the 3MF and the separate parts keep the hollows)
 - `--title "..."`: title shown in the viewer
 - `--anonymize-to FOLDER`: write a copy of the scan with patient details removed, then stop
 
@@ -353,10 +381,19 @@ used anywhere.
 The best scan to use is a plain chest or chest-and-belly CT in the soft-tissue
 ("standard" or "body") series, with slices 2 mm thick or thinner.
 
+The NVIDIA graphics card option was compared with the processor on all of these scans
+and on the fake ones: the same model, voxel for voxel. That comparison ran the card's
+kernel code on a processor (a stand-in for the card), cut into small batches, and with
+the card made to fail part-way. On a real card, only an earlier form of this code has
+been run so far, by hand, on one model (an RTX 2060). That is one reason the app
+checks the card itself at the start of every search. On a computer with an NVIDIA card,
+`python tests/test_acceleration.py --require-gpu` runs the comparison on that card.
+
 ## How it works (no AI needed)
 
 ribprint uses plain rules, no AI model, so the download stays small, it runs on an
-ordinary computer with no graphics card, and every step can be checked.
+ordinary computer with no graphics card, and every step can be checked. (An NVIDIA
+graphics card, if there is one, can do two of the steps faster, with the same result.)
 
 CT brightness (Hounsfield units) tells tissues apart: bone is above about 200,
 cartilage and discs about 70 to 150, muscle about 40. ribprint smooths the scan to
@@ -491,6 +528,7 @@ themselves, and each part is given back the small volume the smoothing took.
 python tests/test_phantom.py
 python tests/test_threemf.py
 python tests/test_app.py
+python tests/test_acceleration.py
 ```
 
 Builds fake chest CTs and checks bone holes, cartilage, discs, calcium, watertight
@@ -508,13 +546,24 @@ and collar bones (joined to the breastbone, to each other and by a thin link to 
 rib) and contrast dye in a cartilage-bright bowel wall, all of which must be left out
 without losing any rib. No real patient data is in this repository.
 
+`test_acceleration.py` checks the NVIDIA graphics card option on any computer, with
+a stand-in for the card: batches, low graphics memory, the check against the
+processor at the start of a search, and going back to the processor when the card
+fails. `ribprint/filters.ptx` holds the two compiled kernels the card runs; their
+source is `ribprint/filters.cu`. Every build compiles that source again and compares
+the result with the shipped file byte for byte (`packaging/compile_filters.py
+--check`, which needs NVIDIA's compiler from `packaging/nvrtc.txt` but no graphics
+card). `tests/window_navigation.py` is run by hand on a desktop: it opens the real
+window and clicks through painting and jumping between ribs.
+
 ## How the downloads are made
 
 GitHub builds them automatically (`.github/workflows/build.yml`) on Windows, Mac and
 Linux with [PyInstaller](https://pyinstaller.org), which packs Python and every
 library into one file. Each download is then started once with `--self-test`: it
-converts a small fake scan, removes fake patient details and starts the app's local
-server, and the build fails if anything is missing. Every push to `main` builds all
+converts a small fake scan, removes fake patient details, starts the app's local
+server and checks that the graphics card kernels are packed in, and the build fails
+if anything is missing. Every push to `main` builds all
 three and puts them on the
 [latest build page](https://github.com/Lotsof3D/ribprint/releases/tag/latest-build)
 (replacing the previous ones), and a tag such as `v0.2.0` also publishes a release. The exact library versions are in

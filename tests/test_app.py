@@ -431,6 +431,287 @@ def test_update_check():
     assert 'id="updateNote"' in page and 'id="c_updates"' in page
 
 
+def _shells(mesh):
+    """Each closed shell of a surface: (signed volume, its triangles in sorted order)."""
+    out = []
+    for part in mesh.split(only_watertight=False, repair=False):
+        tri = np.asarray(part.triangles).reshape(-1, 9)
+        out.append((float(part.volume), tri[np.lexsort(tri.T[::-1])]))
+    return out
+
+
+def _outside(mesh):
+    """Every triangle that faces the outside of the model (the shells that aren't hollow walls)."""
+    tri = np.concatenate([t for volume, t in _shells(mesh) if volume > 0])
+    return tri[np.lexsort(tri.T[::-1])]
+
+
+def test_fill_sealed_hollows_is_a_choice():
+    """Sealed hollows are what the scan showed, so nothing fills them unless asked. Asked
+    (a check box, off by default), only the one-color file changes, and only by losing
+    its hollow walls: every triangle facing outside stays exactly where it was. A hollow
+    holding a loose piece is left alone, the separate parts and the 3MF are untouched,
+    and report.json, the page and viewer.html say what was filled."""
+    import urllib.request
+    import zipfile
+    from pathlib import Path
+    import trimesh
+    from ribprint import mesh, scan_io
+    from ribprint.app import server as srv
+    from ribprint.app.session import NO_EDIT
+
+    def session(a):
+        s = Session()
+        s.scan = scan_io.Scan(np.zeros(a.shape, np.float32), (1, 1, 1), (0, 0, 0))
+        s.auto, s.edits = a.copy(), np.full_like(a, NO_EDIT)
+        s.z_range, s.settings = (0, a.shape[0]), seg.Settings()
+        return s
+
+    def export(s, tmp, **kw):
+        s.export(tmp, **kw)
+        wait(s)
+        return Path(s.last_export_dir), s.last_report
+
+    def model_3mf(folder):
+        with zipfile.ZipFile(folder / "print_model.3mf") as z:
+            return {n: z.read(n) for n in z.namelist() if n.endswith(".model")}
+
+    a = np.zeros((60, 60, 80), np.uint8)
+    a[4:56, 4:56, 4:60] = 1
+    a[10:20, 10:20, 10:20] = 0       # a sealed hollow
+    a[28:50, 28:50, 28:54] = 0       # a second one ...
+    a[35:43, 35:43, 36:46] = 1       # ... with a loose piece of bone inside it
+    a[:, 14:24, 34:44] = 0           # a tunnel open to the outside: not a hollow
+    a[8:52, 8:52, 60:68] = 2         # cartilage against the bone
+    s = session(a)
+    with tempfile.TemporaryDirectory() as tmp:
+        plain_dir, plain = export(s, tmp)
+        assert "hollows_filled" not in plain and "hollows_filled" not in json.dumps(plain)
+        before = trimesh.load_mesh(plain_dir / "all_parts.stl")
+        assert mesh.shell_counts(before) == (2, 2) and plain["single_colour"]["hollows"] == 2
+        assert any("2 sealed hollow(s)" in w for w in plain["print_warnings"]), plain["print_warnings"]
+        assert "sealed hollow" not in (plain_dir / "viewer.html").read_text(encoding="utf-8").split("</script>")[-2][-3000:]
+
+        fill_dir, rep = export(s, tmp, fill_hollows=True)
+        info = rep["hollows_filled"]
+        assert (info["file"], info["filled"], info["left"]) == ("all_parts.stl", 1, 1), info
+        assert "Filled 1 sealed hollow inside all_parts.stl" in info["note"] and "outside is unchanged" in info["note"]
+        assert "1 more was left as found" in info["note"]
+        assert s.job["result"]["hollows_filled"] == info and info["note"] in s.job["log"]
+        after = trimesh.load_mesh(fill_dir / "all_parts.stl")
+        assert mesh.shell_counts(after) == (2, 1) and rep["single_colour"]["hollows"] == 1
+        assert after.is_volume and np.array_equal(before.bounds, after.bounds)
+        # the outside is the same triangle for triangle, tunnel and loose piece included
+        assert np.array_equal(_outside(before), _outside(after))
+        gone = sorted(v for v, _ in _shells(before) if v < 0)[-1]         # the smaller hollow
+        assert np.isclose(after.volume - before.volume, -gone, atol=0.01)
+        assert np.isclose(info["added_ml"], -gone / 1000, atol=0.006)
+        assert np.isclose(rep["single_colour"]["volume_ml"], after.volume / 1000, atol=0.06)
+        # the warning now counts what is left, and nothing else in the export changed
+        assert any("1 sealed hollow(s)" in w for w in rep["print_warnings"]), rep["print_warnings"]
+        parts = sorted(f.name for f in plain_dir.glob("*.stl") if f.name != "all_parts.stl")
+        assert {"bone.stl", "cartilage.stl"} <= set(parts), parts
+        for name in parts:
+            assert (fill_dir / name).read_bytes() == (plain_dir / name).read_bytes(), name
+        assert sorted(f.name for f in fill_dir.iterdir()) == sorted(f.name for f in plain_dir.iterdir())
+        assert model_3mf(fill_dir) == model_3mf(plain_dir)
+        assert rep["parts"] == plain["parts"] and rep["assembly_size_mm"] == plain["assembly_size_mm"]
+        assert "sealed hollow filled in, by choice" in (fill_dir / "viewer.html").read_text(encoding="utf-8")
+        assert np.array_equal(a, s.auto) and (s.edits == NO_EDIT).all()   # the model itself is never touched
+
+        # a model of one part has no one-color file: asked, a filled copy is saved as one, and the part stays as found
+        b = np.zeros_like(a)
+        b[4:56, 4:56, 4:60] = 2                                           # cartilage only
+        b[10:20, 10:20, 10:20] = 0
+        s1 = session(b)
+        one_dir, one = export(s1, tmp)
+        assert list(one["parts"]) == ["cartilage"] and "single_colour" not in one
+        assert not (one_dir / "all_parts.stl").exists()
+        both_dir, both = export(s1, tmp, fill_hollows=True)
+        assert both["hollows_filled"]["file"] == "all_parts.stl" and both["hollows_filled"]["filled"] == 1
+        assert (both_dir / "cartilage.stl").read_bytes() == (one_dir / "cartilage.stl").read_bytes()
+        whole, part = trimesh.load_mesh(both_dir / "all_parts.stl"), trimesh.load_mesh(both_dir / "cartilage.stl")
+        assert mesh.shell_counts(part) == (1, 1) and mesh.shell_counts(whole) == (1, 0)
+        assert np.array_equal(_outside(part), _outside(whole))
+        b[10:20, 10:20, 10:20] = 2                                        # nothing sealed inside it now
+        none_dir, none = export(session(b), tmp, fill_hollows=True)
+        assert not (none_dir / "all_parts.stl").exists()
+        assert none["hollows_filled"]["note"] == "cartilage.stl has no sealed hollows to fill.", none["hollows_filled"]
+
+        # from the page: only a real "checked" turns it on, and the check box starts unchecked
+        app = srv.App()
+        app.session = s
+        httpd, url = srv.start(app, 0)
+        try:
+            def post(path, body):
+                req = urllib.request.Request(url.split("/?")[0] + path, data=json.dumps(body).encode(),
+                                             headers={"X-Ribprint-Key": app.token, "Content-Type": "application/json"})
+                return json.loads(urllib.request.urlopen(req, timeout=30).read())
+            for sent, want in (({}, False), ({"fill_hollows": "true"}, False), ({"fill_hollows": 1}, False),
+                               ({"fill_hollows": False}, False), ({"fill_hollows": True}, True)):
+                post("/api/export", {"folder": tmp, **sent})
+                wait(s)
+                assert ("hollows_filled" in s.last_report) is want, sent
+        finally:
+            httpd.shutdown()
+    page = (srv.WEB / "app.html").read_text(encoding="utf-8")
+    js = (srv.WEB / "app.js").read_text(encoding="utf-8")
+    assert '<input type="checkbox" id="fillHollows">' in page          # no "checked"
+    assert 'fill_hollows: $("#fillHollows").checked' in js and "res.hollows_filled.note" in js
+    assert "fdm" not in (page + js).lower()
+
+    # the test behind "sealed in solid": a wall is only a hollow's when solid is all round it
+    box, hole = trimesh.creation.box((20, 20, 20)), trimesh.creation.box((4, 4, 4))
+    hole.invert()
+    both = trimesh.util.concatenate([box, hole])
+    shell = trimesh.graph.connected_component_labels(both.face_adjacency, node_count=len(both.faces))
+    v, f = np.asarray(both.vertices), np.asarray(both.faces)
+    inner = int(shell[-1])
+    count = mesh._wraps(np.array([[0.3, 0.7, 0.0], [0.3, 0.7, 5.0], [0.3, 0.7, 50.0], [0.0, 0.0, 0.0]]),
+                        [inner, inner, inner, inner], v, f, shell)
+    # in the hollow, in the solid above it, above the model, and under an edge (can't be counted)
+    assert count.tolist() == [1, 1, 0, -99], count
+    assert mesh._wraps(np.array([[0.3, 0.7, 0.0]]), [-1], v, f, shell).tolist() == [0]    # its own wall counted: open
+    filled, info = mesh.fill_sealed_hollows(both)
+    assert info["filled"] == 1 and len(filled.faces) == len(box.faces)
+    # an inside-out shell out in the open is not a hollow, even inside a ring's box: left alone
+    ring, ball = trimesh.creation.annulus(r_min=20, r_max=30, height=10), trimesh.creation.icosphere(radius=4)
+    ball.invert()
+    odd = trimesh.util.concatenate([ring, ball])
+    same, info = mesh.fill_sealed_hollows(odd)
+    assert same is odd and info["filled"] == 0 and info["left"] == 1, info
+    # a surface that isn't cleanly closed is not touched at all
+    torn = box.copy()
+    torn.update_faces(np.arange(len(torn.faces)) > 0)
+    same, info = mesh.fill_sealed_hollows(torn)
+    assert same is torn and info["skipped"] and "left exactly as it is" in mesh.hollows_note(info)
+
+
+def test_height_change_while_building_is_not_mixed_in():
+    """The height sliders stay live while the 3D preview or the print files are built.
+    What is being built is of the slices it started with, all through: a click on that
+    preview (shown as out of date) must land on the slice that was clicked, and
+    report.json must name the slices the files really hold."""
+    import base64
+    import gzip
+    import struct
+    from ribprint import mesh as meshlib, scan_io
+    from ribprint.app.session import NO_EDIT
+    s = Session()
+    a = np.zeros((60, 40, 40), np.uint8)
+    a[:, 10:30, 10:16] = 1                      # a bar of bone through every slice
+    a[:, 10:30, 16:22] = 2                      # cartilage beside it
+    s.scan = scan_io.Scan(np.zeros(a.shape, np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+    s.auto, s.edits = a.copy(), np.full_like(a, NO_EDIT)
+    s.z_range, s.settings = (20, 50), seg.Settings()
+    real = meshlib.tissue_meshes
+
+    def sliders_move(*args, **kw):              # while the surfaces are being made
+        out = real(*args, **kw)
+        s.set_range(30, 60)
+        return out
+    meshlib.tissue_meshes = sliders_move
+    try:
+        got = []
+        s.preview(got.append)
+        wait(s)
+    finally:
+        meshlib.tissue_meshes = real
+    assert s.z_range == (30, 60) and not s.preview_current()        # shown as out of date
+    off = s.preview_info["slice_map"]["offset_zyx"]
+    shift = s.preview_info["slice_map"]["shift_xyz"]
+    assert off[0] == 20, off                    # the map is of the slices the surfaces were cut from
+    raw = gzip.decompress(base64.b64decode(next(p for p in got[0] if p["name"] == "bone")["data"]))
+    top_mm = struct.unpack("<II6f", raw[:32])[7]                    # the top of the bone as drawn
+    top_slice = off[0] + (top_mm - shift[2]) / 1.0                  # as the page works out a click
+    assert abs(top_slice - 49.5) < 1.0, top_slice                   # slice 49, not 59
+
+    real_print = meshlib.print_meshes
+
+    def sliders_move_again(*args, **kw):
+        out = real_print(*args, **kw)
+        s.set_range(22, 40)
+        return out
+    meshlib.print_meshes = sliders_move_again
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            s.export(tmp)
+            wait(s)
+    finally:
+        meshlib.print_meshes = real_print
+    assert s.z_range == (22, 40)
+    assert s.last_report["slices_kept"] == [30, 60], s.last_report["slices_kept"]
+    assert abs(s.last_report["assembly_size_mm"][2] - 30) < 1.0     # 30 slices of 1 mm are in the files
+
+
+def test_search_record_is_of_the_search_behind_the_model():
+    """report.json and the page say what the tissue search ran on. That record is of the
+    search the model came from: a later search that is stopped or fails must not replace
+    it, and opening another scan clears it."""
+    from ribprint import scan_io
+    from ribprint.app import selftest
+    from ribprint.app.session import Stopped
+    s = Session()
+    s.scan = scan_io.Scan(np.zeros((8, 8, 8), np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+    seen = []
+
+    def search(outcome):
+        def fake(scan, st, peek):               # stands in for the search itself
+            seen.append(s.status()["compute"])
+            if outcome:
+                raise outcome
+        s._find = fake
+    assert s.status()["compute"] == {}
+    search(None)
+    s.find_tissues({"processing": "cpu"})
+    wait(s)
+    first = dict(s.compute)
+    assert first["mode"] == "cpu" and first["backend"] == "CPU" and first["blur"] == first["grow"] == 0
+    assert s.status()["compute"] == first and seen[-1]["mode"] == "cpu"
+    for outcome in (Stopped(), RuntimeError("no")):
+        search(outcome)
+        s.find_tissues({"processing": "auto"})
+        while s.job["busy"]:
+            time.sleep(0.02)
+        assert seen[-1]["mode"] == "auto"                           # the progress box followed the running search
+        assert s.compute == first and s.status()["compute"] == first, s.compute
+    search(None)
+    s.find_tissues({"processing": "nonsense"})                      # an unknown choice is the automatic one
+    wait(s)
+    assert s.compute["mode"] == "auto"
+    del s._find
+    with tempfile.TemporaryDirectory() as tmp:
+        selftest.write_dicom(selftest.fake_chest(), tmp)
+        s.open(tmp)
+        wait(s)
+    assert s.compute == {} and s.status()["compute"] == {}
+
+
+def test_slab_masks_match_whole_volume():
+    from ribprint.app.session import _material_masks, NO_EDIT
+    from ribprint.mesh import _padded_float
+    # Odd axes and multiple slabs, including a cropped start and thin features.
+    auto = np.zeros((39, 513, 515), np.uint8)
+    auto[:, 40:90, 40:100] = 1
+    auto[16:19, 30:60, 90:190] = 2
+    auto[:, 220, 5:310] = 3
+    auto[17, 12, 35] = 4
+    edits = np.full_like(auto, NO_EDIT)
+    edits[16:20, 50, 50] = 0
+    edits[33, 90, 101] = 5
+    auto, edits = auto[1:-1], edits[1:-1]
+    merged = np.where(edits != NO_EDIT, edits, auto)
+    for factor in (1, 2):
+        lab = merged if factor == 1 else _halve(merged)
+        masks = _material_masks(auto, edits, factor)
+        assert np.array_equal(masks["bone"], lab == 1)
+        assert np.array_equal(masks["cartilage"], (lab == 2) | (lab == 3))
+        assert np.array_equal(masks["calcium"], lab == 4)
+        assert np.array_equal(masks["metal"], lab == 5)
+        sub = masks["bone"][:, ::2, 1::2]
+        assert np.array_equal(_padded_float(sub), np.pad(sub.astype(np.float32), 1))
+
+
 def test_preview_keeps_true_thickness():
     """The quick preview halves big scans. Ribs must keep their real thickness there
     (filling a coarse voxel when any fine voxel was bone made them ~1.3 mm fatter),
@@ -498,7 +779,7 @@ def test_empty_preview_says_so():
         time.sleep(0.05)
     assert "Nothing left to show in 3D" in (s.job["error"] or ""), s.job
     assert got == [[]] and s.preview_info == {}
-    assert s._face_pieces({}, {}, object()) is None
+    assert s._face_pieces({}, {}, object(), s.z_range) is None
     # exporting nothing fails plainly, before any folder is made
     with tempfile.TemporaryDirectory() as tmp:
         s.export(tmp)
@@ -596,7 +877,7 @@ def test_gap_marks_show_but_never_print():
     wait(s)
     off, shift = s._screen
     mid = ((np.array([20, 20, 23.0]) - off) * 1.0)[::-1] + shift
-    marks = s._gap_marks()
+    marks = s._gap_marks(s.z_range)
     assert np.abs(marks["joins"].bounds.mean(0) - mid).max() < 0.5      # drawn at the gap
     with tempfile.TemporaryDirectory() as tmp:
         s.export(tmp, "marks test", scale=0.5)
@@ -1224,10 +1505,10 @@ def test_fix_sliders():
     # gap marks: bone joins turned down show as gaps, as in the model as found
     s.preview(lambda parts: None); wait(s)
     s.set_fix_keep({"bridged": 0})
-    marks = s._gap_marks()
+    marks = s._gap_marks(s.z_range)
     assert "bone_gaps" in marks and "bone_joins" not in marks, marks.keys()
     s.set_fix_keep(None)
-    marks = s._gap_marks()
+    marks = s._gap_marks(s.z_range)
     assert "bone_joins" in marks and "bone_gaps" not in marks, marks.keys()
 
     # allowed while the 3D preview is built (it then shows as out of date), never during other steps
@@ -1431,6 +1712,10 @@ if __name__ == "__main__":
     test_theme_setting_is_remembered()
     test_update_check()
     test_print_service_link_and_reveal_folder()
+    test_fill_sealed_hollows_is_a_choice()
+    test_height_change_while_building_is_not_mixed_in()
+    test_search_record_is_of_the_search_behind_the_model()
+    test_slab_masks_match_whole_volume()
     test_preview_keeps_true_thickness()
     print(f"App test passed ({time.time() - t:.0f}s)")
 

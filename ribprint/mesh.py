@@ -10,6 +10,13 @@ from scipy import sparse
 from skimage import measure
 
 
+def _padded_float(mask):
+    """Cast directly into the padded output to avoid a second float volume."""
+    out = np.zeros(tuple(n + 2 for n in mask.shape), np.float32)
+    out[1:-1, 1:-1, 1:-1] = mask
+    return out
+
+
 def mask_to_mesh(mask: np.ndarray, spacing, smooth_iters: int = 15,
                  min_piece_ml: float = 0.1, origin_mm=(0.0, 0.0, 0.0)) -> trimesh.Trimesh | None:
     """Marching cubes on a 0/1 mask (padded so every surface closes), then
@@ -18,8 +25,8 @@ def mask_to_mesh(mask: np.ndarray, spacing, smooth_iters: int = 15,
     joined_meshes so they meet flush."""
     if not mask.any():
         return None
-    m = np.pad(mask.astype(np.float32), 1)
-    verts, faces, _n, _v = measure.marching_cubes(m, level=0.5, spacing=tuple(spacing))
+    verts, faces, _n, _v = measure.marching_cubes(_padded_float(mask), level=0.5, spacing=tuple(spacing))
+    del _n, _v
     verts -= np.array(spacing)            # undo the padding offset
     verts = verts[:, ::-1] + np.array(origin_mm)   # (z,y,x) -> (x,y,z)
     mesh = trimesh.Trimesh(verts, faces[:, ::-1], process=True)
@@ -59,7 +66,8 @@ def _surface_in_voxels(mask: np.ndarray, min_piece_vox: float = 0.0):
         nz = np.flatnonzero(mask.any(axis=tuple(a for a in range(3) if a != ax)))
         box.append((int(nz[0]), int(nz[-1]) + 1))
     sub = mask[box[0][0]:box[0][1], box[1][0]:box[1][1], box[2][0]:box[2][1]]
-    verts, faces, _n, _v = measure.marching_cubes(np.pad(sub.astype(np.float32), 1), level=0.5)
+    verts, faces, _n, _v = measure.marching_cubes(_padded_float(sub), level=0.5)
+    del _n, _v
     verts += np.array([b[0] for b in box], float) - 1.0
     mesh = trimesh.Trimesh(verts, faces, process=False)
     parts = mesh.split(only_watertight=False, repair=False)    # keep each shell's winding (see face_outward)
@@ -366,6 +374,167 @@ def print_warnings(report):
                         "from outside. A slicer prints them as empty spaces (resin printers can trap liquid "
                         "resin in them).")
     return warnings
+
+
+def _inside(point, tri) -> bool:
+    """Is `point` inside the closed shell of triangles `tri`? From the point, a shell
+    around it fills the whole view (a solid angle of 4 pi); one beside it fills none."""
+    a, b, c = (tri[:, k] - point for k in range(3))
+    la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
+    num = np.einsum("ij,ij->i", a, np.cross(b, c))
+    den = (la * lb * lc + np.einsum("ij,ij->i", a, b) * lc + np.einsum("ij,ij->i", b, c) * la
+           + np.einsum("ij,ij->i", c, a) * lb)
+    return bool(abs(np.arctan2(num, den).sum()) > np.pi)      # half the solid angle: 2 pi inside, 0 outside
+
+
+def _wraps(points, own, vertices, faces, shell, step=1 << 19):
+    """For each point, on the wall of shell own[i]: how many times the other shells wrap
+    around it. 1 means solid all round (the wall is of a hollow sealed in solid), 0 means
+    open space. Counted along the line straight up from the point: +1 where it leaves a
+    surface, -1 where it enters one. -99 for a line that runs along an edge or through a
+    corner, where the count can't be trusted."""
+    count = np.zeros(len(points), np.int64)
+    for s in range(0, len(faces), step):          # a part of the surface at a time, to save memory
+        tri = vertices[faces[s:s + step]]
+        x, y = tri[:, :, 0], tri[:, :, 1]
+        xlo, xhi, of = x.min(axis=1), x.max(axis=1), shell[s:s + step]
+        for i, (px, py, pz) in enumerate(points):
+            if count[i] == -99:
+                continue
+            near = np.flatnonzero((xlo <= px) & (xhi >= px))
+            near = near[(of[near] != own[i]) & (y[near].min(axis=1) <= py) & (y[near].max(axis=1) >= py)]
+            if not len(near):
+                continue
+            a, b, c = (tri[near, k] for k in range(3))
+            # which side of each edge the point is on, seen from above
+            side = np.stack([(q[:, 0] - p[:, 0]) * (py - p[:, 1]) - (q[:, 1] - p[:, 1]) * (px - p[:, 0])
+                             for p, q in ((a, b), (b, c), (c, a))], axis=1)
+            up, down = (side > 0).all(axis=1), (side < 0).all(axis=1)
+            if (((side >= 0).all(axis=1) | (side <= 0).all(axis=1)) & ~(up | down)).any():
+                count[i] = -99
+                continue
+            hit = np.flatnonzero(up | down)
+            z = ((side[hit, 1] * a[hit, 2] + side[hit, 2] * b[hit, 2] + side[hit, 0] * c[hit, 2])
+                 / side[hit].sum(axis=1))
+            if (z == pz).any():
+                count[i] = -99
+                continue
+            above = hit[z > pz]
+            count[i] += int(up[above].sum()) - int(down[above].sum())
+    return count
+
+
+def fill_sealed_hollows(mesh):
+    """The surface without its sealed hollows, and what was done: (mesh, info).
+
+    A sealed hollow is a closed inner wall: a pocket inside the solid (mostly marrow
+    space) that can't be seen from outside. Only such walls are taken away, so the
+    outside of the model stays the same triangle for triangle; what was a hollow simply
+    prints solid. Left exactly as found: a hollow with a loose piece inside it (without
+    the wall that piece would be buried in solid), any wall that isn't surely sealed
+    inside solid, and a surface that isn't cleanly closed (nothing is touched then).
+
+    Only ever done when asked for (a check box in the app, --fill-hollows on the command
+    line): the hollows are what the scan showed, and nothing is taken out by default."""
+    info = {"filled": 0, "left": 0, "added_ml": 0.0}
+    if mesh is None or not len(mesh.faces) or not mesh.is_volume:
+        info["skipped"] = True
+        return mesh, info
+    faces, vertices = np.asarray(mesh.faces), np.asarray(mesh.vertices, float)
+    shell = trimesh.graph.connected_component_labels(mesh.face_adjacency, node_count=len(faces))
+    n = int(shell.max()) + 1
+    # each shell's volume, minus for a wall wound to face into a hollow (see face_outward)
+    volume = np.zeros(n)
+    for s in range(0, len(faces), 1 << 19):
+        tri = vertices[faces[s:s + (1 << 19)]]
+        volume += np.bincount(shell[s:s + (1 << 19)], minlength=n,
+                              weights=np.einsum("ij,ij->i", tri[:, 0], np.cross(tri[:, 1], tri[:, 2])))
+    del tri
+    volume /= 6.0
+    hollow = np.flatnonzero(volume < 0)
+    if not len(hollow):
+        return mesh, info
+    of_vertex = np.full(len(vertices), n, np.int64)       # n: a vertex no triangle uses
+    of_vertex[faces] = shell[:, None]
+    order = np.argsort(of_vertex, kind="stable")
+    starts = np.searchsorted(of_vertex[order], np.arange(n + 1))
+    used = vertices[order[:starts[n]]]                    # each shell's vertices side by side
+    lo, hi = np.minimum.reduceat(used, starts[:n]), np.maximum.reduceat(used, starts[:n])
+    del of_vertex, order, used
+    by_shell = np.argsort(shell, kind="stable")           # each shell's triangles side by side
+    cut = np.searchsorted(shell[by_shell], np.arange(n + 1))
+    # sealed inside solid: a point on the hollow's wall has solid all round it once that wall is
+    # left out. A line that grazes an edge can't be counted, so another point of the wall is tried.
+    sealed = np.full(len(hollow), -99)
+    for nth in range(3):
+        todo = np.flatnonzero(sealed == -99)
+        if not len(todo):
+            break
+        at = np.array([by_shell[cut[i] + nth * (cut[i + 1] - cut[i]) // 3] for i in hollow[todo]])
+        sealed[todo] = _wraps(vertices[faces[at]].mean(axis=1), hollow[todo], vertices, faces, shell)
+    solid = volume > 0
+    fill = []
+    for i, around in zip(hollow, sealed):
+        if around != 1:
+            continue
+        # a loose piece in the hollow: its box is inside the hollow's box, and so is any point of it
+        near = np.flatnonzero(solid & (lo >= lo[i]).all(axis=1) & (hi <= hi[i]).all(axis=1))
+        wall = vertices[faces[by_shell[cut[i]:cut[i + 1]]]] if len(near) else None
+        if not any(_inside(vertices[faces[by_shell[cut[j]], 0]], wall) for j in near):
+            fill.append(i)
+    del by_shell
+    info["left"] = len(hollow) - len(fill)
+    if not fill:
+        return mesh, info
+    keep = ~np.isin(shell, fill)
+    out = trimesh.Trimesh(vertices, faces[keep], process=False)
+    out.remove_unreferenced_vertices()
+    if not (out.is_volume and np.array_equal(out.bounds, mesh.bounds)):
+        info.update(left=len(hollow), skipped=True)
+        return mesh, info
+    info.update(filled=len(fill), added_ml=round(float(-volume[fill].sum()) / 1000.0, 2))
+    return out, info
+
+
+def fill_one_color(placed, single):
+    """For an export with "fill sealed hollows" chosen: the one-color surface to save
+    (filled where that could be done) and what was done, for report.json and the page.
+    The separate parts in `placed`, and so the 3MF, are never changed. A model of one
+    part has no one-color file of its own: a filled copy of that part is saved as one,
+    when there was anything to fill."""
+    name = "all_parts.stl"
+    if single is not None:
+        single, info = fill_sealed_hollows(single)
+    else:
+        part = next(iter(placed))
+        whole, info = fill_sealed_hollows(placed[part])
+        if info["filled"]:
+            single = whole
+        else:
+            name = part + ".stl"
+    return single, {"file": name, **info, "note": hollows_note(info, name)}
+
+
+def filled_viewer_note(info) -> str:
+    """For viewer.html, whose one-color download is then the filled surface too."""
+    if not info or not info["filled"]:
+        return ""
+    return (f" The one-color model was saved with {info['filled']} sealed hollow{'' if info['filled'] == 1 else 's'} "
+            "filled in, by choice: its outside is unchanged, and the separate parts keep their hollows.")
+
+
+def hollows_note(info, name="all_parts.stl"):
+    """What fill_sealed_hollows did, in plain words, for the log, the page and report.json."""
+    if info.get("skipped"):
+        return f"No sealed hollows were filled: {name} isn't a clean closed surface, so it was left exactly as it is."
+    n, left = info["filled"], info["left"]
+    why = "filling could bury a loose piece inside, or the hollow isn't surely sealed in solid"
+    if not n:
+        return (f"No sealed hollows were filled in {name}: {left} {'was' if left == 1 else 'were'} left as found "
+                f"({why})." if left else f"{name} has no sealed hollows to fill.")
+    return (f"Filled {n} sealed hollow{'' if n == 1 else 's'} inside {name} ({info['added_ml']} ml of extra solid). "
+            "Its outside is unchanged. The 3MF and the separate parts keep their hollows."
+            + (f" {left} more {'was' if left == 1 else 'were'} left as found ({why})." if left else ""))
 
 
 def save_stls(placed, single, out_dir, report, log):

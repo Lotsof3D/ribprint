@@ -35,11 +35,13 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
             z_range_mm: tuple | None = None, settings: seg.Settings | None = None,
             seeds_vox: list | None = None,
             scale: float = 1.0, smooth_iters: int = 15, make_viewer: bool = True,
-            viewer_title: str = "3D model from CT scan", log=print) -> dict:
+            viewer_title: str = "3D model from CT scan", log=print, fill_hollows: bool = False) -> dict:
     """region: 'chest' (the rib cage height, with the spine beside it: the whole scan for
     a chest CT, just the chest on a whole-body scan), 'whole' (everything scanned) or
     'lower-ribs' (a height band around ribs 8-12, with the spine at that height).
-    z_range_mm: (bottom, top) in mm from the first slice, overrides the region."""
+    z_range_mm: (bottom, top) in mm from the first slice, overrides the region.
+    fill_hollows: save the one-color file with its sealed hollows filled in (off unless
+    asked for; the separate parts and the 3MF keep them: see mesh.fill_one_color)."""
     settings = settings or seg.Settings()
     scan = scan_io.load_scan(scan_path)
     log(f"Loaded {scan.modality} scan: {scan.hu.shape[0]} slices, {scan.shape_mm} mm")
@@ -89,6 +91,9 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         {"bone": masks.pop("bone"), "cartilage": soft, "calcium": masks.pop("calcium"), "metal": masks.pop("metal")},
         spacing, scale, smooth_iters, progress=log)
     del soft
+    filled = None
+    if fill_hollows:
+        single, filled = meshlib.fill_one_color(placed, single)
 
     os.makedirs(out_dir, exist_ok=True)
     report = {
@@ -125,6 +130,9 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
     if metal_info.get("pieces"):
         log(f"Metal pieces found: {metal_info['pieces']} ({metal_info['ml']:.2f} ml)  -> metal.stl")
     meshlib.save_stls(placed, single, out_dir, report, log)
+    if filled is not None:      # asked for, and said in the report: what was filled, and in which file
+        report["hollows_filled"] = filled
+        log(filled["note"])
     from . import threemf
     if threemf.usable(placed):
         report["print_3mf"] = {"file": "print_model.3mf",
@@ -136,6 +144,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         note = viewer.colors_note(n_discs, n_calc, "metal" in placed)
         if report["spine_notes"]:
             note += " On the spine, worth a look: " + " ".join(report["spine_notes"])
+        note += meshlib.filled_viewer_note(filled)
         report["viewer_faces"] = viewer.build_viewer(placed, os.path.join(out_dir, "viewer.html"),
                                                      title=viewer_title, note=note, single=single)
         log("Saved viewer.html: open it in any browser to turn the model around")

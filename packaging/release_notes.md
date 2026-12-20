@@ -1,4 +1,18 @@
-### New in this version (since 0.3.25)
+### New in this version (since 0.3.26)
+
+**Fixed: after painting, the 3D model had to be rebuilt before you could click to the next spot.** A click on the 3D model takes you to that spot on the slices. That now also works while the model is out of date, so you can paint one rib, click the next rib on the model and keep painting, and press **Update 3D preview** when you want the model to show your changes. Until then the 3D view says it is out of date, and deleting in 3D waits for the update. If the spot you click has since been left out with the height sliders, the app says so instead of jumping somewhere else.
+
+**New: an NVIDIA graphics card can speed up the search.** Two slow steps of finding bone and cartilage, smoothing the scan and growing a margin around what was found, can run on an NVIDIA card. Under **Processing** in step 1, **Automatic** uses a card for the big steps when the computer has one, and **CPU only** never does. Only the speed changes, never the model: the card does the same sums as the processor, and at the start of every search ribprint tries it on a small made-up volume and leaves it alone if a single number differs. If the card fails part-way, that step is done again on the processor. Without an NVIDIA card, and on a Mac, everything runs as before. The card needs to be an RTX 20, GTX 16 or newer with an up-to-date driver. The app and report.json (`processing`) say what each search ran on.
+
+**New: fill the sealed hollows in the one-color model, if you want to.** Sealed hollows are closed pockets inside the model, mostly marrow space, that can't be seen from outside. They are part of what the scan showed, so they stay in unless you check **Fill sealed hollows in the one-color model** above **Export print files** (it is unchecked every time the app starts). all_parts.stl, and the one-color download in viewer.html, are then saved with those hollows filled in solid, which suits printers that can trap liquid resin in them. The outside of the model stays exactly the same, a hollow with a loose piece inside it is left as found, and print_model.3mf and the separate part files keep their hollows. report.json (`hollows_filled`) says how many were filled and how much solid that added. On a 0.8 mm test scan that was 17 hollows and 6 ml in a 1,467 ml model. From the command line: `--fill-hollows`.
+
+**Fixed: moving the height sliders while the print files were being saved** could make report.json name the new height range instead of the one in the files. Each 3D model and each export is now made from the height range it started with, all the way through.
+
+**Less memory for the 3D model and the print files.** Making the surfaces needs less memory at its peak (on a 455-slice test volume, the step that prepares the quick 3D preview went from about 430 MB to about 80 MB).
+
+**Changed: opening a folder with many files** shows a box that counts the time while ribprint looks for the best series, then says how many series it found and how many slices the chosen one has.
+
+### Earlier changes (0.3.26)
 
 **Changed: consistent spelling and wording throughout.** The app, the 3D viewer, the README and these notes now say color, gray, center and millimeters, and checkboxes are "checked" or "unchecked". The print service page is described as printing your model and shipping it to you. Nothing about the model or the print files changes, and report.json keeps the same field names.
 

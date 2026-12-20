@@ -27,6 +27,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 from .. import mesh as meshlib
+from .. import accelerate
 from .. import pieces as pieceslib, scan_io, segment as seg, threemf, tlog, viewer
 
 NAMES = {0: "nothing", 1: "bone", 2: "cartilage", 3: "disc", 4: "calcium", 5: "metal"}
@@ -55,8 +56,9 @@ BIG_PIECE_ML = {"spine": 0.0, "vertebra": 60.0, "bone": 60.0, "cartilage": 40.0,
 # computer). Timed on real scans: the bone search runs at about 2.5 s per million
 # voxels on a 4-core computer (a 512 x 512 scan of 455 slices took about 4.5 minutes)
 # and grows in step with the scan's size. It runs on one core at a time, so more
-# cores or a graphics card don't speed it up; older or busy laptops take up to about
-# twice as long. Shown in the app so a long step isn't mistaken for a frozen one.
+# cores don't speed it up; older or busy laptops take up to about twice as long. An
+# NVIDIA card can take over two of its steps (accelerate.py); these times don't count
+# on one. Shown in the app so a long step isn't mistaken for a frozen one.
 SECONDS_PER_MVOX = {"finding tissues": (2.0, 5.5), "building the 3D preview": (0.15, 0.6),
                     "exporting": (0.6, 2.4)}    # with the one-color all_parts.stl made as its own surface
 
@@ -71,6 +73,8 @@ class Stopped(Exception):
 
 class Session:
     def __init__(self):
+        self.compute = {}         # what the search behind the model ran on (CPU, or an NVIDIA card's filters)
+        self._compute_live = None    # the same for a search still running, for the progress box only
         self.lock = threading.RLock()
         self.scan = None
         self.folder = ""
@@ -245,6 +249,10 @@ class Session:
 
     def status(self):
         j = dict(self.job)
+        live = self._compute_live
+        j["compute"] = dict(self.compute if live is None else live)
+        if j["busy"]:
+            j["ram_mb"] = tlog.memory().get("in_use_mb")
         j["log"] = j["log"][-30:]
         j["elapsed"] = round((time.time() if j["busy"] else j["done_at"]) - j["started"], 1)
         j["has_scan"] = self.scan is not None
@@ -268,6 +276,7 @@ class Session:
                 else:
                     self.source_file = folder if scan_io.is_volume_file(folder) else ""
                 self.auto = self.auto_fixed = self.fixes = None
+                self.compute = {}         # the last search was of another scan
                 self.model = "fixed"      # each scan starts with the model best for printing
                 self.fix_keep, self._fix_pieces = {}, None
                 self._screen = None
@@ -325,9 +334,18 @@ class Session:
             self.log(f"Finding bone, cartilage, discs, calcium and metal… (usually {_minutes(lo, hi)} for this scan, "
                      "longer on older or busy computers)")
             self.live = {}
+            compute = self._compute_live = {}
             try:
-                self._find(scan, st, peek)
+                with accelerate.search(settings.get("processing", "auto"), self.log, compute):
+                    self._find(scan, st, peek)
+                # kept only now that the model is this search's: a stopped or failed search
+                # leaves the record of the search the model on screen really came from
+                self.compute = dict(compute)
+                if compute["blur"] or compute["grow"]:
+                    self.log(f"NVIDIA card used for {compute['blur']} smoothing and {compute['grow']} growing "
+                             "steps of this search.")
             finally:
+                self._compute_live = None
                 self.live = None    # stopped or failed: the slices go back to the last real result
         self._run("finding tissues", work, can_stop=True)
 
@@ -854,34 +872,29 @@ class Session:
         self.note("kept a height band", slices=f"{lo}-{hi}")
 
     # ---------- meshes ----------
-    def _masks(self, coarse=False):
-        lab = self.labels()
-        if lab is None:
+    def _masks(self, coarse=False, z_range=None):
+        if self.auto is None:
             raise ValueError("Find tissues first")
-        lo, hi = self.z_range
-        lab = lab[lo:hi]
-        sp = tuple(self.scan.spacing)
-        if coarse and lab.size > 25_000_000:
-            # quick preview: halve the resolution (keeping thin parts by taking the max)
-            lab = _halve(lab)
-            sp = tuple(2 * v for v in sp)
-        return {
-            "bone": lab == 1,
-            "cartilage": (lab == 2) | (lab == 3),
-            "calcium": lab == 4,
-            "metal": lab == 5,
-        }, sp
+        lo, hi = z_range or self.z_range
+        auto, edits = self.auto[lo:hi], self.edits[lo:hi]
+        factor = 2 if coarse and auto.size > 25_000_000 else 1
+        return _material_masks(auto, edits, factor), tuple(factor * v for v in self.scan.spacing)
 
     def preview(self, done):
         def work():
             self.log("Building the 3D preview…")
             version = self.model_version     # before anything is read: a change from here on is caught
-            lab = self.labels()
-            if lab is not None and not np.isin(lab[self.z_range[0]:self.z_range[1]], (1, 2, 3, 4, 5)).any():
-                self._no_preview(done)
-            del lab
+            # The height range is read once. The surfaces, the map from a click on them to the
+            # slices and the gap marks must all be of the same slices, also when the height
+            # sliders move while this is being built (the page then shows this preview as out
+            # of date, and a click on it must still land on the spot that was clicked).
+            kept = self.z_range
             self.progress(0.0, "Making the bone and cartilage surfaces")
-            raw = meshlib.tissue_meshes(*self._masks(coarse=True), progress=lambda t: self.progress(0.76, t))
+            masks, spacing = self._masks(coarse=True, z_range=kept)
+            if not any(m.any() for m in masks.values()):
+                self._no_preview(done)
+            raw = meshlib.tissue_meshes(masks, spacing, progress=lambda t: self.progress(0.76, t))
+            del masks
             placed = meshlib.place_for_printing(raw)
             if not placed:                      # only crumbs too small to draw were left
                 self._no_preview(done)
@@ -889,7 +902,7 @@ class Session:
             pc = self.ensure_pieces(lambda t: self.progress(0.82, t))
             gen = self.pieces_gen
             self.progress(0.9, "Simplifying the model for the screen")
-            face_ids = self._face_pieces(raw, placed, pc)
+            face_ids = self._face_pieces(raw, placed, pc, kept)
             parts, _ = viewer.parts_payload(placed, {"bone": 110_000, "spine": 60_000, "cartilage": 60_000,
                                                      "calcium": None, "metal": None},
                                             face_ids=face_ids)
@@ -901,12 +914,12 @@ class Session:
                 # the model changed while this was built (say the height sliders moved):
                 # then the page shows this preview as out of date, never as the model.
                 self.preview_info["size_mm"] = meshlib.assembly_size(placed)
-            self._screen = self._screen_map(raw, placed)
+            self._screen = self._screen_map(raw, placed, kept)
             if self._screen is not None:
                 # where the preview draws the voxels, so a click on the model can show its slices
                 off, shift = self._screen
                 self.preview_info["slice_map"] = {"offset_zyx": off.tolist(), "shift_xyz": shift.tolist()}
-            marks = self._gap_marks()
+            marks = self._gap_marks(kept)
             if marks:       # for show only: never part of the print files
                 for p in viewer.parts_payload(marks, {})[0]:
                     parts.append(dict(p, onTop=True))       # also seen faintly through bone in front
@@ -915,7 +928,7 @@ class Session:
             self.log("3D preview ready.")
         self._run("building the 3D preview", work, can_stop=True)
 
-    def _gap_marks(self, radius_mm=5.0):
+    def _gap_marks(self, z_range, radius_mm=5.0):
         """Small balls where cartilage was joined across a gap ("joins") or a gap was
         left open ("gaps"), and where bone was joined across a gap ("bone_joins"),
         placed where the 3D preview draws that spot. All are places to check against
@@ -926,7 +939,7 @@ class Session:
         if self._screen is None:
             return {}
         off, shift = self._screen
-        lo, hi = self.z_range
+        lo, hi = z_range
         fixed = self.model != "found"
         off_joins = self.joins_off() if fixed else {}
         found = {}
@@ -953,7 +966,7 @@ class Session:
         raise ValueError("Nothing left to show in 3D: no bone or cartilage is left in the chosen height "
                          "range. Undo the last delete, widen the height range, or open the scan again.")
 
-    def _face_pieces(self, raw, placed, pc):
+    def _face_pieces(self, raw, placed, pc, z_range):
         """A function giving the piece number under each triangle of a preview
         part, so a click on the 3D model can say which bone it hit."""
         if pc is None:
@@ -962,8 +975,8 @@ class Session:
         if some is None:
             return None
         lab = self.labels()
-        lo = self.z_range[0]
-        cut = lab[lo:self.z_range[1]]
+        lo = z_range[0]
+        cut = lab[lo:z_range[1]]
         f = 2 if cut.size > 25_000_000 else 1          # the quick preview halves big scans (see _masks)
         sp = np.array(self.scan.spacing, float) * f
         shift = placed[some].vertices[0] - raw[some].vertices[0]
@@ -977,15 +990,15 @@ class Session:
             return pc.lookup(full, lab, allowed.get(name, (1, 2, 3, 4, 5)), reach=2 + f)
         return ids
 
-    def _screen_map(self, raw, placed):
+    def _screen_map(self, raw, placed, z_range):
         """How to put a voxel where the 3D preview draws it: (offset, shift) so that
         the preview's mm (x, y, z) = ((z, y, x) voxel - offset) * spacing, reversed, + shift.
         Same mapping as _face_pieces, the other way round."""
         some = next((k for k in placed if len(placed[k].vertices)), None)
         if some is None:
             return None
-        lo, hi = self.z_range
-        f = 2 if self.labels()[lo:hi].size > 25_000_000 else 1
+        lo, hi = z_range
+        f = 2 if self.auto[lo:hi].size > 25_000_000 else 1
         off = np.array([lo, 0.0, 0.0]) + (0.5 if f == 2 else 0.0)
         shift = np.asarray(placed[some].vertices[0] - raw[some].vertices[0], float)
         return off, shift
@@ -1083,17 +1096,24 @@ class Session:
         out["deleted"] = int(idx.size)
         return out
 
-    def export(self, where, title="3D model from CT scan", scale=1.0):
+    def export(self, where, title="3D model from CT scan", scale=1.0, fill_hollows=False):
         """Save the print files into a new folder of their own inside `where`, named
-        after the title and the date and time, so exports never mix or overwrite."""
+        after the title and the date and time, so exports never mix or overwrite.
+        fill_hollows (off unless chosen by hand) takes the sealed hollows out of the
+        one-color file only: see mesh.fill_one_color."""
         def work():
             tlog.private(where, "folder")
             self.last_export_dir = None   # until this export is saved in full
             self.log("Building full-detail print files…")
             self.progress(0.0, "Making the bone and cartilage surfaces")
+            kept = self.z_range      # read once: the files and report.json must name the same slices
             # all the surfaces first: if this fails, no empty export folder is left behind
-            placed, single = meshlib.print_meshes(*self._masks(), scale=float(scale),
+            placed, single = meshlib.print_meshes(*self._masks(z_range=kept), scale=float(scale),
                                                   progress=lambda t: self.progress(0.5, t))
+            filled = None
+            if fill_hollows:
+                self.progress(0.78, "Filling the sealed hollows in the one-color model")
+                single, filled = meshlib.fill_one_color(placed, single)
             out_dir = new_export_folder(where, title)
             tlog.private(out_dir, "folder")
             try:
@@ -1103,7 +1123,7 @@ class Session:
                 pass
             self.progress(0.8, "Saving the print files")
             down = self.turned_down()
-            report = {"made_with": "ribprint desktop app", "scale": float(scale),
+            report = {"made_with": "ribprint desktop app", "processing": self.compute.copy(), "scale": float(scale),
                       "model": MODELS[self.model],
                       **({"model_note": AS_FOUND_NOTE + " The joins listed in cartilage_joins and bone_joins "
                           "are in the model with the fixes only: in this one they are open gaps."}
@@ -1113,10 +1133,15 @@ class Session:
                       # how much of each kind of fix this model keeps (all of them unless turned down by hand)
                       **({"fix_sliders": self.fix_summary(), "fix_joins_left_open": self.joins_off()}
                          if self.model != "found" and self.fixes is not None else {}),
-                      "slices_kept": list(self.z_range), "settings": asdict(self.settings),
+                      "slices_kept": list(kept), "settings": asdict(self.settings),
                       "hand_edited_voxels": int((self.edits != NO_EDIT).sum()),
                       **self.extra, "edit_history": list(self.history), "parts": {}}
             meshlib.save_stls(placed, single, out_dir, report, self.log)
+            if filled is not None:
+                # chosen by hand for this export, and said in the report: what was filled, and that
+                # only the one-color file changed
+                report["hollows_filled"] = filled
+                self.log(filled["note"])
             if threemf.usable(placed):
                 self.progress(0.85, "Saving the 3MF file (separate colored parts)")
                 report["print_3mf"] = {"file": THREEMF_NAME,
@@ -1131,6 +1156,7 @@ class Session:
                 note += " On the spine, worth a look: " + " ".join(self.extra["spine_notes"])
             if report["hand_edited_voxels"]:
                 note += " This model includes hand edits (listed in report.json)."
+            note += meshlib.filled_viewer_note(filled)
             if self.model == "found":
                 note = AS_FOUND_NOTE + " " + note
                 self.log("Warning: " + AS_FOUND_NOTE)
@@ -1148,7 +1174,7 @@ class Session:
                       **({"fixes_turned_down": len(down)} if down else {}))
             self.log(f"Exported to {out_dir}")
             self.job["result"] = {"folder": out_dir, "files": sorted(os.listdir(out_dir)), "model": self.model,
-                                  "turned_down": down,
+                                  "hollows_filled": report.get("hollows_filled"), "turned_down": down,
                                   "size_mm": report["assembly_size_mm"], "scale": report["scale"],
                                   "print_warnings": report["print_warnings"]}
         self._run("exporting", work)
@@ -1305,6 +1331,33 @@ def _brush_indices(shape, spacing, axis, i, points, radius_mm, depth):
         else:
             out.append(np.ravel_multi_index((nz - 1 - rows, cols, np.full_like(rows, k)), shape))
     return np.unique(np.concatenate(out)) if out else np.zeros(0, np.int64)
+
+
+def _material_masks(auto, edits, factor):
+    """Merge edits in small slabs, retaining only the four output masks."""
+    shape = tuple(n // factor for n in auto.shape)
+    masks = {key: np.empty(shape, bool) for key in ("bone", "cartilage", "calcium", "metal")}
+    # Keep roughly four million input voxels per slab. The opening in _halve
+    # reads two neighbours on each side (erosion then dilation). Include those
+    # slices, aligned to voxel pairs, and discard their output at each seam.
+    step = max(1, 4_194_304 // (factor * auto.shape[1] * auto.shape[2]))
+    halo = 1 if factor == 2 else 0
+    for start in range(0, shape[0], step):
+        stop = min(start + step, shape[0])
+        left, right = max(0, start - halo), min(shape[0], stop + halo)
+        src = slice(left * factor, right * factor)
+        lab = np.where(edits[src] != NO_EDIT, edits[src], auto[src])
+        if factor == 2:
+            lab = _halve(lab)[start - left:stop - left]
+        dst = slice(start, stop)
+        np.equal(lab, 1, out=masks["bone"][dst])
+        cart = masks["cartilage"][dst]
+        np.equal(lab, 2, out=cart)
+        cart |= lab == 3
+        np.equal(lab, 4, out=masks["calcium"][dst])
+        np.equal(lab, 5, out=masks["metal"][dst])
+        del lab
+    return masks
 
 
 def _eighths(m):
