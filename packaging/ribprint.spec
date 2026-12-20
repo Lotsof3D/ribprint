@@ -10,6 +10,7 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 with open(os.path.join(ROOT, "ribprint", "__init__.py"), encoding="utf-8") as fh:
     VERSION = re.search(r'__version__ = "([^"]+)"', fh.read()).group(1)
 datas = [(os.path.join(ROOT, "ribprint", "web"), os.path.join("ribprint", "web"))]
+datas += [(os.path.join(ROOT, "ribprint", "filters.ptx"), "ribprint")]
 datas += collect_data_files("trimesh")
 # the license texts of everything packed in, shown in the app under About
 sys.path.insert(0, SPECPATH)

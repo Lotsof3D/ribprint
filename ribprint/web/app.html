@@ -35,6 +35,13 @@
     </div>
     <section id="secFind">
       <h2>1. Find tissues</h2>
+      <label for="processing">Processing</label>
+      <select id="processing" class="wide" title="An NVIDIA graphics card can do two slow steps of the search faster. The model comes out the same either way.">
+        <option value="auto">Automatic (NVIDIA card, if there is one)</option>
+        <option value="gpu">NVIDIA card for small steps too</option>
+        <option value="cpu" selected>CPU only</option>
+      </select>
+      <p id="computeInfo" class="hint">New: choose Automatic to have an NVIDIA graphics card do two slow steps of the search. It only changes how fast the search runs, never the model, and the card is checked against the CPU at the start of every search. Without a supported NVIDIA card, Automatic runs on the CPU as before.</p>
       <label class="sl">Bone starts at <b id="v_bone">200</b> HU
         <input type="range" id="s_bone" min="120" max="400" step="10" value="200"></label>
       <label class="sl">Cartilage starts at <b id="v_cart">85</b> HU
@@ -130,6 +137,10 @@
           <button id="btnFit" class="wide" hidden></button>
         </details>
       </div>
+      <label class="ck"><input type="checkbox" id="fillHollows"> Fill sealed hollows in the one-color model</label>
+      <p class="hint">Off unless you check it. Sealed hollows are closed pockets inside the model, mostly marrow space, that can't be seen
+        from outside; a resin printer can trap liquid resin in them. Checked, the one-color file (all_parts.stl) is saved with them
+        filled in solid. Its outside stays exactly the same. The 3MF and the separate parts keep the hollows, and report.json says what was filled.</p>
       <button id="btnExport" class="primary wide" disabled>Export print files…</button>
       <div id="exportDone" hidden role="status">
         <p class="hint" id="exportDoneText">Print files saved in a new folder.</p>
@@ -162,6 +173,7 @@
         <div class="bar"><i id="workBar"></i></div>
         <p id="workStep"></p>
         <p id="workLive" class="muted"></p>
+        <p id="workMemory" class="muted"></p>
         <p id="workTime" class="muted"></p>
         <p id="workNext" class="muted"></p>
         <div class="wbtn"><button id="btnProblemReport" hidden>Troubleshooting report…</button><button id="btnStop">Stop</button></div>

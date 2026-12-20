@@ -15,6 +15,8 @@ import re
 import numpy as np
 from scipy import ndimage as ndi
 
+from . import accelerate
+
 
 @dataclass
 class Settings:
@@ -431,6 +433,14 @@ def _grow(mask: np.ndarray, mm: float, spacing) -> np.ndarray:
     than one big ball on a full-size scan, and close enough for 'is it near'."""
     nxy = int(round(mm / min(spacing[1], spacing[2])))
     nz = int(round(mm / spacing[0]))
+    fast = accelerate.grow(mask, nxy, nz)       # an NVIDIA card, when one is in use: same result
+    return fast if fast is not None else _grow_steps(mask, nxy, nz)
+
+
+def _grow_steps(mask: np.ndarray, nxy: int, nz: int) -> np.ndarray:
+    """_grow's steps on the CPU: `nxy` steps sideways, then `nz` slices up and down.
+    The GPU form (accelerate.grow) has to match this voxel for voxel, and is checked
+    against it at the start of every search."""
     out = mask
     plus = np.zeros((1, 3, 3), bool)
     plus[0] = ndi.generate_binary_structure(2, 1)
@@ -545,7 +555,7 @@ def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing, img: np.ndarray | 
     """Rough CT noise level in HU, measured in soft tissue. About 10-25 is a normal
     scan; 40+ is noisy (low-dose, large patient, thick slices). With `img` (a blurred
     copy of `hu`), measures the noise left in that copy instead."""
-    sm = ndi.gaussian_filter(hu, [1.5 / s for s in spacing])
+    sm = accelerate.gaussian_filter(hu, [1.5 / s for s in spacing])
     soft = body & (sm > 0) & (sm < 100)
     soft = ndi.binary_erosion(soft, iterations=2)
     if soft.sum() < 1000:
@@ -560,7 +570,7 @@ def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing, img: np.ndarray | 
 def thin_blur(hu: np.ndarray, spacing, mm: float) -> np.ndarray:
     """Blur within each slice only. Used for thin bone walls, which mostly run up and
     down; blurring up and down too would smear vertebra end plates into thin discs."""
-    return ndi.gaussian_filter(hu, [0.0, mm / spacing[1], mm / spacing[2]]) if mm > 0 else hu
+    return accelerate.gaussian_filter(hu, [0.0, mm / spacing[1], mm / spacing[2]]) if mm > 0 else hu
 
 
 def pick_thin_blur(hu: np.ndarray, body: np.ndarray, spacing, max_noise: float,
@@ -602,7 +612,7 @@ def denoise(hu: np.ndarray, spacing, smooth_mm: float, median: bool = True) -> n
     Gaussian blur of `smooth_mm`."""
     out = ndi.median_filter(hu, size=3) if median else hu
     if smooth_mm > 0:
-        out = ndi.gaussian_filter(out, [smooth_mm / sp for sp in spacing])
+        out = accelerate.gaussian_filter(out, [smooth_mm / sp for sp in spacing])
     return out
 
 
@@ -611,8 +621,8 @@ def masked_smooth(hu: np.ndarray, keep: np.ndarray, spacing, smooth_mm: float) -
     smears bright bone into its surroundings, and that halo looks like cartilage."""
     sig = [smooth_mm / sp for sp in spacing]
     w = keep.astype(np.float32)
-    num = ndi.gaussian_filter(np.where(keep, hu, 0).astype(np.float32), sig)
-    den = ndi.gaussian_filter(w, sig)
+    num = accelerate.gaussian_filter(np.where(keep, hu, 0).astype(np.float32), sig)
+    den = accelerate.gaussian_filter(w, sig)
     out = hu.copy()
     ok = den > 0.05
     out[ok] = num[ok] / den[ok]
@@ -841,8 +851,8 @@ def thin_walls(hu_raw: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing,
     if blur_mm > 0:
         air = t3 < -300
         sig = [0.0, blur_mm / spacing[1], blur_mm / spacing[2]]
-        num = ndi.gaussian_filter(np.where(air, 0, t3), sig)
-        den = ndi.gaussian_filter((~air).astype(np.float32), sig)
+        num = accelerate.gaussian_filter(np.where(air, 0, t3), sig)
+        den = accelerate.gaussian_filter((~air).astype(np.float32), sig)
         ok = ~air & (den > 0.05)
         t3[ok] = num[ok] / den[ok]
         del num, den, ok, air
@@ -1174,7 +1184,7 @@ def dark_disc_layers(hu: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing
     if box is None:
         return out
     b3 = back[box]
-    h3 = ndi.gaussian_filter(hu[box].astype(np.float32), [0, 1.5 / spacing[1], 1.5 / spacing[2]])
+    h3 = accelerate.gaussian_filter(hu[box].astype(np.float32), [0, 1.5 / spacing[1], 1.5 / spacing[2]])
     n_z = max(3, int(round(s.disc_layer_mm / spacing[0])) + 1)
     # A gray closing up and down raises dark layers thinner than n_z slices to the
     # level of the bone on both sides; the rise is how much darker the layer is.
@@ -1678,7 +1688,7 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
         top = float(np.median(blood_mids))
         cut = (top + float(np.median(bone_mids))) / 2.0
         box = _bbox(bone, 2, bone.shape)
-        hs = ndi.gaussian_filter(hu[box], [1.0 / v for v in spacing])
+        hs = accelerate.gaussian_filter(hu[box], [1.0 / v for v in spacing])
         # never along the edge of the bone: that is where a bone's bright hard shell is
         edge_mm = ndi.distance_transform_edt(bone[box], sampling=spacing).astype(np.float32)
         band = (edge_mm >= CONTRAST_DEEP_MM) & (hs >= cut) & (hs <= top + (top - cut))

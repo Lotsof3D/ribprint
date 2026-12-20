@@ -82,6 +82,7 @@ function enable() {
   $("#gapNext").disabled = $("#gapPrev").disabled = !idle;
   updatePrintSize();
   for (const id of ["#btnOpen", "#btnOpenFile", "#btnGo", "#series"]) $(id).disabled = !idle;
+  $("#processing").disabled = !idle;
   $("#btnFind").disabled = !open || !idle;
   $("#btnAnon").disabled = !open || !idle;
   for (const id of ["#btnPreview", "#btnExport", "#btnUndo", "#btnClear", "#btnSpecks"]) $(id).disabled = !lab || !idle;
@@ -94,10 +95,11 @@ function enable() {
   $("#btnFull").disabled = !had3d;
   $("#btnPreview").classList.toggle("nudge", lab && idle && (st.stale3d || !had3d));
   $("#previewHint").textContent = !open ? "" : !lab ? "Turns on once step 1 has found bone and cartilage." :
-    !had3d ? "Press it to see the model in 3D." : st.stale3d ? "Press it to see your latest changes in 3D." :
+    !had3d ? "Press it to see the model in 3D." : st.stale3d ? "The 3D model is out of date. Press this to show your latest changes. Until then a click on the old model still finds that spot on the slices." :
     !printSize ? "Press it to see the print size." : "";
   $("#t3d").textContent = had3d
-    ? (st.stale3d ? "drag to turn, scroll to zoom · press “Update 3D preview” to show your latest changes"
+    ? (st.stale3d ? (st.tool === "blob" || st.tool === "lasso" ? "out of date · press “Update 3D preview” before deleting"
+        : "out of date · press “Update 3D preview” to show your latest changes · a click still finds that spot on the slices")
       : st.tool === "blob" ? "click a bone to delete it (it turns red first) · drag to turn · Ctrl+Z undoes"
       : st.tool === "lasso" ? "draw a loop around what to remove · Shift+drag or right-drag moves, scroll zooms · turn with the Front/Back/Left/Right buttons"
       : "click the model to see that spot on the slices · drag to turn · scroll to zoom")
@@ -213,6 +215,7 @@ function usualText(s, usual) {
 }
 function setBusy(b) { st.busy = b; if (!b) st.task = ""; document.body.classList.toggle("busy", b); enable(); }
 function showWork(s) {   // the "working on it" box over the views
+  if (!s.compute) $("#workMemory").textContent = s.task === "opening the scan" ? seriesSummary : "";
   st.task = s.task;
   const [title, usual] = TASKS[s.task] || [s.task, ""];
   const [done, text] = s.progress || [null, ""];
@@ -236,6 +239,7 @@ function showWork(s) {   // the "working on it" box over the views
 function showProblem(title, text, hint = "You can try again, or try other settings.") {
   stopSweep();
   const w = $("#work"); w.hidden = false; w.classList.add("err"); w.classList.remove("live");
+  $("#workMemory").textContent = "";
   $("#workLive").textContent = "";
   $("#workTitle").textContent = title; $("#workStep").textContent = text;
   $("#workTime").textContent = hint;
@@ -250,6 +254,34 @@ $("#btnStop").onclick = async () => {
   try { await api("stop", {}); } catch (_) { /* it already finished */ }
 };
 
+// What the tissue search ran on. An NVIDIA card only does the same sums faster: the model is the
+// same either way, and the card is checked against the CPU at the start of every search.
+const PROCESSING_HINT = $("#computeInfo").textContent;    // the page's own words, until there is a search to tell of
+function computeWords(c, running) {
+  const n = (c.blur || 0) + (c.grow || 0), steps = n === 1 ? "1 step" : n + " steps";
+  if (c.reason) return "switched to the CPU: " + c.reason + (n ? " (after " + steps + " on the graphics card)" : "") + ". The result is the same.";
+  if (c.device) return running ? steps + " on the graphics card so far (" + c.device + ")"
+    : n ? steps + " ran on the graphics card (" + c.device + "), the rest on the CPU."
+    : "on the CPU. The graphics card (" + c.device + ") was ready, but no step was big enough to need it.";
+  if (c.no_gpu) return "on the CPU (no NVIDIA graphics card found).";
+  return c.mode === "cpu" ? "on the CPU (“CPU only” was selected)." : "on the CPU.";
+}
+function showCompute(s) {
+  const c = s.compute || {};
+  const items = [];
+  const gb = mb => (mb / 1024).toFixed(1);
+  if (s.ram_mb) items.push("ribprint is using " + gb(s.ram_mb) + " GB of memory");
+  if (c.backend) {
+    const running = s.busy && s.task === "finding tissues";
+    $("#computeInfo").textContent = (running ? "This search: " : "Last search: ") + computeWords(c, running);
+    if (running && (c.device || c.reason)) {
+      items.push(computeWords(c, true));
+      if (c.free_mb != null) items.push("graphics memory free " + gb(c.free_mb) + " of " + gb(c.total_mb) + " GB");
+    }
+  } else if (!s.busy) $("#computeInfo").textContent = PROCESSING_HINT;
+  if (s.task === "opening the scan" && seriesSummary) items.unshift(seriesSummary);
+  $("#workMemory").textContent = items.join(" · ");
+}
 async function waitForJob() {
   if (polling) return;
   polling = true; setBusy(true);
@@ -260,6 +292,7 @@ async function waitForJob() {
         if (++misses > 8) { s = null; break; }
         await sleep(1000); continue;
       }
+      showCompute(s);
       if (s.log && s.log.length) setLog(s.log[s.log.length - 1]);
       if (!s.busy) { stopSweep(); break; }
       showWork(s);
@@ -379,6 +412,7 @@ function showExportDone(res) {
   $("#exportDoneText").textContent = has3mf
     ? "Print files saved in a new folder: print_model.3mf for your slicer, plus report.json, the STLs and viewer.html."
     : "Print files saved in a new folder (the STLs and viewer.html).";
+  if (res.hollows_filled) $("#exportDoneText").textContent += " " + res.hollows_filled.note;
   $("#printService").hidden = !(has3mf && printService.available);
   $("#exportDone").hidden = false;
 }
@@ -403,15 +437,28 @@ function showNotice(list) {
 $("#btnNotice").onclick = () => { $("#notice").hidden = true; };
 
 // ---------- opening ----------
-async function openFolder(folder) {
+let seriesSummary = "";
+async function openFolder(folder, singleFile = false) {
   if (!folder || st.busy) return;
   $("#folderPath").value = folder;
   let series = [];
-  showWork({ task: "opening the scan", progress: [null, "Looking for scans there"], elapsed: 0, can_stop: false });
+  seriesSummary = "";
+  const started = performance.now();
+  const describeSearch = () => {
+    showWork({
+      task: singleFile ? "Checking the scan file" : "Looking for the best scan",
+      progress: [null, singleFile ? "Reading the file's header before opening the scan." :
+        "Reading the folders and file headers. The biggest plain CT series is opened; any others are listed under the folder box."],
+      elapsed: Math.floor((performance.now() - started) / 1000), can_stop: false
+    });
+    $("#workNext").textContent = "Then it will open the scan, find bone and cartilage, and build the 3D model by itself.";
+  };
+  describeSearch();
+  const timer = setInterval(describeSearch, 500);
   setBusy(true);
   try { series = (await api("list_series", { folder })).series; } catch (e) {
     showProblem("Could not open that", e.message, "Check the folder or file, then choose it again."); setLog(e.message, true); setBusy(false); return;
-  }
+  } finally { clearInterval(timer); }
   if (!series.length) {
     const msg = "No CT/MRI scan found there. Pick a DICOM folder (try one level up or down), or a .nrrd, .nii.gz or .mha scan file.";
     showProblem("No scan found there", msg, "Use “Open scan folder…” or “Open scan file…” to choose again."); setLog(msg, true); setBusy(false); return;
@@ -423,8 +470,13 @@ async function openFolder(folder) {
     sel.append(o);
   }
   sel.hidden = series.length < 2;
-  sel.onchange = () => openSeries(folder, sel.value);
-  await openSeries(folder, series[0].uid);
+  const selectSeries = entry => {
+    seriesSummary = (series.length === 1 ? "One scan found" : series.length + " series found") +
+      " · " + (entry.modality || "Scan") + " · " + entry.slices + " slices";
+    return openSeries(folder, entry.uid);
+  };
+  sel.onchange = () => selectSeries(series[sel.selectedIndex]);
+  await selectSeries(series[0]);
 }
 // Opening a scan also finds bone and cartilage and builds the 3D model, one after another.
 async function openSeries(folder, uid) {
@@ -435,7 +487,7 @@ async function openSeries(folder, uid) {
   await start("open", { folder, series_uid: uid });
 }
 $("#btnOpen").onclick = async () => openFolder(await chooseFolder("Choose the scan folder"));
-$("#btnOpenFile").onclick = async () => openFolder(await chooseFolder("Choose the scan file (.nrrd, .nii.gz, .mha)", true));
+$("#btnOpenFile").onclick = async () => openFolder(await chooseFolder("Choose the scan file (.nrrd, .nii.gz, .mha)", true), true);
 $("#btnGo").onclick = () => openFolder($("#folderPath").value.trim());
 $("#folderPath").onkeydown = e => { if (e.key === "Enter") $("#btnGo").click(); };
 
@@ -686,7 +738,7 @@ async function show3d(r, keepCamera) {
   pieces3d = { gen: r.gen ?? -1, names: r.names || [], ml: r.ml || [], sliceMap: r.slice_map };
 }
 function hover3d(e) {
-  if (st.tool !== "blob" || st.busy) { viewer3d.highlight(0); return; }
+  if (st.tool !== "blob" || st.busy || st.stale3d) { viewer3d.highlight(0); return; }
   const hit = viewer3d.pick(e.clientX, e.clientY);
   viewer3d.highlight(hit ? hit.id : 0);
   if (hit && pieces3d.names[hit.id]) $("#t3d").textContent = "click to delete " + pieceName(pieces3d.names[hit.id], pieces3d.ml[hit.id]);
@@ -700,20 +752,27 @@ async function click3d(e) {
   if (st.tool !== "blob") {
     // Look: show that spot of the model on the slices
     if (!pieces3d.sliceMap || !hit.xyz) return;
-    if (st.stale3d) { setLog("Press “Update 3D preview” first, so the model matches the slices."); return; }
+    // The displayed mesh keeps its own mapping into the scan even after a paint stroke.
     const { offset_zyx, shift_xyz } = pieces3d.sliceMap;
     // undo the move onto the print bed (and the quick preview's half-size grid)
     const [z, y, x] = st.info.spacing.map((mm, i) => {
       const voxel = offset_zyx[i] + (hit.xyz[2 - i] - shift_xyz[2 - i]) / mm;
       return Math.max(0, Math.min(st.info.shape[i] - 1, Math.round(voxel)));
     });
+    if (st.stale3d && (z < st.z_range[0] || z >= st.z_range[1])) {
+      // the old model still shows a part that the height range has since left out
+      setLog("That spot is outside the height range chosen since this 3D model was built. Widen the height range to see it on the slices.");
+      return;
+    }
     setPage("scan"); pickTool("look");
     st.pos = { x, y, z: Math.max(st.z_range[0], Math.min(st.z_range[1] - 1, z)) };
     refreshAll();
-    setLog("The crosshairs show the spot you clicked on the model (the 3D surface is smoothed, so it can be a little off). " +
+    setLog(st.stale3d ? "The crosshairs show the spot you clicked on the 3D model. That model is out of date; the slices show your latest changes." :
+      "The crosshairs show the spot you clicked on the model (the 3D surface is smoothed, so it can be a little off). " +
       "Uncheck “show colors” to see the scan itself.");
     return;
   }
+  if (st.stale3d) { setLog("The 3D model is out of date. Press “Update 3D preview” first, then click the bone to delete."); return; }
   try {
     // the first delete after switching back to a kept 3D model works out the separate bones again
     const slow = setTimeout(() => setLog("Telling the separate bones apart…"), 400);
@@ -956,6 +1015,7 @@ function plan3d() {
 $("#btnFixAuto").onclick = () => { if (!fixInFlight) sendFix(true); };
 $("#window").onchange = refreshAll;
 const findSettings = () => ({ settings: {
+  processing: $("#processing").value,
   bone_hu: +$("#s_bone").value, cart_lo_hu: +$("#s_cart").value,
   calc_hu: +$("#s_calc").value, calc_peak_hu: +$("#s_calc").value + 100,
   find_discs: $("#c_discs").checked, find_calcium: $("#c_calc").checked, find_metal: $("#c_metal").checked,
@@ -1013,7 +1073,7 @@ $("#btnMetal").onclick = () => {
 };
 $("#btnExport").onclick = async () => {
   const folder = await chooseFolder("Choose where to save the print files (each export gets a new folder inside it)");
-  if (folder) start("export", { folder, title: $("#title").value, scale: +$("#s_scale").value / 100 });
+  if (folder) start("export", { folder, fill_hollows: $("#fillHollows").checked, title: $("#title").value, scale: +$("#s_scale").value / 100 });
 };
 $("#btnAnon").onclick = async () => {
   const folder = await chooseFolder("Choose an EMPTY folder for the copy without patient details");
@@ -1080,13 +1140,21 @@ $("#btnTheme").onclick = () => {
   api("settings", { theme: themeChoice }).catch(() => { /* not saved; still switched for now */ });
 };
 applyTheme();
-api("settings").then(s => { if (s && s.theme) { themeChoice = s.theme; applyTheme(); } }).catch(() => {});
+$("#processing").onchange = () => {
+  api("settings", { processing: $("#processing").value }).catch(() => { /* not saved; still used for the next search */ });
+  $("#computeInfo").textContent = "Used from the next search on (press “Find bone and cartilage” to search again). It only changes how fast the search runs, never the model.";
+};
+api("settings").then(s => {
+  if (s && s.processing) $("#processing").value = s.processing;
+  if (s && s.theme) { themeChoice = s.theme; applyTheme(); }
+}).catch(() => {});
 
 // pick up where things are (e.g. after reloading the page)
 (async () => {
   enable();
   try {
     const s = await api("status");
+    showCompute(s);
     if (s.has_scan) {
       st.hasLabels = s.has_labels; await loadInfo(true);
       setLog(s.has_labels ? "Scan open. Touch up, then preview or export." : "Scan open. Press “Find bone and cartilage”.");

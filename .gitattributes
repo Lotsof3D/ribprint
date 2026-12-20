@@ -1,0 +1,6 @@
+# The compiled NVIDIA kernels are kept byte for byte (Windows would otherwise change their
+# line endings on checkout), and their source and its record always with plain line
+# endings, so packaging/filters.sha256 holds on every computer.
+ribprint/filters.ptx -text
+ribprint/filters.cu text eol=lf
+packaging/filters.sha256 text eol=lf
