@@ -59,10 +59,14 @@ syndrome, looking at a model of their own body.
   make the search faster. Its two kernels (smoothing and growing) must give the CPU's
   numbers bit for bit: doubles, SciPy's order of sums, no fused multiply-add (`--fmad=false`).
   `Driver.verify` compares them with the CPU at the start of every search and any failure
-  sends the search to the CPU, worded as a slowdown, never as an error. Keep both. After
-  editing `filters.cu`, rebuild with `packaging/compile_filters.py` (it also writes
-  `packaging/filters.sha256`; the build recompiles and compares). No CUDA Python package:
-  the driver is called through `ctypes`, and only NVIDIA's own library is ever loaded.
+  sends the search to the CPU, worded as a slowdown, never as an error. Keep both. The
+  card is used only when someone chooses it (`accelerate.DEFAULT_MODE` is `"cpu"`, and
+  the page starts on the same choice). The README's download links give every push to
+  main, so don't make the card the default before that check has been seen to pass on
+  a real card. After editing `filters.cu`, rebuild with `packaging/compile_filters.py`
+  (it also writes `packaging/filters.sha256`; the build recompiles and compares). No
+  CUDA Python package: the driver is called through `ctypes`, and only NVIDIA's own
+  library is ever loaded.
 - **Vertebrae (`spine.py`):** joints are only drawn where a dark line between end plates
   is seen (`find_joints`); never invent one to make the spacing look regular. Where no
   disc shows, vertebrae stay joined and `_check_spacing` notes it. The spine is its own

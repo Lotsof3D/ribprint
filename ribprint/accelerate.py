@@ -32,6 +32,10 @@ WHY_CHECK = "the GPU check did not give the same numbers as the CPU"
 WHY_MEMORY = "not enough free graphics memory"
 WHY_FILTER = "a GPU filter failed part-way"
 
+# The Processing choice of a search when none was made (the page selects the same one,
+# and a test holds the two together). "cpu": a card is only used when someone chooses it.
+DEFAULT_MODE = "cpu"
+
 
 class GpuError(RuntimeError):
     """Raised by this module only, so its text (a driver call and an error number) is safe to log."""
@@ -195,7 +199,7 @@ def _why(error, otherwise):
 def search(mode, log, state):
     """Run a tissue search inside this: its smoothing and growing go to the NVIDIA card
     when there is one that passes the check, and `state` says what was used."""
-    job = Search(mode if mode in ("auto", "gpu", "cpu") else "auto", log)
+    job = Search(mode if mode in ("auto", "gpu", "cpu") else DEFAULT_MODE, log)
     state.clear()
     state.update(job.state)
     job.state = state

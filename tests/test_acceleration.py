@@ -244,15 +244,16 @@ def test_no_nvidia_card_is_the_ordinary_case():
     src = sample((20, 40, 44))
     want = ndi.gaussian_filter(src, [1.1, 0.9, 0.65])
     for mode, lines in (("auto", 0), ("gpu", 1), ("cpu", 0), ("no such choice", 0)):
+        used = acc.DEFAULT_MODE if mode == "no such choice" else mode      # an unknown choice is the default one
         state, said = {}, []
         with patch.object(acc, "_load", side_effect=OSError("libcuda.so.1: cannot open shared object file")) as load:
             with acc.search(mode, said.append, state):
                 assert np.array_equal(acc.gaussian_filter(src, [1.1, 0.9, 0.65]), want)
                 assert acc.grow(src > 300, 2, 1) is None                 # the caller does it on the CPU
-            assert load.call_count == (0 if mode == "cpu" else 1)        # CPU only never even looks
+            assert load.call_count == (0 if used == "cpu" else 1)        # CPU only never even looks
         assert state["backend"] == "CPU" and "reason" not in state and "device" not in state, state
-        assert state.get("no_gpu", False) is (mode != "cpu") and state["blur"] == state["grow"] == 0
-        assert state["mode"] == ("auto" if mode == "no such choice" else mode)
+        assert state.get("no_gpu", False) is (used != "cpu") and state["blur"] == state["grow"] == 0
+        assert state["mode"] == used and acc.DEFAULT_MODE == "cpu"       # a card is only used when someone chooses it
         assert len(said) == lines and not any("libcuda" in line for line in said), said
     # a driver with no card to drive (its error 100) is the same ordinary case
     for mode, lines in (("auto", 0), ("gpu", 1)):

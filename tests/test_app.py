@@ -648,7 +648,9 @@ def test_search_record_is_of_the_search_behind_the_model():
     """report.json and the page say what the tissue search ran on. That record is of the
     search the model came from: a later search that is stopped or fails must not replace
     it, and opening another scan clears it."""
-    from ribprint import scan_io
+    import re
+    from pathlib import Path
+    from ribprint import accelerate, scan_io
     from ribprint.app import selftest
     from ribprint.app.session import Stopped
     s = Session()
@@ -676,9 +678,16 @@ def test_search_record_is_of_the_search_behind_the_model():
         assert seen[-1]["mode"] == "auto"                           # the progress box followed the running search
         assert s.compute == first and s.status()["compute"] == first, s.compute
     search(None)
-    s.find_tissues({"processing": "nonsense"})                      # an unknown choice is the automatic one
+    s.find_tissues({"processing": "nonsense"})                      # an unknown choice is the one the page starts with
     wait(s)
-    assert s.compute["mode"] == "auto"
+    assert s.compute["mode"] == accelerate.DEFAULT_MODE
+    search(None)
+    s.find_tissues({})                                              # and so is no choice at all
+    wait(s)
+    assert s.compute["mode"] == accelerate.DEFAULT_MODE == "cpu"    # a card is only used when someone chooses it
+    page = (Path(accelerate.__file__).parent / "web" / "app.html").read_text(encoding="utf-8")
+    assert re.findall(r'<option value="(\w+)" selected>', page.split('id="processing"')[1].split("</select>")[0]) \
+        == [accelerate.DEFAULT_MODE]                                # the page starts on that same choice
     del s._find
     with tempfile.TemporaryDirectory() as tmp:
         selftest.write_dicom(selftest.fake_chest(), tmp)

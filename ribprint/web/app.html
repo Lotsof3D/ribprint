@@ -39,9 +39,9 @@
       <select id="processing" class="wide" title="An NVIDIA graphics card can do two slow steps of the search faster. The model comes out the same either way.">
         <option value="auto">Automatic (NVIDIA card, if there is one)</option>
         <option value="gpu">NVIDIA card for small steps too</option>
-        <option value="cpu">CPU only</option>
+        <option value="cpu" selected>CPU only</option>
       </select>
-      <p id="computeInfo" class="hint">Only changes how fast the search runs, never the model. Without a supported NVIDIA card the search runs on the CPU, as before. The card is checked against the CPU at the start of every search.</p>
+      <p id="computeInfo" class="hint">New: choose Automatic to have an NVIDIA graphics card do two slow steps of the search. It only changes how fast the search runs, never the model, and the card is checked against the CPU at the start of every search. Without a supported NVIDIA card, Automatic runs on the CPU as before.</p>
       <label class="sl">Bone starts at <b id="v_bone">200</b> HU
         <input type="range" id="s_bone" min="120" max="400" step="10" value="200"></label>
       <label class="sl">Cartilage starts at <b id="v_cart">85</b> HU

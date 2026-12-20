@@ -336,7 +336,7 @@ class Session:
             self.live = {}
             compute = self._compute_live = {}
             try:
-                with accelerate.search(settings.get("processing", "auto"), self.log, compute):
+                with accelerate.search(settings.get("processing", accelerate.DEFAULT_MODE), self.log, compute):
                     self._find(scan, st, peek)
                 # kept only now that the model is this search's: a stopped or failed search
                 # leaves the record of the search the model on screen really came from

@@ -235,15 +235,16 @@ above). There is nothing to install first. Then:
    box says so; it is still working.
    **Processing** (above the sliders in step 1): most of the search runs on one
    processor core, but two of its slow steps, smoothing the scan and growing a
-   margin around what was found, can run on an NVIDIA graphics card instead.
-   **Automatic** uses a card for the big steps when the computer has one, and **CPU
-   only** never does. The card only changes how long the search takes, never the
-   model: it does the same sums as the processor, and at the start of every search
-   ribprint tries it on a small made-up volume and leaves it alone if a single
-   number differs. If the card fails part-way, that step is done again on the
-   processor. Without an NVIDIA card (and on a Mac) everything runs as before. The
-   card needs to be an RTX 20, GTX 16 or newer with an up-to-date driver; older
-   ones are skipped. The app and `report.json` say what each search ran on.
+   margin around what was found, can run on an NVIDIA graphics card instead. That
+   is new, so **CPU only** is selected to begin with: choose **Automatic** to use a
+   card for the big steps when the computer has one. The card only changes how
+   long the search takes, never the model: it does the same sums as the processor,
+   and at the start of every search ribprint tries it on a small made-up volume and
+   leaves it alone if a single number differs. If the card fails part-way, that
+   step is done again on the processor. Without an NVIDIA card (and on a Mac)
+   everything runs as before. The card needs to be an RTX 20, GTX 16 or newer with
+   an up-to-date driver; older ones are skipped. The app and `report.json` say what
+   each search ran on.
    While bone and cartilage are being found, the top-down view steps up and down
    through the scan and colors in what has been found so far, so you can watch it.
    Those colors are only a preview: the finished result replaces them, and if the

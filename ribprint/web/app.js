@@ -264,7 +264,7 @@ function computeWords(c, running) {
     : n ? steps + " ran on the graphics card (" + c.device + "), the rest on the CPU."
     : "on the CPU. The graphics card (" + c.device + ") was ready, but no step was big enough to need it.";
   if (c.no_gpu) return "on the CPU (no NVIDIA graphics card found).";
-  return c.mode === "cpu" ? "on the CPU, as chosen." : "on the CPU.";
+  return c.mode === "cpu" ? "on the CPU (“CPU only” was selected)." : "on the CPU.";
 }
 function showCompute(s) {
   const c = s.compute || {};
@@ -1142,7 +1142,7 @@ $("#btnTheme").onclick = () => {
 applyTheme();
 $("#processing").onchange = () => {
   api("settings", { processing: $("#processing").value }).catch(() => { /* not saved; still used for the next search */ });
-  $("#computeInfo").textContent = "Used from the next search on (press “Find bone and cartilage” to search again). " + PROCESSING_HINT;
+  $("#computeInfo").textContent = "Used from the next search on (press “Find bone and cartilage” to search again). It only changes how fast the search runs, never the model.";
 };
 api("settings").then(s => {
   if (s && s.processing) $("#processing").value = s.processing;
