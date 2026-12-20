@@ -33,8 +33,8 @@ WHY_MEMORY = "not enough free graphics memory"
 WHY_FILTER = "a GPU filter failed part-way"
 
 # The Processing choice of a search when none was made (the page selects the same one,
-# and a test holds the two together). "cpu": a card is only used when someone chooses it.
-DEFAULT_MODE = "cpu"
+# and a test holds the two together). "auto": a card is used when it passes the check.
+DEFAULT_MODE = "auto"
 
 
 class GpuError(RuntimeError):

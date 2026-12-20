@@ -253,7 +253,7 @@ def test_no_nvidia_card_is_the_ordinary_case():
             assert load.call_count == (0 if used == "cpu" else 1)        # CPU only never even looks
         assert state["backend"] == "CPU" and "reason" not in state and "device" not in state, state
         assert state.get("no_gpu", False) is (used != "cpu") and state["blur"] == state["grow"] == 0
-        assert state["mode"] == used and acc.DEFAULT_MODE == "cpu"       # a card is only used when someone chooses it
+        assert state["mode"] == used and acc.DEFAULT_MODE == "auto"      # a card that passes the check is used
         assert len(said) == lines and not any("libcuda" in line for line in said), said
     # a driver with no card to drive (its error 100) is the same ordinary case
     for mode, lines in (("auto", 0), ("gpu", 1)):
