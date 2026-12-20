@@ -684,7 +684,7 @@ def test_search_record_is_of_the_search_behind_the_model():
     search(None)
     s.find_tissues({})                                              # and so is no choice at all
     wait(s)
-    assert s.compute["mode"] == accelerate.DEFAULT_MODE == "cpu"    # a card is only used when someone chooses it
+    assert s.compute["mode"] == accelerate.DEFAULT_MODE == "auto"   # a card that passes the check is used
     page = (Path(accelerate.__file__).parent / "web" / "app.html").read_text(encoding="utf-8")
     assert re.findall(r'<option value="(\w+)" selected>', page.split('id="processing"')[1].split("</select>")[0]) \
         == [accelerate.DEFAULT_MODE]                                # the page starts on that same choice
