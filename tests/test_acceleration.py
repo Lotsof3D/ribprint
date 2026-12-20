@@ -7,11 +7,13 @@ Run:  python tests/test_acceleration.py
 An NVIDIA card may only ever make the search faster: the model has to come out the same,
 voxel for voxel. FakeCuda below stands in for NVIDIA's driver library and runs ribprint's
 two kernels in NumPy, written out from ribprint/filters.cu line for line. So everything
-around the kernels is tested here: cutting a volume into batches that overlap, the memory
-budget, the check against the CPU at the start of every search, and going back to the CPU
-when anything at all goes wrong. What it cannot test is the compiled kernels themselves
-(ribprint/filters.ptx): those only run on a real card, which is what --require-gpu is for,
-and what the app's own check does at the start of every search.
+around the kernels is tested here: cutting a volume into batches that overlap and each
+step into short launches, the memory budget, the check against the CPU at the start of
+every search, and going back to the CPU when anything at all goes wrong. PtxCard runs the
+compiled kernels themselves (ribprint/filters.ptx), instruction by instruction
+(tests/ptx_interpreter.py). What no test here can show is a real card and driver running
+them, which is what --require-gpu is for, and what the app's own check does at the start
+of every search.
 """
 import ctypes as c
 import hashlib
@@ -26,7 +28,9 @@ from scipy import ndimage as ndi
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 from ribprint import accelerate as acc, segment  # noqa: E402
+import ptx_interpreter  # noqa: E402
 from ribprint.app.selftest import SPACING, fake_chest, write_dicom  # noqa: E402
 
 MASKS = ("bone", "cartilage", "calcium", "metal", "discs", "fixes")
@@ -79,12 +83,19 @@ class FakeCuda:
     used after it was freed, and anything left behind when the search is over."""
     NAME = "Test card"
 
-    def __init__(self, free_mb=4096.0, fail=None, wrong=None):
+    def __init__(self, free_mb=4096.0, fail=None, wrong=None, speed=float("inf"), stalls=None):
         self.room, self.total = int(free_mb * acc.MIB), 6144 * acc.MIB
         self.fail = dict(fail or {})    # {"cuInit": (0, 100)}: after 0 good calls, answer error 100
         self.wrong = wrong              # "blur" or "grow": a card that gets one number wrong
         self.buffers, self.contexts, self.peak = {}, 0, 0
         self.count, self.problems, self.left_behind = {}, [], 0
+        # Its clock is made up too (the search reads it through accelerate.clock): a launch
+        # takes its taps divided by `speed`, plus what `stalls` adds to that launch.
+        self.speed, self.stalls, self.now = speed, dict(stalls or {}), 0.0
+        self.launches = []              # (taps, seconds) of every launch, in order
+        self.waiting = False            # a launch was sent and not yet waited for
+        self.partly = {}                # buffer -> (voxels, how many of them the launches so far have done)
+        self.kept = None                # the step being launched, so that its launches share one answer
 
     def __getattr__(self, name):        # every driver call, found by name as ctypes finds it
         if not name.startswith("cu"):
@@ -128,6 +139,17 @@ class FakeCuda:
         self.contexts -= 1
         self.left_behind += len(self.buffers)
         self.buffers.clear()
+        self.waiting = False                # whatever was still running ends with the context
+
+    def _cuCtxSynchronize(self):
+        self.waiting = False
+
+    def whole(self, address):
+        """A buffer is about to be read: every voxel of the step that wrote it must have had a thread."""
+        for start in [k for k in self.partly if k <= address < k + len(self.buffers.get(k, ()))]:
+            voxels, done = self.partly.pop(start)
+            if done < voxels:
+                self.problems.append(f"read after only {done} of {voxels} voxels were given a thread")
 
     def _cuModuleLoadData(self, module, code):
         if code != (ROOT / "ribprint" / "filters.ptx").read_bytes():
@@ -149,6 +171,7 @@ class FakeCuda:
         out._obj.value = held.ctypes.data
 
     def _cuMemFree_v2(self, buffer):
+        self.partly.pop(buffer.value, None)
         if self.buffers.pop(buffer.value, None) is None:
             self.problems.append("freed a buffer that isn't there")
 
@@ -156,37 +179,86 @@ class FakeCuda:
         self.block(to.value, size.value)[:] = np.frombuffer(c.string_at(source.value, size.value), np.uint8)
 
     def _cuMemcpyDtoH_v2(self, to, source, size):
+        if self.waiting:
+            self.problems.append("a result was fetched before its launch was waited for")
+        self.whole(source.value)
         c.memmove(to.value, self.block(source.value, size.value).ctypes.data, size.value)
 
     def _cuLaunchKernel(self, function, grid, gy, gz, threads, ty, tz, shared, stream, params, extra):
+        """One launch: a thread for each voxel from `first` on, `grid` blocks of `threads`."""
         def arg(i, kind):
             return kind.from_address(params[i]).value
+        blur = function.value == 12
+        if len(params) != (9 if blur else 8) or (gy, gz, ty, tz) != (1, 1, 1, 1):
+            self.problems.append("a launch the kernels aren't written for")
+        if self.waiting:
+            self.problems.append("a launch was sent before the one before it was waited for")
+        self.waiting = True
         source, to = arg(0, c.c_void_p), arg(1, c.c_void_p)
-        nx, ny, nz, how, radius = (arg(i, c.c_int) for i in range(2, 7))
+        nx, ny, nz, how, radius, first = (arg(i, c.c_int) for i in range(2, 8))
         n = nx * ny * nz
-        if grid * threads < n:
-            self.problems.append("not every voxel was given a thread")
-        if function.value == 12:
-            weight = self.block(arg(7, c.c_void_p), 8 * (radius + 1)).view(np.float64)
-            out = blur_kernel(self.block(source, 4 * n).view(np.float32).reshape(nz, ny, nx), how, radius, weight)
-            if self.wrong == "blur":            # off by the smallest step a float32 can take
-                out.flat[n // 2] = np.nextafter(out.flat[n // 2], np.float32(np.inf))
-            self.block(to, 4 * n).view(np.float32)[:] = out.ravel()
+        last = min(n, first + grid * threads)
+        size = 4 if blur else 1
+        self.whole(source)
+        if first == 0:
+            # A new step. Its output is spoiled first, so that a voxel no launch of the step
+            # reaches shows up as a wrong answer (a real card would quietly keep an old value).
+            self.block(to, size * n)[:] = 0xA5
+            self.partly[to] = (n, 0)
+            self.kept = None
+        done = self.partly.get(to, (n, 0))[1]
+        if first > done:
+            self.problems.append(f"voxels {done} to {first} were skipped between two launches")
+        self.partly[to] = (n, max(done, last))
+        self.kernel("blur" if blur else "grow", (params, grid, threads),
+                    (source, to, (nz, ny, nx), how, radius, first, last, arg(8, c.c_void_p) if blur else None))
+        taps = (last - first) * (2 * radius + 1)
+        took = (taps / self.speed if taps else 0.0) + self.stalls.get(len(self.launches), 0.0)
+        self.launches.append((taps, took))
+        self.now += took
+
+    def kernel(self, name, launch, args):
+        """The kernel's answer for voxels `first` to `last`, worked out in NumPy."""
+        source, to, shape, how, radius, first, last, weights = args
+        n = shape[0] * shape[1] * shape[2]
+        key = (name, source, to, shape, how, radius)
+        if self.kept is None or self.kept[0] != key:        # worked out once for all launches of a step
+            if name == "blur":
+                weight = self.block(weights, 8 * (radius + 1)).view(np.float64)
+                out = blur_kernel(self.block(source, 4 * n).view(np.float32).reshape(shape), how, radius, weight)
+                if self.wrong == "blur":        # off by the smallest step a float32 can take
+                    out.flat[n // 2] = np.nextafter(out.flat[n // 2], np.float32(np.inf))
+            else:
+                out = grow_kernel(self.block(source, n).reshape(shape) != 0, how, radius)
+                if self.wrong == "grow":
+                    out.flat[n // 2] ^= True
+            self.kept = (key, out.ravel())
+        out = self.kept[1]
+        if name == "blur":
+            self.block(to, 4 * n).view(np.float32)[first:last] = out[first:last]
         else:
-            out = grow_kernel(self.block(source, n).reshape(nz, ny, nx) != 0, how, radius)
-            if self.wrong == "grow":
-                out.flat[n // 2] ^= True
-            self.block(to, n)[:] = out.ravel()
+            self.block(to, n)[first:last] = out[first:last]
+
+
+class PtxCard(FakeCuda):
+    """FakeCuda, but its launches run the shipped kernels themselves (ribprint/filters.ptx),
+    instruction by instruction, in tests/ptx_interpreter.py."""
+    KERNELS = ptx_interpreter.parse((ROOT / "ribprint" / "filters.ptx").read_text(encoding="ascii"))
+
+    def kernel(self, name, launch, args):
+        params, grid, threads = launch
+        ptx_interpreter.Launch(self.KERNELS[name], params, grid, threads, self.buffers, self.problems).run()
 
 
 class card:
     """`with card(...) as fake:` the search finds this stand-in instead of a real driver.
-    On leaving, nothing may be left behind and nothing may have been used out of bounds."""
-    def __init__(self, **kw):
-        self.fake = FakeCuda(**kw)
+    On leaving, nothing may be left behind and nothing may have been used out of bounds.
+    `card(ptx=True)` runs the compiled kernels themselves (PtxCard)."""
+    def __init__(self, ptx=False, **kw):
+        self.fake = (PtxCard if ptx else FakeCuda)(**kw)
 
     def __enter__(self):
-        self.patch = patch.object(acc, "_load", return_value=self.fake)
+        self.patch = patch.multiple(acc, _load=lambda: self.fake, clock=lambda: self.fake.now)
         self.patch.start()
         return self.fake
 
@@ -195,6 +267,7 @@ class card:
         if kind is None:
             f = self.fake
             assert not f.problems, f.problems
+            assert not f.waiting, "the last launch was never waited for"
             assert f.contexts == 0 and not f.buffers and not f.left_behind, (f.contexts, len(f.buffers), f.left_behind)
 
 
@@ -350,6 +423,59 @@ def test_check_turns_down_a_card_that_differs():
         assert state["device"] == FakeCuda.NAME and "reason" not in state and "free_mb" not in state, state
 
 
+def test_compiled_kernels_give_the_same_numbers():
+    """The kernels a card is given are the compiled file, filters.ptx, not filters.cu. Run
+    instruction by instruction (tests/ptx_interpreter.py), every instruction in it, they
+    must give the CPU's numbers: in the check at the start of every search, and at the
+    edges (a blur wider than the volume, a slice or a row of one voxel, launches that end
+    part-way through a block of threads)."""
+    if not scipy_adds_like_the_kernels():
+        return
+    for k in PtxCard.KERNELS.values():
+        k.ran.clear()
+    state, said = {}, []
+    with card(ptx=True) as fake:
+        with acc.search("gpu", said.append, state):
+            pass
+    assert said == [READY] and "reason" not in state and fake.count["cuLaunchKernel"] > 100, (said, state)
+    with card(ptx=True):
+        driver = acc.Driver(dict(grow=0, blur=0, batches=0))
+        driver.open()
+        try:
+            for shape, sigma in (((2, 3, 140), (1.6, 1.6, 0.4)), ((13, 1, 70), (2.2, 0.9, 3.1)),
+                                 ((1, 33, 29), (0.6, 4.0, 1.0))):
+                src = sample(shape, seed=sum(shape))
+                steps, halo = acc._blur_steps(sigma)
+                assert np.array_equal(driver.run(src, "blur", steps, halo, most_voxels=256),
+                                      ndi.gaussian_filter(src, sigma)), (shape, sigma)
+            src = sample((3, 9, 31), seed=1)            # a blur of radius 0: the center times its weight
+            assert np.array_equal(driver.run(src, "blur", [(1, 0, np.array([0.5]))], 0, most_voxels=256), src * 0.5)
+            # Mirrored at both ends, again and again: blurs of every radius class wider than the volume.
+            # The compiled loop handles taps in fours, each with its own copy of the mirroring.
+            for axis in range(3):
+                for n in range(1, 6):
+                    for radius in range(8, 12):
+                        sigma = [0.0, 0.0, 0.0]
+                        sigma[axis] = radius / 4
+                        shape = [2, 3, 2]
+                        shape[axis] = n
+                        src = sample(tuple(shape), seed=n + radius)
+                        steps, halo = acc._blur_steps(sigma)
+                        assert steps[0][1] == radius
+                        assert np.array_equal(driver.run(src, "blur", steps, halo), ndi.gaussian_filter(src, sigma)), (axis, n, radius)
+            for shape, (nxy, nz), above in (((3, 14, 25), (2, 4), 900), ((21, 1, 1), (1, 3), 350), ((1, 19, 41), (3, 0), 850),
+                                            ((6, 20, 30), (2, 9), 1000)):
+                mask = sample(shape, seed=4) > above
+                want = segment._grow_steps(mask, nxy, nz)
+                assert 0.3 < want.mean() < 0.7, (shape, want.mean())      # wrong either way would show
+                assert np.array_equal(driver.run(mask, "grow", acc._grow_steps(nxy, nz), nz, most_voxels=512), want), (shape, nxy, nz)
+        finally:
+            driver.close()
+    for name, k in PtxCard.KERNELS.items():
+        idle = sorted(set(range(len(k.code))) - k.ran)
+        assert not idle, f"{name}: instructions no test reached, add a case that does: {[k.code[i] for i in idle]}"
+
+
 def test_any_failure_ends_on_the_cpu():
     """Whatever goes wrong with the card, at whatever point, the filter that was running is
     done again on the CPU from its untouched input, and so is the rest of the search."""
@@ -362,6 +488,7 @@ def test_any_failure_ends_on_the_cpu():
         with acc.search("gpu", print, {}):
             start = dict(fake.count)
     for fail, why in (({"cuInit": (0, 3)}, acc.WHY_START),                       # the driver won't start
+                      ({"cuCtxSynchronize": (2, 702)}, acc.WHY_START),           # 702: ran too long, during the check
                       ({"cuDeviceGet": (0, 101)}, acc.WHY_START),
                       ({"cuCtxCreate_v2": (0, 304)}, acc.WHY_START),
                       ({"cuCtxCreate_v2": (0, 2)}, acc.WHY_MEMORY),              # 2: the driver's "out of memory"
@@ -372,6 +499,7 @@ def test_any_failure_ends_on_the_cpu():
                       ({"cuMemAlloc_v2": (1, 2)}, acc.WHY_MEMORY),               # no room, during the check
                       ({"cuLaunchKernel": (start["cuLaunchKernel"] + 2, 719)}, acc.WHY_FILTER),    # mid-filter
                       ({"cuMemcpyDtoH_v2": (start["cuMemcpyDtoH_v2"], 719)}, acc.WHY_FILTER),
+                      ({"cuCtxSynchronize": (start["cuCtxSynchronize"] + 1, 702)}, acc.WHY_FILTER),
                       ({"cuMemcpyHtoD_v2": (start["cuMemcpyHtoD_v2"], RuntimeError("C:\\Users\\Jane Doe\\x"))}, acc.WHY_FILTER),
                       ({"cuMemAlloc_v2": (start["cuMemAlloc_v2"] + 1, 2)}, acc.WHY_MEMORY)):
         state, said = {}, []
@@ -403,6 +531,85 @@ def test_any_failure_ends_on_the_cpu():
             assert np.array_equal(acc.gaussian_filter(src, [1.1, 0.9, 0.65]), want_blur)
     assert (state["blur"], state["grow"], state["reason"]) == (1, 0, acc.WHY_FILTER), state
     assert len(said) == 2 and said[0] == READY and "cuLaunchKernel (719)" in said[1], said
+
+
+def test_launch_sizes_follow_the_time_they_take():
+    """How the size of the next launch is chosen, for each kernel and direction on its own:
+    double after a quick launch of the full size (up to PACE_MOST), halve after a long one
+    (down to PACE), and leave the card alone after STRIKES slow launches of the smallest
+    size in a row, of whatever kind."""
+    with card():
+        d = acc.Driver({})
+    x, z, grow = ("blur", 2), ("blur", 0), ("grow", 1)
+    pace = lambda key: d.pace.get(key, acc.PACE)        # noqa: E731
+    quick, fair = acc.BRISK / 2, (acc.BRISK + acc.LONG) / 2
+    long, slow = (acc.LONG + acc.SLOW) / 2, acc.SLOW * 2
+    d.keep_pace(x, quick, False)            # the end of a step, shorter than the rest: says nothing
+    assert pace(x) == acc.PACE
+    for _ in range(40):
+        d.keep_pace(x, quick, True)
+    assert (pace(x), pace(z), pace(grow)) == (acc.PACE_MOST, acc.PACE, acc.PACE)
+    d.keep_pace(x, fair, True)
+    assert pace(x) == acc.PACE_MOST
+    d.keep_pace(x, slow, True)
+    assert pace(x) == acc.PACE_MOST // 2 and d.strikes == 0
+    for _ in range(40):
+        d.keep_pace(x, long, True)
+    assert pace(x) == acc.PACE and d.strikes == 0                    # long, not slow: kept at the smallest
+    for _ in range(acc.STRIKES - 1):
+        d.keep_pace(x, slow, True)
+    d.keep_pace(x, quick, False)            # a short end of a step proves nothing either way
+    assert d.strikes == acc.STRIKES - 1
+    d.keep_pace(grow, fair, True)           # a full launch in time, of any kind: the count starts again
+    assert d.strikes == 0
+    for _ in range(acc.STRIKES - 1):
+        d.keep_pace(z, slow, True)
+    try:
+        d.keep_pace(grow, slow, False)      # slow is slow, whichever kernel or direction
+        raise AssertionError("a card this slow should be left alone")
+    except acc.Slow as error:
+        assert acc._why(error, acc.WHY_FILTER) == acc.WHY_SLOW and str(error).startswith("grow launches took")
+
+
+def test_slow_cards_get_short_launches():
+    """A card is busy until a launch is over, and Windows resets a card that stays busy for
+    about two seconds. So a step goes to the card in launches whose size follows the time
+    they take (on the stand-in's made-up clock here). A step is done whole whatever the
+    sizes, a hiccup doesn't lose the card, and a card too slow even for the smallest
+    launches is left alone, the CPU doing the rest, with the same result."""
+    if not scipy_adds_like_the_kernels():
+        return
+    src = sample((40, 128, 128), seed=5)
+    sigma = [1.1, 0.9, 0.65]
+    want = ndi.gaussian_filter(src, sigma)
+    with card() as fake:
+        with acc.search("gpu", print, {}):
+            checked = len(fake.launches)                # launches of the check at the start
+    for speed, stalls, slow in ((1e12, {}, False), (1e9, {}, False), (2e8, {}, False),
+                                (1e9, {checked: 0.4, checked + 1: 0.4}, False),     # two hiccups: still in use
+                                (4e7, {}, True)):
+        state, said = {}, []
+        with card(speed=speed, stalls=stalls) as fake:
+            with acc.search("gpu", said.append, state):
+                assert len(fake.launches) == checked
+                assert np.array_equal(acc.gaussian_filter(src, sigma), want), speed
+                middle = len(fake.launches)
+                assert np.array_equal(acc.gaussian_filter(src, sigma), want), speed
+        first, second = fake.launches[checked:middle], fake.launches[middle:]
+        work = first + second
+        assert all(taps <= acc.PACE_MOST * 1.01 for taps, _ in work)
+        if slow:
+            assert state["reason"] == acc.WHY_SLOW and state["blur"] == 0 and not second, state
+            assert sum(took > acc.SLOW for _, took in work) == acc.STRIKES, work
+            assert len(said) == 2 and acc.WHY_SLOW in said[1] and "The result is the same." in said[1], said
+            assert all(taps <= acc.PACE * 1.01 for taps, _ in work)        # it never got more than the smallest
+        else:
+            assert "reason" not in state and state["blur"] == 2, (speed, state)
+            assert max(took for _, took in work) <= acc.SLOW + max(stalls.values(), default=0), work
+        if speed == 2e8:            # about 20 ms a launch: they stay the smallest, two to a step
+            assert len(first) == len(second) == 6 and all(taps <= acc.PACE for taps, _ in work), work
+        if speed == 1e12:           # quick: they grow, so the next time each step needs a single launch
+            assert len(first) == 6 and len(second) == 3, work
 
 
 def test_small_steps_stay_on_the_cpu():
@@ -536,7 +743,10 @@ if __name__ == "__main__":
     test_no_nvidia_card_is_the_ordinary_case()
     test_filters_match_the_cpu()
     test_check_turns_down_a_card_that_differs()
+    test_compiled_kernels_give_the_same_numbers()
     test_any_failure_ends_on_the_cpu()
+    test_launch_sizes_follow_the_time_they_take()
+    test_slow_cards_get_short_launches()
     test_small_steps_stay_on_the_cpu()
     test_whole_search_is_the_same()
     test_app_says_what_the_search_ran_on()

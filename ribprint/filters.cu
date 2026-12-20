@@ -1,4 +1,6 @@
 // Ribprint volume filters. Arrays are contiguous and ordered z, y, x.
+// One launch does the voxels from `first` on, one per thread, so a big array can be done in
+// several short launches: a launch that runs for seconds can make Windows reset the display.
 __device__ int reflect(int i, int n) {
     i %= 2*n;
     if (i < 0) i += 2*n;
@@ -6,8 +8,8 @@ __device__ int reflect(int i, int n) {
 }
 
 extern "C" __global__ void blur(const float *src, float *dst, int nx, int ny, int nz,
-                                int axis, int radius, const double *weight) {
-    int i = blockDim.x * blockIdx.x + threadIdx.x;
+                                int axis, int radius, int first, const double *weight) {
+    int i = first + blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= nx*ny*nz) return;
     int step = axis == 0 ? nx*ny : axis == 1 ? nx : 1;
     int n = axis == 0 ? nz : axis == 1 ? ny : nx;
@@ -25,8 +27,8 @@ extern "C" __global__ void blur(const float *src, float *dst, int nx, int ny, in
 }
 
 extern "C" __global__ void grow(const unsigned char *src, unsigned char *dst,
-                                int nx, int ny, int nz, int mode, int radius) {
-    int i = blockDim.x * blockIdx.x + threadIdx.x;
+                                int nx, int ny, int nz, int mode, int radius, int first) {
+    int i = first + blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= nx*ny*nz) return;
     int xy = nx*ny, z=i/xy, x=i%nx, y=(i/nx)%ny;
     bool v = src[i];

@@ -7,6 +7,8 @@
 #     release (Releases page).
 #   - A tag also publishes a GitHub release with the three files, marked as the
 #     newest release (not a pre-release).
+#   - "Run workflow" on another branch keeps the three files as run artifacts for
+#     three days, to try a change on a real computer before it reaches main.
 # While the repository is private, builds use the free monthly GitHub Actions
 # minutes (a Mac minute counts as 10), so bundle changes into fewer pushes.
 name: Build downloads
@@ -57,11 +59,11 @@ jobs:
       - name: Graphics card option tests
         run: python tests/test_acceleration.py
       # The compiled kernels (ribprint/filters.ptx) can't be read by eye, so they are built
-      # again from their source and compared byte for byte. NVIDIA's compiler is only
-      # used here; it is not packed into the app.
+      # again from their source and compared byte for byte. NVIDIA's compiler (from 2017,
+      # checked against its SHA-256) is only used here; it is not packed into the app.
       - name: Check the compiled kernels against their source
         run: |
-          pip install --require-hashes --no-deps -r packaging/nvrtc.txt
+          python packaging/compile_filters.py --fetch
           python packaging/compile_filters.py --check
 
   build:
@@ -209,6 +211,13 @@ jobs:
           path: out/*
           if-no-files-found: error
           retention-days: 1
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        with:
+          name: ribprint-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 3
       - uses: actions/upload-artifact@v6
         if: failure()                # the reports are also printed in the log above
         continue-on-error: true

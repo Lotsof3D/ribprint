@@ -241,9 +241,12 @@ above). There is nothing to install first. Then:
    model: it does the same sums as the processor, and at the start of every search
    ribprint tries it on a small made-up volume and leaves it alone if a single
    number differs. If the card fails part-way, that step is done again on the
-   processor. Without an NVIDIA card (and on a Mac) everything runs as before. The
-   card needs to be an RTX 20, GTX 16 or newer with an up-to-date driver; older
-   ones are skipped. The app and `report.json` say what each search ran on.
+   processor. Without an NVIDIA card (and on a Mac) everything runs as before. Most
+   NVIDIA cards from 2012 on can help (a GeForce GTX 650 or newer, including every
+   RTX), with an NVIDIA driver from late 2017 or newer. The card gets its work in
+   pieces of a few milliseconds, so the screen keeps redrawing while it works, and a
+   card that turns out much slower than the processor is left alone. The app and
+   `report.json` say what each search ran on.
    While bone and cartilage are being found, the top-down view steps up and down
    through the scan and colors in what has been found so far, so you can watch it.
    Those colors are only a preview: the finished result replaces them, and if the
@@ -383,8 +386,10 @@ The best scan to use is a plain chest or chest-and-belly CT in the soft-tissue
 
 The NVIDIA graphics card option was compared with the processor on all of these scans
 and on the fake ones: the same model, voxel for voxel. That comparison ran the card's
-kernel code on a processor (a stand-in for the card), cut into small batches, and with
-the card made to fail part-way. On a real card, one model has been tried so far (an
+kernel code on a processor (a stand-in for the card), cut into small batches and short
+launches, and with the card made to fail part-way. The compiled file a card is given is
+also run instruction by instruction on an ordinary computer, and gives the processor's
+numbers. On a real card, one model has been tried so far (an
 RTX 2060): there the check at the start of the search passed, and the card ran its
 steps of a search without a failure. A whole model made with a real card has not yet
 been compared with the processor's voxel for voxel, which is one reason the app checks
@@ -549,13 +554,15 @@ rib) and contrast dye in a cartilage-bright bowel wall, all of which must be lef
 without losing any rib. No real patient data is in this repository.
 
 `test_acceleration.py` checks the NVIDIA graphics card option on any computer, with
-a stand-in for the card: batches, low graphics memory, the check against the
-processor at the start of a search, and going back to the processor when the card
-fails. `ribprint/filters.ptx` holds the two compiled kernels the card runs; their
-source is `ribprint/filters.cu`. Every build compiles that source again and compares
-the result with the shipped file byte for byte (`packaging/compile_filters.py
---check`, which needs NVIDIA's compiler from `packaging/nvrtc.txt` but no graphics
-card). `tests/window_navigation.py` is run by hand on a desktop: it opens the real
+a stand-in for the card: batches, short launches that follow the card's speed, low
+graphics memory, the check against the processor at the start of a search, and going
+back to the processor when the card fails or is too slow. `ribprint/filters.ptx` holds
+the two compiled kernels the card runs; their source is `ribprint/filters.cu`. The
+tests also run that compiled file instruction by instruction (`tests/ptx_interpreter.py`)
+and compare it with the processor. Every build compiles the source again and compares
+the result with the shipped file byte for byte (`packaging/compile_filters.py --check`,
+which fetches NVIDIA's 2017 compiler with `--fetch` and needs no graphics card). That
+old compiler is on purpose: its output loads on the most cards and drivers. `tests/window_navigation.py` is run by hand on a desktop: it opens the real
 window and clicks through painting and jumping between ribs.
 
 ## How the downloads are made

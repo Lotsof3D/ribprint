@@ -9,3 +9,5 @@ venv/
 *.stl
 *.dcm
 selftest*.txt
+# NVIDIA's compiler, fetched by packaging/compile_filters.py --fetch (NVIDIA's license; never committed)
+packaging/nvrtc/
