@@ -31,7 +31,9 @@ const st = { info: null, pos: { x: 0, y: 0, z: 0 }, tool: "look", label: 2, hasL
   busy: false, task: "", stale3d: false, summary: "", page: "scan", goView: false, fixRebuild: false };
 let viewer3d = null, had3d = false;
 let pieces3d = { gen: -1, names: [], ml: [] };   // the separate bones of the 3D preview, by number
-let printSize = null;   // life-size X, Y, Z of the print in mm: { mm, preview }, only while it matches the model
+// life-size X, Y, Z of the print in mm, only while it matches the model: { mm (without the metal at the skin),
+// skinMm (with it), preview }. After an export only the size of what was saved is known.
+let printSize = null;
 let reviewSpots = [], reviewIndex = -1;   // spots to check (see prepareReview)
 
 function setLog(text, isErr) { const l = $("#log"); l.textContent = text; l.classList.toggle("err", !!isErr); l.title = text; }
@@ -96,7 +98,7 @@ function enable() {
   $("#btnPreview").classList.toggle("nudge", lab && idle && (st.stale3d || !had3d));
   $("#previewHint").textContent = !open ? "" : !lab ? "Turns on once step 1 has found bone and cartilage." :
     !had3d ? "Press it to see the model in 3D." : st.stale3d ? "The 3D model is out of date. Press this to show your latest changes. Until then a click on the old model still finds that spot on the slices." :
-    !printSize ? "Press it to see the print size." : "";
+    "";
   $("#t3d").textContent = had3d
     ? (st.stale3d ? (st.tool === "blob" || st.tool === "lasso" ? "out of date · press “Update 3D preview” before deleting"
         : "out of date · press “Update 3D preview” to show your latest changes · a click still finds that spot on the slices")
@@ -353,7 +355,9 @@ async function afterJob(s) {
     if (out.contrast_ml > 0) gone.push(`blood made bright by contrast dye (heart and big blood vessels, ${Math.round(out.contrast_ml)} ml)`);
     if (out.dye_ml > 0) gone.push("contrast dye in the bowel");
     const metal = x.metal || {};
-    if (metal.skin_ml > 0) gone.push("metal at the skin (such as ECG leads)");
+    const skinText = metal.skin_pieces > 0 ? ` ${metal.skin_pieces} piece(s) of metal on the skin (skin markers, ECG leads ` +
+      "or pads): shown in purple in 3D, not part of the model, and printed only if you check “Print the markers and metal " +
+      "on the skin” in step 4." : metal.skin_ml > 0 ? " Left out metal at the skin (such as ECG leads)." : "";
     if (metal.with_dye_ml > 0) gone.push("contrast dye as bright as metal");
     const joins = (x.cartilage_joins || []).length, open = (x.cartilage_gaps_open || []).length;
     const boneJoins = (x.bone_joins || []).length;
@@ -367,7 +371,7 @@ async function afterJob(s) {
       ((x.spine_notes || []).length ? " On the spine, worth a look: " + x.spine_notes.join(" ") : "");
     setModelPick();
     const metalText = metal.pieces ? `, ${metal.pieces} metal piece(s) (pink on the slices, gray in 3D)` : "";
-    st.summary = `Found ${x.discs ?? 0} spinal discs, ${x.calcium_spots ?? 0} possible calcium spot(s)${metalText}, and repaired ${gaps} gaps.` + marks +
+    st.summary = `Found ${x.discs ?? 0} spinal discs, ${x.calcium_spots ?? 0} possible calcium spot(s)${metalText}, and repaired ${gaps} gaps.` + skinText + marks +
       spineNote + (gone.length ? ` Left out ${gone.join(" and ")}.` : "") + (x.chest_only ? " Kept the chest height." : "");
     setLog(st.summary + " Check the slices and touch up anything that's off.");
     showNotice(x.warnings || []);
@@ -387,7 +391,10 @@ async function afterJob(s) {
     setLog(s.result && s.result.message ? s.result.message : "Made the copy without patient details.");
   } else if (s.task === "exporting") {
     const res = s.result || {};
-    if (res.size_mm) printSize = { mm: res.size_mm.map(v => v / res.scale), preview: false };
+    if (res.size_mm) {
+      const mm = res.size_mm.map(v => v / res.scale);
+      printSize = res.skin_metal ? { skinMm: mm, preview: false } : { mm, preview: false };
+    }
     if (res.print_warnings && res.print_warnings.length) showNotice(res.print_warnings);
     setLog((s.result && s.result.model === "found" ? "Saved the model as found, before the automatic fixes. " : "") +
            (s.result && s.result.turned_down && s.result.turned_down.length
@@ -728,13 +735,17 @@ async function show3d(r, keepCamera) {
   await viewer3d.setParts(r.parts, keepCamera); had3d = true;
   // bones deleted with a click on this model since it was built (it is kept when switching models)
   if (r.hidden && r.hidden.length) viewer3d.setHidden(r.hidden);
-  printSize = r.size_mm ? { mm: r.size_mm, preview: true } : null;
+  // with no metal at the skin in the kept height, printing it changes nothing
+  printSize = r.size_mm ? { mm: r.size_mm, skinMm: r.size_with_skin_metal_mm || r.size_mm, preview: true } : null;
   const marks = viewer3d.parts.filter(p => MARK_NAMES.includes(p.name));
   $("#btnMarks").hidden = !marks.length;
   $("#btnMarks").classList.toggle("on", marks.some(p => p.visible));
   const metal = viewer3d.parts.find(p => p.name === "metal");
   $("#btnMetal").hidden = !metal;
   $("#btnMetal").classList.toggle("on", !!(metal && metal.visible));
+  const skin = viewer3d.parts.find(p => p.name === "skin_metal");
+  $("#btnSkin").hidden = !skin;
+  $("#btnSkin").classList.toggle("on", !!(skin && skin.visible));
   pieces3d = { gen: r.gen ?? -1, names: r.names || [], ml: r.ml || [], sliceMap: r.slice_map };
 }
 function hover3d(e) {
@@ -884,26 +895,46 @@ $("#btnSpecks").onclick = async () => {
 
 // ---------- print size and printer fit ----------
 function updatePrintSize() {
-  $("#printMeasure").hidden = !printSize;
-  if (!printSize) return;
-  const scale = +$("#s_scale").value, size = printSize.mm.map(v => v * scale / 100);
-  $("#modelSize").textContent = (printSize.preview ? "Print size, from the 3D preview: " : "Print size: ") +
-    size.map(v => v.toFixed(0)).join(" × ") + " mm (width × depth × height)";
-  const bed = ["X", "Y", "Z"].map(a => $("#bed" + a).valueAsNumber);
+  // The printer box stays once there's a model, so the printer's size can always be typed in.
+  // The print's size is only shown while it matches the model (and the markers choice).
+  const lab = !!st.hasLabels;
+  $("#printMeasure").hidden = !lab;
+  $("#skinPrint").hidden = !hasSkinMetal();
+  if (!lab) return;
+  const withSkin = hasSkinMetal() && $("#printSkin").checked;
+  const life = printSize && (withSkin ? printSize.skinMm : printSize.mm);
   const status = $("#fitStatus"), button = $("#btnFit");
   status.classList.remove("err"); button.hidden = true;
+  if (!life) {
+    $("#modelSize").textContent = !had3d ? "Build the 3D preview to see the print size."
+      : printSize ? "Press “Update 3D preview” to see the print size " + (withSkin ? "with" : "without") + " the markers and metal on the skin."
+      : "The model has changed since the 3D preview was built. Press “Update 3D preview” to see the print size.";
+    status.textContent = "The fit check needs the print size.";
+    return;
+  }
+  const scale = +$("#s_scale").value, size = life.map(v => v * scale / 100);
+  $("#modelSize").textContent = (printSize.preview ? "Print size, from the 3D preview: " : "Print size: ") +
+    size.map(v => v.toFixed(0)).join(" × ") + " mm (width × depth × height)" +
+    (withSkin ? ", with the markers and metal on the skin" : "");
+  const bed = ["X", "Y", "Z"].map(a => $("#bed" + a).valueAsNumber);
   if (!bed.every(v => Number.isFinite(v) && v > 0)) { status.textContent = "Enter all three sizes to check."; return; }
   const over = ["width", "depth", "height"].filter((_, i) => size[i] > bed[i] + 1e-8);
   if (!over.length) { status.textContent = "Fits standing as it is. Check in your slicer too."; return; }
   status.classList.add("err");
   status.textContent = "Too big for this printer: " + over.join(", ") + ".";
-  const fit = Math.floor(Math.min(...bed.map((v, i) => 100 * v / printSize.mm[i])) + 1e-8);
+  const fit = Math.floor(Math.min(...bed.map((v, i) => 100 * v / life[i])) + 1e-8);
   if (fit < +$("#s_scale").min) { status.textContent += " Try turning it in your slicer, or printing it in parts."; return; }
   button.textContent = `Shrink every part together to ${fit}%`;
   button.hidden = false; button.disabled = st.busy;
   button.onclick = () => { $("#s_scale").value = fit; $("#s_scale").dispatchEvent(new Event("input")); };
 }
+// metal found on the skin by the last search (skin markers, ECG leads): shown in 3D, printed only if chosen
+function hasSkinMetal() {
+  const m = st.hasLabels && st.info && st.info.extra && st.info.extra.metal;
+  return !!(m && m.skin_pieces > 0);
+}
 for (const id of ["#bedX", "#bedY", "#bedZ", "#s_scale"]) $(id).addEventListener("input", updatePrintSize);
+$("#printSkin").addEventListener("change", updatePrintSize);
 for (const id of ["#bedX", "#bedY", "#bedZ"]) $(id).addEventListener("change", () => {
   const bed = ["X", "Y", "Z"].map(a => $("#bed" + a).valueAsNumber);
   if (bed.every(v => Number.isFinite(v) && v > 0))       // remembered for next time
@@ -1071,9 +1102,17 @@ $("#btnMetal").onclick = () => {
   metal.visible = !metal.visible;
   $("#btnMetal").classList.toggle("on", metal.visible); viewer3d.draw();
 };
+// show or hide the metal on the skin: for looking only, printed only if chosen at export
+$("#btnSkin").onclick = () => {
+  const skin = viewer3d ? viewer3d.parts.find(p => p.name === "skin_metal") : null;
+  if (!skin) return;
+  skin.visible = !skin.visible;
+  $("#btnSkin").classList.toggle("on", skin.visible); viewer3d.draw();
+};
 $("#btnExport").onclick = async () => {
   const folder = await chooseFolder("Choose where to save the print files (each export gets a new folder inside it)");
-  if (folder) start("export", { folder, fill_hollows: $("#fillHollows").checked, title: $("#title").value, scale: +$("#s_scale").value / 100 });
+  if (folder) start("export", { folder, fill_hollows: $("#fillHollows").checked, skin_metal: hasSkinMetal() && $("#printSkin").checked,
+                                title: $("#title").value, scale: +$("#s_scale").value / 100 });
 };
 $("#btnAnon").onclick = async () => {
   const folder = await chooseFolder("Choose an EMPTY folder for the copy without patient details");

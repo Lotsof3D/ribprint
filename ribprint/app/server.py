@@ -359,7 +359,8 @@ def make_handler(app: App):
                     return self._json({"ok": True})
                 if p == "/api/export":
                     S.export(data["folder"], data.get("title") or "3D model from CT scan", data.get("scale", 1.0),
-                             fill_hollows=data.get("fill_hollows") is True)
+                             fill_hollows=data.get("fill_hollows") is True,
+                             skin_metal=data.get("skin_metal") is True)
                     return self._json({"ok": True})
                 if p == "/api/quit":
                     tlog.closed_normally()

@@ -148,8 +148,9 @@ class Settings:
     metal_halo_mm: float = 1.5        # metal also brightens the voxels right around it: before bone and
                                       #    cartilage are looked for, the metal and this far around it are
                                       #    filled in from the tissue just outside, so bone isn't fattened
-    metal_skin_mm: float = 3.0        # metal lying at the skin or outside the body (ECG leads and pads,
-                                      #    cables, jewelry) is not an implant: left out
+    metal_skin_mm: float = 3.0        # metal lying at the skin or outside the body (skin markers, ECG leads
+                                      #    and pads, cables, jewelry) is not an implant: never part of the
+                                      #    model, but kept apart ("skin_metal") to show, or print if chosen
 
 
 # What each automatic fix added, as marked in segment()'s "fixes" volume (uint8, one
@@ -1835,8 +1836,9 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     body = body_mask(hu)
     vox_ml = np.prod(spacing) / 1000.0
     metal = np.zeros(hu.shape, bool)
-    metal_info = {"can_find": False, "scan_max_hu": None, "skin_ml": 0.0, "with_dye_ml": 0.0,
+    metal_info = {"can_find": False, "scan_max_hu": None, "skin_ml": 0.0, "skin_pieces": 0, "with_dye_ml": 0.0,
                   "with_shoulders_ml": 0.0}
+    skin_vox = np.zeros((0, 3), np.int32)
     src = hu
     if s.find_metal:
         step(0.01, "Looking for metal")
@@ -1847,8 +1849,13 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
                 "from bone: no metal looked for")
         if skin.any():
             metal_info["skin_ml"] = round(float(skin.sum() * vox_ml), 2)
-            log(f"Left out metal at the skin or outside the body ({metal_info['skin_ml']:.2f} ml): "
-                "probably ECG leads or pads, cables or jewelry")
+            metal_info["skin_pieces"] = int(ndi.label(skin, np.ones((3, 3, 3), bool))[1])
+            # kept as voxel positions (small), never in the model: the app can show it, and print
+            # it only when chosen
+            skin_vox = np.argwhere(skin).astype(np.int32)
+            log(f"Metal at the skin or outside the body ({metal_info['skin_pieces']} piece(s), "
+                f"{metal_info['skin_ml']:.2f} ml): skin markers, ECG leads or pads, cables or jewelry. "
+                "Not part of the model")
         if metal.any() or skin.any():
             # bone and cartilage are looked for with the metal (and its glow) filled in
             src = fill_in_metal(hu, metal | skin, spacing, s.metal_halo_mm)
@@ -2097,6 +2104,8 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     fixes[((kind == FIX_JOINED) & ~cart) | ((kind != FIX_JOINED) & ~bone)] = 0
     del kind
     return {"bone": bone, "cartilage": cart, "discs": discs, "calcium": calc, "metal": metal, "metal_info": metal_info,
+            # metal at the skin or outside the body (skin markers, ECG leads): (N, 3) z/y/x voxels
+            "skin_metal": skin_vox,
             "body": body, "fixes": fixes, "sealed_hollows": hollows,
             "repairs": repairs, "cartilage_gaps_open": gaps_open,
             # where one vertebra meets the next (see spine.find_joints), and places on the spine worth a look

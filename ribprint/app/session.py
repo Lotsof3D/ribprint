@@ -43,6 +43,11 @@ TURNED_DOWN_NOTE = ("Some automatic fixes were turned down by hand ({}). Hollow 
                     "would have closed can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
 AS_FOUND_NOTE = ("This model is as found, before the automatic fixes. Hollow bones, open rib ends and gaps in it "
                  "can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
+SKIN_METAL_NOTE = ("The metal at the skin is in this print, as chosen: skin markers, ECG leads or pads, cables or "
+                   "jewelry, where they lay when the scan was taken. A marker shows where it was put on the skin, not "
+                   "what is under it, and the skin shifts with breathing and posture. Only metal shows up: plastic "
+                   "or capsule markers (such as the vitamin E capsules used on MRI) aren't found. These pieces don't "
+                   "touch the model, so they need supports in the slicer.")
 # what the slice views draw for a voxel an automatic fix added, when asked to show them:
 # FIX_SHOWN + the fix's seg.FIX_* code, in place of its tissue label
 FIX_SHOWN = 10
@@ -92,6 +97,9 @@ class Session:
         self.z_range = None       # (lo, hi) slice indices kept for preview/export
         self.range_by_hand = False  # True once the user has moved the height sliders
         self.extra = {}           # results of the automatic step (repairs, loose pieces...)
+        # metal at the skin or outside the body (skin markers, ECG leads), (N, 3) z/y/x voxels:
+        # never part of the model or its edits. Shown in the 3D preview, printed only if chosen.
+        self.skin_metal = None
         self.pieces = None        # pieceslib.Pieces: the model split into separate bones
         self.pieces_gen = 0       # goes up whenever the split has to be worked out again
         self.preview_info = {}    # piece names and sizes for the 3D preview's clicks
@@ -276,6 +284,7 @@ class Session:
                 else:
                     self.source_file = folder if scan_io.is_volume_file(folder) else ""
                 self.auto = self.auto_fixed = self.fixes = None
+                self.skin_metal = None    # the last scan's markers are no part of this one
                 self.compute = {}         # the last search was of another scan
                 self.model = "fixed"      # each scan starts with the model best for printing
                 self.fix_keep, self._fix_pieces = {}, None
@@ -363,6 +372,8 @@ class Session:
         pieces = seg.fix_pieces(fixes, scan.spacing)     # for the fix sliders
         with self.lock:
             self.auto_fixed, self.fixes, self.settings = lab, fixes, st
+            sk = m.get("skin_metal")
+            self.skin_metal = sk if sk is not None and len(sk) else None
             self.fix_keep, self._fix_pieces = {}, pieces   # a new search starts with every fix, set automatically
             self.auto = self._model_labels()
             self.live = None    # the finished result takes over from the preview in one step
@@ -617,7 +628,7 @@ class Session:
             # the preview shown so far is the other model's
             self.pieces = None
             self.pieces_gen += 1
-            self.preview_info.pop("size_mm", None)
+            self._drop_size()
             kept = self._kept_previews.get(model)
             parts = None
             if kept is not None and kept["version"] == self.model_version:
@@ -630,7 +641,7 @@ class Session:
                     # bones were deleted on it with a click: it is shown again with them
                     # hidden, numbered by the split it was built with. Its size was from
                     # before those deletes, so it is left out (the export gives it).
-                    self.preview_info.pop("size_mm", None)
+                    self._drop_size()
                     self.pieces = kept["pieces"]
                     self._preview_hides = {"version": self.model_version, "pieces": list(kept["hides"])}
             self._kept_previews = {m: k for m, k in self._kept_previews.items()
@@ -726,7 +737,12 @@ class Session:
         holds, and the page shows that preview only as out of date. A preview being
         built right now is out of date too (see preview)."""
         self.model_version += 1
+        self._drop_size()
+
+    def _drop_size(self):
+        """The 3D preview's print size no longer holds (with or without the metal at the skin)."""
         self.preview_info.pop("size_mm", None)
+        self.preview_info.pop("size_with_skin_metal_mm", None)
 
     def ensure_pieces(self, progress=None):
         """The model split into separate bones (spine, each rib, breastbone...) and
@@ -923,6 +939,13 @@ class Session:
             if marks:       # for show only: never part of the print files
                 for p in viewer.parts_payload(marks, {})[0]:
                     parts.append(dict(p, onTop=True))       # also seen faintly through bone in front
+            skin = self._skin_metal_mesh(kept, self._screen)
+            if skin is not None:
+                # for show too: in the print files only when chosen at export
+                parts += viewer.parts_payload({"skin_metal": skin}, {})[0]
+                if "size_mm" in self.preview_info:      # the print's size if it is chosen
+                    self.preview_info["size_with_skin_metal_mm"] = meshlib.assembly_size(
+                        {**placed, "skin_metal": skin})
             done(parts)
             self.note("built the 3D preview")
             self.log("3D preview ready.")
@@ -957,6 +980,30 @@ class Session:
                 ball.apply_translation(mm)
                 balls.append(ball)
         return {name: trimesh.util.concatenate(balls) for name, balls in found.items() if balls}
+
+    def _skin_metal_mesh(self, z_range, screen=None):
+        """The metal found at the skin or outside the body (skin markers, ECG leads and
+        pads) in the slices z_range, as one surface, or None. With screen (see
+        _screen_map) it is placed where the 3D preview draws that spot; without, in the
+        millimeters of the print files' surfaces before they are placed."""
+        v = self.skin_metal
+        if v is None:
+            return None
+        lo, hi = z_range
+        v = v[(v[:, 0] >= lo) & (v[:, 0] < hi)]
+        if not len(v):
+            return None
+        corner = v.min(0)
+        box = np.zeros(tuple(v.max(0) - corner + 1), bool)
+        box[tuple((v - corner).T)] = True
+        sp = np.asarray(self.scan.spacing, float)
+        if screen is not None:
+            off, shift = screen
+            origin = ((corner - off) * sp)[::-1] + shift
+        else:
+            origin = ((corner - (lo, 0, 0)) * sp)[::-1]
+        # light smoothing only, as for metal in the model, so a small marker keeps its shape
+        return meshlib.mask_to_mesh(box, sp, 5, min_piece_ml=0.0, origin_mm=origin)
 
     def _no_preview(self, done):
         """Nothing is left to draw: clear any old model and say so plainly, rather
@@ -1096,11 +1143,12 @@ class Session:
         out["deleted"] = int(idx.size)
         return out
 
-    def export(self, where, title="3D model from CT scan", scale=1.0, fill_hollows=False):
+    def export(self, where, title="3D model from CT scan", scale=1.0, fill_hollows=False, skin_metal=False):
         """Save the print files into a new folder of their own inside `where`, named
         after the title and the date and time, so exports never mix or overwrite.
         fill_hollows (off unless chosen by hand) takes the sealed hollows out of the
-        one-color file only: see mesh.fill_one_color."""
+        one-color file only: see mesh.fill_one_color. skin_metal (off unless chosen by
+        hand) adds the metal at the skin (skin markers, ECG leads) as a part of its own."""
         def work():
             tlog.private(where, "folder")
             self.last_export_dir = None   # until this export is saved in full
@@ -1108,8 +1156,10 @@ class Session:
             self.progress(0.0, "Making the bone and cartilage surfaces")
             kept = self.z_range      # read once: the files and report.json must name the same slices
             # all the surfaces first: if this fails, no empty export folder is left behind
+            skin = self._skin_metal_mesh(kept) if skin_metal else None
             placed, single = meshlib.print_meshes(*self._masks(z_range=kept), scale=float(scale),
-                                                  progress=lambda t: self.progress(0.5, t))
+                                                  progress=lambda t: self.progress(0.5, t),
+                                                  extra={"skin_metal": skin} if skin is not None else None)
             filled = None
             if fill_hollows:
                 self.progress(0.78, "Filling the sealed hollows in the one-color model")
@@ -1152,6 +1202,11 @@ class Session:
                                        "metal" in placed)
             if "metal" in placed:
                 report["metal_note"] = seg.METAL_NOTE
+            if "skin_metal" in placed:
+                # chosen by hand for this export
+                report["skin_metal_note"] = SKIN_METAL_NOTE
+                note += " " + SKIN_METAL_NOTE
+                self.log("Saved the metal at the skin (skin markers, ECG leads) as a part of its own, as chosen.")
             if self.extra.get("spine_notes"):
                 note += " On the spine, worth a look: " + " ".join(self.extra["spine_notes"])
             if report["hand_edited_voxels"]:
@@ -1175,6 +1230,7 @@ class Session:
             self.log(f"Exported to {out_dir}")
             self.job["result"] = {"folder": out_dir, "files": sorted(os.listdir(out_dir)), "model": self.model,
                                   "hollows_filled": report.get("hollows_filled"), "turned_down": down,
+                                  "skin_metal": "skin_metal" in placed,
                                   "size_mm": report["assembly_size_mm"], "scale": report["scale"],
                                   "print_warnings": report["print_warnings"]}
         self._run("exporting", work)

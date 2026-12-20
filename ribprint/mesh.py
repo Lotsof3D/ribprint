@@ -290,11 +290,16 @@ def tissue_meshes(masks, spacing, smooth=15, progress=None):
     return parts
 
 
-def print_meshes(masks, spacing, scale=1.0, smooth=15, progress=None):
-    """Make aligned color parts and a separate one-color print from the same edits."""
+def print_meshes(masks, spacing, scale=1.0, smooth=15, progress=None, extra=None):
+    """Make aligned color parts and a separate one-color print from the same edits.
+    extra: {name: mesh} more parts that touch nothing else (metal at the skin, when
+    chosen), in the same millimeters as the masks' surfaces; they are parts of their
+    own and are in the one-color print too."""
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("Print scale must be a positive, finite number.")
     parts = tissue_meshes(masks, spacing, smooth, progress)
+    extra = {k: m for k, m in (extra or {}).items() if m is not None and len(m.faces)}
+    parts.update(extra)
     placed = place_for_printing(parts, scale)
     del parts
     if not placed:
@@ -318,6 +323,9 @@ def print_meshes(masks, spacing, scale=1.0, smooth=15, progress=None):
         surface = joined_meshes({"all_parts": union}, spacing, smooth,
                                 min_piece_ml={"all_parts": 0.03 if smooth else 0})
         del union
+        if extra and surface.get("all_parts") is not None:
+            # they touch nothing, so adding their closed surfaces doubles no wall
+            surface["all_parts"] = trimesh.util.concatenate([surface["all_parts"], *extra.values()])
         single = place_for_printing(surface, scale).get("all_parts")
     return placed, single
 

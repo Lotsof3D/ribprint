@@ -985,6 +985,81 @@ def test_metal_is_its_own_part():
     assert (h == 5).any(axis=(1, 2)).all()
 
 
+def test_skin_metal_shows_and_prints_only_if_chosen():
+    """Metal at the skin (skin markers, ECG leads) is no part of the model: the 3D preview
+    shows it where it lay (no piece numbers, so a click can't delete it), and the print
+    files are the same as without it unless it is chosen at export. Chosen, it is a part
+    of its own, in the one-color file too, and the size the preview gave for it holds."""
+    import trimesh
+    import zipfile
+    from ribprint import scan_io
+    from ribprint.app.session import NO_EDIT, SKIN_METAL_NOTE
+    s = Session()
+    s.scan = scan_io.Scan(hu=np.zeros((40, 40, 60), np.float32), spacing=(1.0, 1.0, 1.0), origin=(0, 0, 0))
+    s.auto = np.zeros((40, 40, 60), np.uint8)
+    s.auto[10:30, 10:30, 5:20] = 1                     # a block of bone
+    s.auto[15:25, 15:25, 26:50] = 2                    # cartilage
+    s.edits = np.full(s.auto.shape, NO_EDIT, np.uint8)
+    s.z_range, s.settings = (0, 40), seg.Settings()
+    bead = np.zeros(s.auto.shape, bool)
+    bead[18:22, 34:38, 54:58] = True                   # a marker bead, clear of the model
+    s.skin_metal = np.argwhere(bead).astype(np.int32)
+    s.extra = {"metal": {"pieces": 0, "skin_pieces": 1, "skin_ml": 0.06}}
+    got = []
+    s.preview(got.append)
+    wait(s)
+    parts = {p["name"]: p for p in got[0]}
+    assert set(parts) == {"bone", "cartilage", "skin_metal"}, set(parts)
+    assert "ids" not in parts["skin_metal"] and parts["skin_metal"]["color"] == "#A855F7"
+    # drawn where it lay, with the map a click on the model uses
+    off, shift = s._screen
+    mesh = s._skin_metal_mesh(s.z_range, s._screen)
+    mid = ((np.array([19.5, 35.5, 55.5]) - off) * 1.0)[::-1] + shift
+    assert np.abs(mesh.bounds.mean(0) - mid).max() < 0.5, (mesh.bounds.mean(0), mid)
+    without, with_skin = np.array(s.preview_info["size_mm"]), np.array(s.preview_info["size_with_skin_metal_mm"])
+    assert (with_skin >= without - 1e-9).all() and with_skin[0] > without[0] + 5
+    # an edit drops both sizes
+    s.set_range(0, 40)
+    assert "size_mm" not in s.preview_info and "size_with_skin_metal_mm" not in s.preview_info
+    s.preview(got.append)
+    wait(s)
+
+    def files(out):
+        found = {n: open(os.path.join(out, n), "rb").read() for n in os.listdir(out) if n.endswith(".stl")}
+        with zipfile.ZipFile(os.path.join(out, "print_model.3mf")) as z:
+            found["3dmodel"] = z.read("3D/3dmodel.model")
+        return found
+    with tempfile.TemporaryDirectory() as tmp:
+        s.export(tmp, "skin test")                      # not chosen: as if there were none
+        wait(s)
+        plain = files(s.job["result"]["folder"])
+        assert not s.job["result"]["skin_metal"] and "skin_metal_note" not in s.last_report
+        keep, s.skin_metal = s.skin_metal, None
+        s.export(tmp, "skin test")
+        wait(s)
+        assert files(s.job["result"]["folder"]) == plain
+        s.skin_metal = keep
+        s.export(tmp, "skin test", skin_metal=True)     # chosen
+        wait(s)
+        out = s.job["result"]["folder"]
+        rep = json.load(open(os.path.join(out, "report.json")))
+        assert s.job["result"]["skin_metal"] and rep["skin_metal_note"] == SKIN_METAL_NOTE
+        assert rep["print_3mf"]["parts"] == ["bone", "cartilage", "skin_metal"], rep["print_3mf"]["parts"]
+        assert rep["parts"]["skin_metal"]["watertight"] and rep["parts"]["skin_metal"]["pieces"] == 1
+        assert np.allclose(rep["parts"]["skin_metal"]["size_mm"], 4, atol=0.5)     # the 4 mm bead
+        assert np.allclose(rep["assembly_size_mm"], with_skin, atol=0.05), (rep["assembly_size_mm"], with_skin)
+        one = trimesh.load(os.path.join(out, "all_parts.stl"))
+        assert one.body_count == 3                       # bone, cartilage and the bead
+        assert np.allclose(one.extents, with_skin, atol=0.05)
+        assert "Markers and metal on the skin" in open(os.path.join(out, "viewer.html"), encoding="utf-8").read()
+    # out of the height kept: not shown, and its size is the model's
+    s.set_range(0, 15)
+    s.preview(got.append)
+    wait(s)
+    assert "skin_metal" not in {p["name"] for p in got[-1]}
+    assert "size_with_skin_metal_mm" not in s.preview_info
+
+
 def test_switching_back_shows_the_kept_3d_model():
     """Switching to the other model and back shows the 3D preview kept from before at
     once, with the same bone numbers, but only while nothing has changed: after an edit
@@ -1709,6 +1784,7 @@ if __name__ == "__main__":
     test_old_model_not_served_after_opening_another_scan()
     test_gap_marks_show_but_never_print()
     test_metal_is_its_own_part()
+    test_skin_metal_shows_and_prints_only_if_chosen()
     test_one_search_two_models()
     test_fix_pieces_shortest_first()
     test_fix_sliders()

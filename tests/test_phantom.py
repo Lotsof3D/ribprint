@@ -443,7 +443,8 @@ def test_metal_found_as_its_own_part(verbose=False):
     found as their own part, at their true size, and never as bone; the metal's glow
     doesn't turn into a shell of false bone around them; the bone, discs, cartilage and
     calcium around them come out as on the same chest without metal; and an ECG lead on
-    the skin is left out (make_phantom.py, metal=True)."""
+    the skin is left out of the model but kept apart, as metal at the skin (make_phantom.py,
+    metal=True)."""
     vol, truth = make_phantom.build(return_truth=True, metal=True, noise_sd=25)
     plain = make_phantom.build(metal=False, noise_sd=25)
     m = segment.segment(vol, SP)
@@ -470,6 +471,11 @@ def test_metal_found_as_its_own_part(verbose=False):
     # only the blurred edges of screw tips inside a vertebra, which the bone around them takes
     assert r["metal_as_bone"] < 0.03 * implant.sum() and r["lead_kept"] == 0
     assert m["metal_info"]["skin_ml"] > 0
+    # the lead is kept apart (to show, or print if chosen), where it lies
+    sk = np.zeros(vol.shape, bool)
+    sk[tuple(m["skin_metal"].T)] = True
+    assert m["metal_info"]["skin_pieces"] >= 1 and (sk & ndi.binary_dilation(lead, iterations=2)).sum() > 0.9 * sk.sum()
+    assert len(p["skin_metal"]) == 0
     # at most a voxel's worth more bone than without metal, and far less than when metal isn't looked for
     extra = r["false_bone_near"] - r["false_bone_near_plain"]
     assert extra < 0.15 * (r["false_bone_near_metal_off"] - r["false_bone_near_plain"]), r
