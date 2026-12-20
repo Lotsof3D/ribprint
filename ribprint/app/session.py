@@ -45,9 +45,9 @@ AS_FOUND_NOTE = ("This model is as found, before the automatic fixes. Hollow bon
                  "can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
 SKIN_METAL_NOTE = ("The metal at the skin is in this print, as chosen: skin markers, ECG leads or pads, cables or "
                    "jewelry, where they lay when the scan was taken. A marker shows where it was put on the skin, not "
-                   "what is under it, and the skin shifts with breathing and posture. Only metal shows up: plastic "
-                   "or capsule markers (such as the vitamin E capsules used on MRI) aren't found. These pieces don't "
-                   "touch the model, so they need supports in the slicer.")
+                   "what is under it, and the skin shifts with breathing and posture. Only metal markers are found: vitamin E or D capsules "
+                   "and plastic markers show on the scan, but ribprint doesn't pick them out. Pieces that don't "
+                   "touch the model need supports in the slicer.")
 # what the slice views draw for a voxel an automatic fix added, when asked to show them:
 # FIX_SHOWN + the fix's seg.FIX_* code, in place of its tissue label
 FIX_SHOWN = 10
@@ -735,9 +735,11 @@ class Session:
     def _preview_outdated(self):
         """The model has changed since the 3D preview was built: its size no longer
         holds, and the page shows that preview only as out of date. A preview being
-        built right now is out of date too (see preview)."""
-        self.model_version += 1
-        self._drop_size()
+        built right now is out of date too (see preview), and so is the size of an
+        export being saved (see export)."""
+        with self.lock:
+            self.model_version += 1
+            self._drop_size()
 
     def _drop_size(self):
         """The 3D preview's print size no longer holds (with or without the metal at the skin)."""
@@ -923,18 +925,13 @@ class Session:
                                                      "calcium": None, "metal": None},
                                             face_ids=face_ids)
             self._preview_hides = None       # this preview is built without the deleted bones
-            self.preview_info = {"gen": gen, "names": pc.names if pc else [],
-                                 "ml": [round(float(v), 2) for v in pc.ml] if pc else [], "model": self.model}
-            if self.model_version == version:
-                # life size (100%), for the print size and printer fit check. Left out when
-                # the model changed while this was built (say the height sliders moved):
-                # then the page shows this preview as out of date, never as the model.
-                self.preview_info["size_mm"] = meshlib.assembly_size(placed)
+            info = {"gen": gen, "names": pc.names if pc else [],
+                    "ml": [round(float(v), 2) for v in pc.ml] if pc else [], "model": self.model}
             self._screen = self._screen_map(raw, placed, kept)
             if self._screen is not None:
                 # where the preview draws the voxels, so a click on the model can show its slices
                 off, shift = self._screen
-                self.preview_info["slice_map"] = {"offset_zyx": off.tolist(), "shift_xyz": shift.tolist()}
+                info["slice_map"] = {"offset_zyx": off.tolist(), "shift_xyz": shift.tolist()}
             marks = self._gap_marks(kept)
             if marks:       # for show only: never part of the print files
                 for p in viewer.parts_payload(marks, {})[0]:
@@ -943,9 +940,19 @@ class Session:
             if skin is not None:
                 # for show too: in the print files only when chosen at export
                 parts += viewer.parts_payload({"skin_metal": skin}, {})[0]
-                if "size_mm" in self.preview_info:      # the print's size if it is chosen
-                    self.preview_info["size_with_skin_metal_mm"] = meshlib.assembly_size(
-                        {**placed, "skin_metal": skin})
+            # life size (100%), for the print size and printer fit check, without and with the
+            # metal at the skin (the same when there is none in the height kept)
+            sizes = {"size_mm": meshlib.assembly_size(placed)}
+            if skin is not None:
+                sizes["size_with_skin_metal_mm"] = meshlib.assembly_size({**placed, "skin_metal": skin})
+            with self.lock:
+                # Both sizes go up together, and only if the model hasn't changed since this
+                # was started (say the height sliders moved): then the page shows this preview
+                # as out of date, never as the model. A change takes the lock too
+                # (_preview_outdated), so it comes wholly before this or wholly after.
+                if self.model_version == version:
+                    info.update(sizes)
+                self.preview_info = info
             done(parts)
             self.note("built the 3D preview")
             self.log("3D preview ready.")
@@ -981,18 +988,25 @@ class Session:
                 balls.append(ball)
         return {name: trimesh.util.concatenate(balls) for name, balls in found.items() if balls}
 
-    def _skin_metal_mesh(self, z_range, screen=None):
+    def _skin_metal_voxels(self, z_range):
         """The metal found at the skin or outside the body (skin markers, ECG leads and
-        pads) in the slices z_range, as one surface, or None. With screen (see
-        _screen_map) it is placed where the 3D preview draws that spot; without, in the
-        millimeters of the print files' surfaces before they are placed."""
+        pads) in the slices z_range: (N, 3) z/y/x voxels of the whole scan, or None."""
         v = self.skin_metal
         if v is None:
             return None
         lo, hi = z_range
         v = v[(v[:, 0] >= lo) & (v[:, 0] < hi)]
-        if not len(v):
+        return v if len(v) else None
+
+    def _skin_metal_mesh(self, z_range, screen=None, voxels=None):
+        """The metal at the skin in the slices z_range (or just the given voxels of it)
+        as one surface, or None. With screen (see _screen_map) it is placed where the 3D
+        preview draws that spot; without, in the millimeters of the print files'
+        surfaces before they are placed."""
+        v = self._skin_metal_voxels(z_range) if voxels is None else voxels
+        if v is None or not len(v):
             return None
+        lo = z_range[0]
         corner = v.min(0)
         box = np.zeros(tuple(v.max(0) - corner + 1), bool)
         box[tuple((v - corner).T)] = True
@@ -1143,6 +1157,38 @@ class Session:
         out["deleted"] = int(idx.size)
         return out
 
+    def _skin_metal_to_print(self, masks, z_range):
+        """The metal at the skin to print with the model, given the export's masks
+        (slices z_range): (its voxels, z/y/x of the whole scan, and for each whether its
+        piece touches the model), or None when there is none in the height. Where
+        it shares a voxel with the model, the model keeps that voxel. A piece that
+        touches the model joins it in the one-color file (voxel by voxel, so no wall is
+        left inside); the rest stand apart from it."""
+        v = self._skin_metal_voxels(z_range)
+        if v is None:
+            return None
+        lo = z_range[0]
+        model = np.zeros(masks["bone"].shape, bool)
+        for m in masks.values():
+            model |= m
+        local = v - (lo, 0, 0)
+        v = v[~model[tuple(local.T)]]
+        if not len(v):
+            return None
+        local = v - (lo, 0, 0)
+        # each voxel's 26 neighbours: does any belong to the model?
+        near = np.zeros(len(v), bool)
+        top = np.array(model.shape) - 1
+        for d in np.ndindex(3, 3, 3):
+            near |= model[tuple(np.clip(local + np.array(d) - 1, 0, top).T)]
+        del model
+        corner = v.min(0)
+        box = np.zeros(tuple(v.max(0) - corner + 1), bool)
+        box[tuple((v - corner).T)] = True
+        lab, _ = ndi.label(box, np.ones((3, 3, 3), bool))
+        ids = lab[tuple((v - corner).T)]
+        return v, np.isin(ids, np.unique(ids[near]))
+
     def export(self, where, title="3D model from CT scan", scale=1.0, fill_hollows=False, skin_metal=False):
         """Save the print files into a new folder of their own inside `where`, named
         after the title and the date and time, so exports never mix or overwrite.
@@ -1154,12 +1200,22 @@ class Session:
             self.last_export_dir = None   # until this export is saved in full
             self.log("Building full-detail print files…")
             self.progress(0.0, "Making the bone and cartilage surfaces")
+            version = self.model_version     # before anything is read: a change from here on is caught
             kept = self.z_range      # read once: the files and report.json must name the same slices
+            has_skin = self._skin_metal_voxels(kept) is not None
+            masks, spacing = self._masks(z_range=kept)
+            extra = None
+            if skin_metal and has_skin:
+                found = self._skin_metal_to_print(masks, kept)
+                if found is not None:
+                    every, touching = found
+                    extra = {"extra": {"skin_metal": self._skin_metal_mesh(kept, voxels=every)},
+                             "extra_apart": self._skin_metal_mesh(kept, voxels=every[~touching]),
+                             "extra_union": every[touching] - (kept[0], 0, 0)}
             # all the surfaces first: if this fails, no empty export folder is left behind
-            skin = self._skin_metal_mesh(kept) if skin_metal else None
-            placed, single = meshlib.print_meshes(*self._masks(z_range=kept), scale=float(scale),
-                                                  progress=lambda t: self.progress(0.5, t),
-                                                  extra={"skin_metal": skin} if skin is not None else None)
+            placed, single = meshlib.print_meshes(masks, spacing, scale=float(scale),
+                                                  progress=lambda t: self.progress(0.5, t), **(extra or {}))
+            del masks
             filled = None
             if fill_hollows:
                 self.progress(0.78, "Filling the sealed hollows in the one-color model")
@@ -1228,9 +1284,17 @@ class Session:
             self.note("exported the print files", scale=float(scale), model=self.model,
                       **({"fixes_turned_down": len(down)} if down else {}))
             self.log(f"Exported to {out_dir}")
+            with self.lock:
+                # the size is the model's only if nothing has changed since this was started
+                # (say the height sliders moved): else the page doesn't show it as the model's
+                current = self.model_version == version
             self.job["result"] = {"folder": out_dir, "files": sorted(os.listdir(out_dir)), "model": self.model,
                                   "hollows_filled": report.get("hollows_filled"), "turned_down": down,
-                                  "skin_metal": "skin_metal" in placed,
+                                  "skin_metal": "skin_metal" in placed, "current": current,
+                                  # which print the size is of: with no metal at the skin in the
+                                  # height kept, it is the same with or without it
+                                  "size_covers": ("both" if not has_skin else
+                                                  "with_skin_metal" if "skin_metal" in placed else "without"),
                                   "size_mm": report["assembly_size_mm"], "scale": report["scale"],
                                   "print_warnings": report["print_warnings"]}
         self._run("exporting", work)

@@ -141,9 +141,9 @@
         <label class="ck"><input type="checkbox" id="printSkin"> Print the markers and metal on the skin</label>
         <p class="hint">Off unless you check it. The purple pieces in 3D are metal found on the skin: a skin marker
           (a small metal bead some scans are taken with, over a sore spot), ECG leads or pads, cables or jewelry. Checked,
-          they are saved as a part of their own (skin_metal.stl, and in the 3MF on the metal's gray filament), and in the one-color model. They don't
-          touch the model, so they need supports. A marker shows where it was put on the skin, not what is under it. Plastic
-          and capsule markers (such as vitamin E capsules used on MRI) don't show up on CT and aren't found.</p>
+          they are saved as a part of their own (skin_metal.stl, and in the 3MF on the metal's gray filament), and in the one-color model. Pieces that
+          don't touch the model need supports. A marker shows where it was put on the skin, not what is under it. Only metal
+          markers are found: vitamin E or D capsules and plastic markers show on the slices, but ribprint doesn't pick them out.</p>
       </div>
       <label class="ck"><input type="checkbox" id="fillHollows"> Fill sealed hollows in the one-color model</label>
       <p class="hint">Off unless you check it. Sealed hollows are closed pockets inside the model, mostly marrow space, that can't be seen

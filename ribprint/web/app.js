@@ -34,6 +34,10 @@ let pieces3d = { gen: -1, names: [], ml: [] };   // the separate bones of the 3D
 // life-size X, Y, Z of the print in mm, only while it matches the model: { mm (without the metal at the skin),
 // skinMm (with it), preview }. After an export only the size of what was saved is known.
 let printSize = null;
+// goes up whenever the print size shown stops holding (an edit, a height change, another model...).
+// A preview or an export started before that never brings its size back (see sizeFrom).
+let sizeGen = 0, jobSizeGen = 0;
+function dropSize() { printSize = null; sizeGen++; }
 let reviewSpots = [], reviewIndex = -1;   // spots to check (see prepareReview)
 
 function setLog(text, isErr) { const l = $("#log"); l.textContent = text; l.classList.toggle("err", !!isErr); l.title = text; }
@@ -57,7 +61,7 @@ const turnedDown = () => {
 };
 const asFound = () => !!(st.hasLabels && st.info && st.info.model === "found");
 // the model has changed: the 3D preview and the print size shown no longer match it
-function markStale() { st.stale3d = true; printSize = null; }
+function markStale() { st.stale3d = true; dropSize(); }
 function setModelPick() {
   const m = (st.info && st.info.model) || "fixed";
   for (const r of $$("input[name=model]")) r.checked = r.value === m;
@@ -79,7 +83,7 @@ function enable() {
   $("#btnExport").textContent = asFound() ? "Export print files (as found)…" : "Export print files…";
   $("#c_fixes").disabled = !lab;
   $("#fixKey").hidden = !(lab && $("#c_fixes").checked);
-  if (!lab) printSize = null;
+  if (!lab) dropSize();
   $("#gapReview").hidden = !lab || !reviewSpots.length;
   $("#gapNext").disabled = $("#gapPrev").disabled = !idle;
   updatePrintSize();
@@ -303,7 +307,7 @@ async function waitForJob() {
     if (!s) {
       chain = []; showProblem("ribprint stopped answering", "Close ribprint and start it again.", "Your scan files are not changed.");
     } else if (s.error) {
-      if (s.task === "building the 3D preview" || s.task === "exporting") printSize = null;
+      if (s.task === "building the 3D preview" || s.task === "exporting") dropSize();
       if (s.task === "building the 3D preview" && viewer3d && had3d) {   // never leave an old model up after a failed one
         await viewer3d.setParts([], false); had3d = false; if (st.page === "view") setPage("scan");
       }
@@ -333,6 +337,8 @@ async function waitForJob() {
 async function start(path, body) {
   // a new scan, search or export: the last export's buttons go until a new export is saved in full
   if (path === "open" || path === "find" || path === "export") $("#exportDone").hidden = true;
+  if (path === "open") $("#printSkin").checked = false;   // printing the markers is chosen anew for each scan
+  if (path === "preview" || path === "export") jobSizeGen = sizeGen;
   showWork({ task: TASK_OF[path] || path, progress: [null, "Starting…"], elapsed: 0, can_stop: false });
   setBusy(true);
   try { await api(path, typeof body === "function" ? body() : body); } catch (e) {
@@ -379,7 +385,7 @@ async function afterJob(s) {
     const r = await api("preview");
     // not current: the model changed while this was built (say the height sliders moved), so it is
     // shown as out of date, never as the model
-    if (r.parts && r.parts.length) { await show3d(r, had3d); st.stale3d = !r.current; } else markStale();
+    if (r.parts && r.parts.length) { await show3d(r, had3d, jobSizeGen); st.stale3d = !r.current; } else markStale();
     if (st.goView) { st.goView = false; setPage("view"); }
     setLog((st.summary ? st.summary + " " : "") + (!r.current && rebuild3d
       ? "Updating the 3D model to match the fix sliders…"
@@ -391,9 +397,12 @@ async function afterJob(s) {
     setLog(s.result && s.result.message ? s.result.message : "Made the copy without patient details.");
   } else if (s.task === "exporting") {
     const res = s.result || {};
-    if (res.size_mm) {
+    // the size of what was saved, only if the model is still the one saved (no edit or height
+    // change since the export started), and only for the choice it was saved with
+    if (res.size_mm && res.current && jobSizeGen === sizeGen) {
       const mm = res.size_mm.map(v => v / res.scale);
-      printSize = res.skin_metal ? { skinMm: mm, preview: false } : { mm, preview: false };
+      printSize = res.size_covers === "both" ? { mm, skinMm: mm, preview: false }
+        : res.size_covers === "with_skin_metal" ? { skinMm: mm, preview: false } : { mm, preview: false };
     }
     if (res.print_warnings && res.print_warnings.length) showNotice(res.print_warnings);
     setLog((s.result && s.result.model === "found" ? "Saved the model as found, before the automatic fixes. " : "") +
@@ -714,13 +723,13 @@ function afterDelete(r) {
   const what = r.label === "spine" ? "the spine" : r.label === "vertebra" ? "a vertebra"
     : r.label === "bone" ? "a bone" : `a piece of ${r.label}`;
   setLog(`Deleted ${what} (${r.ml} ml). Press Undo (Ctrl+Z) to bring it back.`);
-  printSize = null;      // the print is smaller now: the next preview or export says by how much
+  dropSize();      // the print is smaller now: the next preview or export says by how much
   // the 3D model hides it straight away when it was built from the same split
   if (had3d && r.gen === pieces3d.gen) viewer3d.setHidden([...viewer3d.hidden, r.piece]);
   else markStale();
   enable(); refreshAll();
 }
-async function show3d(r, keepCamera) {
+async function show3d(r, keepCamera, gen = sizeGen) {
   if (!viewer3d) {
     viewer3d = RibViewer.create($("#c3d"), { background: [0, 0, 0] });
     viewer3d.onClick = click3d;
@@ -735,8 +744,10 @@ async function show3d(r, keepCamera) {
   await viewer3d.setParts(r.parts, keepCamera); had3d = true;
   // bones deleted with a click on this model since it was built (it is kept when switching models)
   if (r.hidden && r.hidden.length) viewer3d.setHidden(r.hidden);
-  // with no metal at the skin in the kept height, printing it changes nothing
-  printSize = r.size_mm ? { mm: r.size_mm, skinMm: r.size_with_skin_metal_mm || r.size_mm, preview: true } : null;
+  // with no metal at the skin in the kept height, printing it changes nothing. Its size is
+  // only taken if nothing has changed since it was asked for (also while the model was drawn)
+  if (r.size_mm && gen === sizeGen) printSize = { mm: r.size_mm, skinMm: r.size_with_skin_metal_mm || r.size_mm, preview: true };
+  else dropSize();
   const marks = viewer3d.parts.filter(p => MARK_NAMES.includes(p.name));
   $("#btnMarks").hidden = !marks.length;
   $("#btnMarks").classList.toggle("on", marks.some(p => p.visible));
@@ -746,6 +757,7 @@ async function show3d(r, keepCamera) {
   const skin = viewer3d.parts.find(p => p.name === "skin_metal");
   $("#btnSkin").hidden = !skin;
   $("#btnSkin").classList.toggle("on", !!(skin && skin.visible));
+  $("#btnSkin").setAttribute("aria-pressed", String(!!(skin && skin.visible)));
   pieces3d = { gen: r.gen ?? -1, names: r.names || [], ml: r.ml || [], sliceMap: r.slice_map };
 }
 function hover3d(e) {
@@ -963,7 +975,7 @@ for (const radio of $$("input[name=model]")) radio.onchange = async () => {
     const r = await api("model", { model });
     st.info.model = r.model; setModelPick();
     if (!r.changed) return;
-    prepareReview(); printSize = null;
+    prepareReview(); dropSize();
     setLog(r.model === "found"
       ? "Showing the model as found, before the automatic fixes: " + AS_FOUND_WHY
       : "Showing the model with the automatic fixes (best for printing).");
@@ -1058,7 +1070,7 @@ async function undo() {
     const r = await api("undo", {}); setLog(r.undone ? "Undone." : "Nothing to undo.");
     if (r.undone) {
       // a bone deleted on the current 3D model just comes back; anything else needs a new preview
-      printSize = null;
+      dropSize();
       if (r.piece && had3d && r.gen === pieces3d.gen && viewer3d.hidden.has(r.piece)) {
         const h = new Set(viewer3d.hidden); h.delete(r.piece); viewer3d.setHidden([...h]);
       } else markStale();
@@ -1108,6 +1120,7 @@ $("#btnSkin").onclick = () => {
   if (!skin) return;
   skin.visible = !skin.visible;
   $("#btnSkin").classList.toggle("on", skin.visible); viewer3d.draw();
+  $("#btnSkin").setAttribute("aria-pressed", String(skin.visible));
 };
 $("#btnExport").onclick = async () => {
   const folder = await chooseFolder("Choose where to save the print files (each export gets a new folder inside it)");

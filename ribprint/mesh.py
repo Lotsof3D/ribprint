@@ -290,16 +290,22 @@ def tissue_meshes(masks, spacing, smooth=15, progress=None):
     return parts
 
 
-def print_meshes(masks, spacing, scale=1.0, smooth=15, progress=None, extra=None):
+def print_meshes(masks, spacing, scale=1.0, smooth=15, progress=None, extra=None, extra_apart=None,
+                 extra_union=None):
     """Make aligned color parts and a separate one-color print from the same edits.
-    extra: {name: mesh} more parts that touch nothing else (metal at the skin, when
-    chosen), in the same millimeters as the masks' surfaces; they are parts of their
-    own and are in the one-color print too."""
+    extra: {name: mesh} more parts that are not the model (metal at the skin, when
+    chosen), in the same millimeters as the masks' surfaces, each a part of its own.
+    For the one-color print they come in two ways: extra_apart, a surface of the
+    pieces of them that touch nothing of the model (added as it is), and extra_union,
+    (N, 3) z/y/x voxels of the masks of the pieces that do (made one surface with the
+    model, so no wall is left inside). With nothing of the model itself there is
+    nothing to export, whatever the extras."""
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("Print scale must be a positive, finite number.")
     parts = tissue_meshes(masks, spacing, smooth, progress)
-    extra = {k: m for k, m in (extra or {}).items() if m is not None and len(m.faces)}
-    parts.update(extra)
+    if not any(m is not None and len(m.faces) for m in parts.values()):
+        raise ValueError("Nothing left to export. Widen the height range or undo the last edit.")
+    parts.update({k: m for k, m in (extra or {}).items() if m is not None and len(m.faces)})
     placed = place_for_printing(parts, scale)
     del parts
     if not placed:
@@ -320,12 +326,15 @@ def print_meshes(masks, spacing, scale=1.0, smooth=15, progress=None, extra=None
         union = masks["bone"] | masks["cartilage"] | masks["calcium"]
         if masks.get("metal") is not None:
             union |= masks["metal"]
+        if extra_union is not None and len(extra_union):
+            union[tuple(np.asarray(extra_union).T)] = True
         surface = joined_meshes({"all_parts": union}, spacing, smooth,
                                 min_piece_ml={"all_parts": 0.03 if smooth else 0})
         del union
-        if extra and surface.get("all_parts") is not None:
-            # they touch nothing, so adding their closed surfaces doubles no wall
-            surface["all_parts"] = trimesh.util.concatenate([surface["all_parts"], *extra.values()])
+        if extra_apart is not None and len(extra_apart.faces) and surface.get("all_parts") is not None:
+            # they touch nothing of the model, so adding their closed surfaces doubles no wall
+            # (and a small marker bead isn't dropped as a crumb)
+            surface["all_parts"] = trimesh.util.concatenate([surface["all_parts"], extra_apart])
         single = place_for_printing(surface, scale).get("all_parts")
     return placed, single
 

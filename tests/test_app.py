@@ -1058,6 +1058,70 @@ def test_skin_metal_shows_and_prints_only_if_chosen():
     wait(s)
     assert "skin_metal" not in {p["name"] for p in got[-1]}
     assert "size_with_skin_metal_mm" not in s.preview_info
+    with tempfile.TemporaryDirectory() as tmp:
+        s.export(tmp, "skin test", skin_metal=True)     # none in the height: the size is of both
+        wait(s)
+        assert not s.job["result"]["skin_metal"] and s.job["result"]["size_covers"] == "both"
+        assert s.job["result"]["current"]
+        # nothing of the model in the height, only the marker: nothing to export, as the preview says
+        s.set_range(17, 23)
+        s.auto[17:23] = 0
+        s.export(tmp, "skin test", skin_metal=True)
+        while s.job["busy"]:
+            time.sleep(0.05)
+        assert "Nothing left to export" in s.job["error"], s.job["error"]
+    s.auto[10:30, 10:30, 5:20] = 1
+    s.auto[15:25, 15:25, 26:50] = 2
+    s.set_range(0, 40)
+    from ribprint.app import session as session_module
+    # a change while the preview's sizes are worked out: neither size is put up, and the
+    # preview isn't taken as the model
+    real_size = session_module.meshlib.assembly_size
+    calls = []
+
+    def size_changed_midway(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:                # between the size without and the size with the marker
+            s.set_range(0, 39)
+        return real_size(*a, **k)
+    session_module.meshlib.assembly_size = size_changed_midway
+    try:
+        s.preview(got.append)
+        wait(s)
+    finally:
+        session_module.meshlib.assembly_size = real_size
+    assert len(calls) == 2 and "size_mm" not in s.preview_info and "size_with_skin_metal_mm" not in s.preview_info
+    assert not s.preview_current()
+    # a change while an export is saved: its size is said not to be the model's
+    real_print = session_module.meshlib.print_meshes
+
+    def print_changed_midway(*a, **k):
+        s.set_range(0, 40)
+        return real_print(*a, **k)
+    with tempfile.TemporaryDirectory() as tmp:
+        session_module.meshlib.print_meshes = print_changed_midway
+        try:
+            s.export(tmp, "skin test")
+            wait(s)
+        finally:
+            session_module.meshlib.print_meshes = real_print
+        assert not s.job["result"]["current"] and s.job["result"]["size_covers"] == "without"
+        # a marker touching the bone, sharing a voxel with it: the model keeps that voxel, and
+        # the one-color file has the bone and marker as one surface, with no wall inside
+        bead = np.zeros(s.auto.shape, bool)
+        bead[18:22, 18:22, 19:23] = True                 # bone ends at x = 19 (inclusive)
+        s.skin_metal = np.argwhere(bead).astype(np.int32)
+        s.export(tmp, "touching", skin_metal=True)
+        wait(s)
+        out = s.job["result"]["folder"]
+        rep = json.load(open(os.path.join(out, "report.json")))
+        assert s.job["result"]["current"] and s.job["result"]["size_covers"] == "with_skin_metal"
+        assert rep["parts"]["skin_metal"]["watertight"]
+        assert np.allclose(rep["parts"]["skin_metal"]["size_mm"], [3, 4, 4], atol=0.5), rep["parts"]["skin_metal"]
+        one = trimesh.load(os.path.join(out, "all_parts.stl"))
+        from ribprint import mesh as meshlib
+        assert meshlib.shell_counts(one) == (2, 0)       # bone with its marker, and the cartilage
+        assert rep["single_colour"]["pieces"] == 2 and rep["single_colour"]["hollows"] == 0
 
 
 def test_switching_back_shows_the_kept_3d_model():
