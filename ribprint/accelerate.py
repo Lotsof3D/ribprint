@@ -11,12 +11,17 @@ used, and the search runs on the CPU as it always did.
 
 No CUDA package or graphics card is needed to import this module. The search worker
 owns its CUDA context. The CPU always has the original input if a batch fails.
+
+The kernels are compiled for the oldest cards and drivers that can run them (see
+packaging/compile_filters.py), and a step is run as many short launches (Driver.launch),
+so that a slow card is never busy for long at a time.
 """
 import ctypes as c
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 import sys
+import time
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -31,6 +36,21 @@ WHY_START = "this NVIDIA card or its driver can't run ribprint's GPU filters"
 WHY_CHECK = "the GPU check did not give the same numbers as the CPU"
 WHY_MEMORY = "not enough free graphics memory"
 WHY_FILTER = "a GPU filter failed part-way"
+WHY_SLOW = "the graphics card was too slow to help"
+
+# How much of a step one launch does. A card is busy until a launch is over, and an older
+# card can't be interrupted: the screen can't be redrawn meanwhile, and Windows resets the
+# driver of a card that stays busy for about two seconds (the screen goes black for a
+# moment and the search loses the card). So a step is cut into launches of a few
+# milliseconds each. Their size is counted in taps (voxels times the neighbors each one
+# reads). A search starts with the smallest launches, and the size then follows the time
+# they are seen to take, for each kernel and direction on its own (a blur up and down the
+# slices reads memory more slowly than one along a row).
+PACE, PACE_MOST = 1 << 22, 1 << 28              # taps a launch: the first and smallest, and the most
+BRISK, LONG = 0.004, 0.016                      # seconds: under BRISK the launches grow, over LONG they shrink
+SLOW, STRIKES = 0.05, 3                         # this many launches of the smallest size, each slower than SLOW:
+                                                # the card would be slower than the CPU, and is left alone
+clock = time.perf_counter                       # under a name of its own, so that a test can put in a made-up clock
 
 # The Processing choice of a search when none was made (the page selects the same one,
 # and a test holds the two together). "auto": a card is used when it passes the check.
@@ -45,6 +65,10 @@ class Differs(GpuError):
     """The card ran a kernel and answered, but not with the CPU's numbers."""
 
 
+class Slow(GpuError):
+    """The card works, but its launches stay long however small they are made."""
+
+
 def _load():
     """NVIDIA's driver library. OSError when this computer has none."""
     if sys.platform == "win32":
@@ -57,6 +81,7 @@ class Driver:
         self.state = state
         self.ctx = ptr()
         self.module = ptr()
+        self.pace, self.strikes = {}, 0        # launch sizes by (kernel, axis or mode); slow launches in a row
         self.lib = _load()
 
     def call(self, fn, *args):
@@ -104,9 +129,39 @@ class Driver:
     def upload(self, dest, array):
         self.call("cuMemcpyHtoD_v2", dest, ptr(array.ctypes.data), c.c_size_t(array.nbytes))
 
-    def run(self, src, name, steps, halo, most_slices=None):
+    def launch(self, key, params, left, taps, most=None):
+        """One launch, waited for: the next voxels of a step, of which `left` remain, each
+        reading `taps` neighbors. `key` is (kernel, axis or mode). Returns how many voxels
+        it did. `most` fixes the size (the check uses it); otherwise it follows the pace."""
+        wanted = most or max(256, self.pace.get(key, PACE) // taps // 256 * 256)
+        count = min(left, wanted)
+        began = clock()
+        self.call("cuLaunchKernel", self.functions[key[0]], (count + 255) // 256, 1, 1, 256, 1, 1, 0, None, params, None)
+        self.call("cuCtxSynchronize")
+        if not most:                            # a size the check asked for says nothing about the pace
+            self.keep_pace(key, clock() - began, count == wanted)
+        return count
+
+    def keep_pace(self, key, took, full):
+        """The size of the next launches like the last one, from the time it took. Only a
+        launch of the full size shows there is time to spare (the last one of a step is
+        often shorter); a slow one shows it either way."""
+        pace = self.pace.get(key, PACE)
+        if took > LONG and pace > PACE:
+            self.pace[key] = pace // 2
+        elif took > SLOW:                       # as small as launches get, and still slow
+            self.strikes += 1
+            if self.strikes >= STRIKES:
+                raise Slow(f"{key[0]} launches took {took * 1000:.0f} ms")
+        elif full:
+            self.strikes = 0
+            if took < BRISK and pace < PACE_MOST:
+                self.pace[key] = pace * 2
+
+    def run(self, src, name, steps, halo, most_slices=None, most_voxels=None):
         """`steps` over `src`, a batch of slices at a time. Each batch takes `halo` extra
-        slices on both sides, so that every slice kept sees its true neighbors."""
+        slices on both sides, so that every slice kept sees its true neighbors. A step
+        over a batch is one launch or several, each starting where the last one ended."""
         # Two buffers, never more than 384 MiB total, keep 512 MiB free for display.
         budget = min(384 * MIB, (self.memory() - 512 * MIB) // 2)
         plane = src.shape[1] * src.shape[2] * src.itemsize
@@ -126,13 +181,17 @@ class Driver:
                 part = np.ascontiguousarray(src[left:right])
                 self.upload(a, part)
                 for axis, radius, coeff in steps:
-                    args = [a, b, *(c.c_int(n) for n in (*part.shape[::-1], axis, radius))]
+                    first = c.c_int(0)
+                    args = [a, b, *(c.c_int(n) for n in (*part.shape[::-1], axis, radius)), first]
                     if coeff is not None:
                         self.upload(weights, coeff)
                         args.append(weights)
                     params = (ptr * len(args))(*(c.addressof(v) for v in args))
-                    self.call("cuLaunchKernel", self.functions[name], (part.size + 255) // 256,
-                              1, 1, 256, 1, 1, 0, None, params, None)
+                    # neighbors read per voxel: a blur reads along a line, a growth in a plus
+                    # shape or a square in the slice (modes 0 and 1), or along a line (mode 2)
+                    taps = 2 * radius + 1 if name == "blur" or axis == 2 else (5, 9)[axis]
+                    while first.value < part.size:      # the driver reads `first` anew at every launch
+                        first.value += self.launch((name, axis), params, part.size - first.value, taps, most_voxels)
                     a, b = b, a
                 self.call("cuMemcpyDtoH_v2", ptr(result[start:].ctypes.data),
                           ptr(a.value + (start - left) * plane), c.c_size_t((end - start) * plane))
@@ -142,20 +201,22 @@ class Driver:
         return result
 
     def verify(self):
-        """Both kernels on a small made-up volume, cut into several batches, against the
-        CPU. Any difference at all raises: this card is then left alone for the search."""
+        """Both kernels on a small made-up volume, cut into several batches and each
+        batch into several launches, against the CPU. Any difference at all raises:
+        this card is then left alone for the search."""
         from . import segment      # here, not at the top: segment imports this module
         rng = np.random.default_rng(20261219)
         vol = (rng.standard_normal((28, 30, 34)) * 300).astype(np.float32)
         counts = {k: self.state[k] for k in ("blur", "grow", "batches")}
         try:
-            for sigma in ((1.2, 0.8, 1.6), (0.0, 1.1, 0.7)):
+            # radii 5, 3, 10 and 4, 3: every way the compiled blur splits up its loop
+            for sigma in ((1.2, 0.8, 2.5), (0.0, 1.1, 0.7)):
                 steps, halo = _blur_steps(sigma)
-                if not np.array_equal(self.run(vol, "blur", steps, halo, most_slices=2 * halo + 5),
+                if not np.array_equal(self.run(vol, "blur", steps, halo, most_slices=2 * halo + 5, most_voxels=4096),
                                       ndi.gaussian_filter(vol, sigma)):
                     raise Differs("smoothing check")
-            mask = vol > 420
-            if not np.array_equal(self.run(mask, "grow", _grow_steps(3, 2), 2, most_slices=9),
+            mask = vol > 800             # about half of it is grown over: a wrong voxel either way shows
+            if not np.array_equal(self.run(mask, "grow", _grow_steps(3, 2), 2, most_slices=9, most_voxels=2560),
                                   segment._grow_steps(mask, 3, 2)):
                 raise Differs("growth check")
         finally:
@@ -189,6 +250,8 @@ class Search:
 
 
 def _why(error, otherwise):
+    if isinstance(error, Slow):
+        return WHY_SLOW
     # 2 is the driver's "out of memory", whichever call it comes from
     memory = isinstance(error, MemoryError) or (isinstance(error, GpuError)
                                                 and (str(error) == "low VRAM" or str(error).endswith(" (2)")))

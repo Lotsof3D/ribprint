@@ -38,7 +38,8 @@ syndrome, looking at a model of their own body.
 - Converter and segmentation tests: `python tests/test_phantom.py`
 - 3MF and browser-export tests (use Node.js when available): `python tests/test_threemf.py`
 - Desktop engine tests: `python tests/test_app.py`
-- NVIDIA graphics card option, with a stand-in for the card: `python tests/test_acceleration.py`
+- NVIDIA graphics card option, with a stand-in for the card and the compiled kernels run
+  instruction by instruction: `python tests/test_acceleration.py`
   (add `--require-gpu` on a computer with an NVIDIA card to run it on the real one)
 - Run the app from source: `python -m ribprint.app` (add `--browser` to skip pywebview)
 - Command line: `python -m ribprint SCAN OUTPUT_FOLDER` (`--anonymize-to FOLDER` for a shareable copy)
@@ -70,8 +71,20 @@ syndrome, looking at a model of their own body.
   people's cards at once: run `python tests/test_acceleration.py --require-gpu` on a
   real card first, or set the default back to `"cpu"` until someone has.
   After editing `filters.cu`, rebuild with `packaging/compile_filters.py`
-  (it also writes `packaging/filters.sha256`; the build recompiles and compares). No
-  CUDA Python package: the driver is called through `ctypes`, and only NVIDIA's own
+  (`--fetch` first; it also writes `packaging/filters.sha256`; the build recompiles and
+  compares). It uses NVIDIA's CUDA 9.0 compiler (2017) for `compute_30` on purpose: a
+  driver only loads PTX versions it knows and a compiler can't write older ones, so
+  this PTX 6.0 file loads on every driver from late 2017 on and every card from Kepler
+  on. Don't move to a newer compiler to get a newer feature; that drops older drivers.
+  NVIDIA's assemblers from CUDA 11.8, 12.9 and 13.5 (`ptxas` in PyPI's
+  `nvidia-cuda-nvcc` packages) accept the file for every architecture each knows, up
+  to sm_121, and the machine code has no fused multiply-add (December 2026).
+  `tests/ptx_interpreter.py` runs the compiled file itself in NumPy, and the test
+  requires every instruction in it to be reached. A step goes to the card as short
+  launches (`Driver.launch`, `keep_pace`): a launch can't be interrupted on older
+  cards, the screen waits for it, and Windows resets a card busy for about two
+  seconds. Keep each launch to a few milliseconds and wait for it (`cuCtxSynchronize`).
+  No CUDA Python package: the driver is called through `ctypes`, and only NVIDIA's own
   library is ever loaded.
 - **Vertebrae (`spine.py`):** joints are only drawn where a dark line between end plates
   is seen (`find_joints`); never invent one to make the spacing look regular. Where no
