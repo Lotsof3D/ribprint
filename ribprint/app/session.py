@@ -75,6 +75,10 @@ class Busy(Exception):
     pass
 
 
+class ExportFailed(Exception):
+    """An export that broke off, with what became of its folder."""
+
+
 class Stopped(Exception):
     """Raised inside a job when the user presses Stop."""
 
@@ -310,6 +314,8 @@ class Session:
                 self.last_export_dir = None
                 self.note("opened a scan", slices=int(scan.hu.shape[0]))
             tlog.logger.info("Scan: " + json.dumps(scan_facts(scan, folder, series_uid)))
+            for w in scan.warnings:
+                self.log("Warning: " + w)
             self.log(f"Loaded {scan.modality} scan: {scan.hu.shape[0]} slices, "
                      f"{scan.shape_mm[2]:.0f} x {scan.shape_mm[1]:.0f} x {scan.shape_mm[0]:.0f} mm")
             if scan.phi_found:
@@ -322,7 +328,7 @@ class Session:
             return {"open": False}
         return {"open": True, "folder": os.path.basename(os.path.normpath(self.folder)),
                 "shape": list(s.hu.shape), "spacing": list(s.spacing), "modality": s.modality,
-                "description": s.description, "phi_fields": len(s.phi_found),
+                "description": s.description, "scan_warnings": s.warnings, "phi_fields": len(s.phi_found),
                 "z_range": list(self.z_range), "settings": asdict(self.settings), "model": self.model,
                 "fix_sliders": self.fix_state() if self.auto_fixed is not None else None,
                 "edits": int((self.edits != NO_EDIT).sum()) if self.edits is not None else 0,
@@ -412,7 +418,7 @@ class Session:
                 "grain_hu": m.get("grain_hu"),
                 "cartilage_search": m.get("cartilage_search"),
                 "left_out": m["left_out"],
-                "warnings": m["warnings"],
+                "warnings": [*scan.warnings, *m["warnings"]],
             }
             # a whole-body scan starts as just the chest (the height sliders can take in more)
             n = scan.hu.shape[0]
@@ -1242,8 +1248,19 @@ class Session:
         after the title and the date and time, so exports never mix or overwrite.
         fill_hollows (off unless chosen by hand) takes the sealed hollows out of the
         one-color file only: see mesh.fill_one_color. skin_metal (off unless chosen by
-        hand) adds the metal at the skin (skin markers, ECG leads) as a part of its own."""
+        hand) adds the metal at the skin (skin markers, ECG leads) as a part of its own.
+        If saving fails, the new folder is taken away again: see discard_unfinished."""
+        unfinished = []           # this export's own new folder, until everything is in it
+
         def work():
+            try:
+                save()
+            except Exception as e:
+                if not unfinished:
+                    raise
+                raise ExportFailed(f"{e}. {discard_unfinished(unfinished[0])}") from e
+
+        def save():
             tlog.private(where, "folder")
             self.last_export_dir = None   # until this export is saved in full
             self.log("Building full-detail print files…")
@@ -1279,6 +1296,7 @@ class Session:
                 self.progress(0.78, "Filling the sealed hollows in the one-color model")
                 single, filled = meshlib.fill_one_color(placed, single)
             out_dir = new_export_folder(where, title)
+            unfinished.append(out_dir)
             tlog.private(out_dir, "folder")
             try:
                 tlog.logger.info(f"Space free where the files go: "
@@ -1332,6 +1350,8 @@ class Session:
             if report["hand_edited_voxels"]:
                 note += " This model includes hand edits (listed in report.json)."
             note += meshlib.filled_viewer_note(filled)
+            if self.scan.warnings:
+                note = " ".join(self.scan.warnings) + " " + note
             if self.model == "found":
                 note = AS_FOUND_NOTE + " " + note
                 self.log("Warning: " + AS_FOUND_NOTE)
@@ -1342,6 +1362,7 @@ class Session:
                                 single=single, repair_info=repair_info)
             with open(os.path.join(out_dir, "report.json"), "w") as f:
                 json.dump(report, f, indent=2, default=float)
+            unfinished.clear()       # all of it is saved
             self.last_report = report
             self.last_export_dir = out_dir
             tlog.logger.info("Print files: " + json.dumps(
@@ -1447,6 +1468,21 @@ def new_export_folder(where, title, now=None):
         except FileExistsError:
             continue
     raise FileExistsError(f"Too many exports named {base!r}")
+
+
+def discard_unfinished(folder):
+    """Take away the folder of an export that failed, so a few of its files can't pass for a
+    finished model. Only for a folder new_export_folder has just made. Says what was done."""
+    try:
+        shutil.rmtree(folder)
+        return "The unfinished export folder was removed."
+    except OSError:
+        pass
+    try:
+        os.rename(folder, folder + " INCOMPLETE")
+        return "The unfinished files couldn't be removed. Their folder's name now ends in INCOMPLETE: don't print them."
+    except OSError:
+        return "The unfinished files couldn't be removed: don't print anything from that new export folder."
 
 
 def _cut(hu, lab, axis, i, spacing):

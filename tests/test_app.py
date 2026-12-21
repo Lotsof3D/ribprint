@@ -2009,11 +2009,178 @@ def test_fix_provenance_and_export_selection():
     assert s.labels()[0, 0].tolist() == [0, 1, 0, 3, 2, 0]
 
 
+def _tiny_series(folder, heights, uid, first=0, **tags):
+    """A few small made-up slices at the given heights (mm)."""
+    import pydicom
+    from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+    os.makedirs(folder, exist_ok=True)
+    for i, z in enumerate(heights):
+        meta = pydicom.dataset.FileMetaDataset()
+        meta.MediaStorageSOPClassUID, meta.MediaStorageSOPInstanceUID = CTImageStorage, generate_uid()
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        ds = pydicom.dataset.FileDataset(None, {}, file_meta=meta, preamble=bytes(128))
+        ds.SOPClassUID, ds.SOPInstanceUID = CTImageStorage, meta.MediaStorageSOPInstanceUID
+        ds.StudyInstanceUID, ds.SeriesInstanceUID, ds.Modality = uid + ".1", uid, "CT"
+        ds.SeriesDescription, ds.InstanceNumber = "CHEST", first + i + 1
+        ds.ImagePositionPatient, ds.ImageOrientationPatient = [0, 0, float(z)], [1, 0, 0, 0, 1, 0]
+        ds.PixelSpacing, ds.SliceThickness, ds.Rows, ds.Columns = [1, 1], 2, 16, 16
+        ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+        ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
+        ds.RescaleIntercept, ds.RescaleSlope = 0, 1
+        ds.PixelData = np.full((16, 16), round(z), np.int16).tobytes()
+        for k, v in tags.items():
+            setattr(ds, k, v)
+        ds.save_as(os.path.join(folder, f"{first + i:04d}.dcm"), enforce_file_format=True)
+
+
+def test_missing_slices_are_said():
+    """A scan with slices missing opens with a warning that also reaches the search's
+    warnings (and so report.json and the page). An even one, rounded or not, has none."""
+    from ribprint import scan_io
+    with tempfile.TemporaryDirectory() as tmp:
+        z = [2.0 * i for i in range(40)]
+        for name, heights, words in (("even", z, None), ("rounded", [round(0.625 * i, 1) for i in range(40)], None),
+                                     ("hole", z[:15] + z[22:], "About 7 slice(s) seem to be missing"),
+                                     ("one", z[:15] + z[16:], "About 1 slice(s) seem to be missing"),
+                                     ("doubled", z + z[:20], "same height as another")):
+            d = os.path.join(tmp, name)
+            _tiny_series(d, heights, "1.2.3.4")
+            w = scan_io.load_scan(d).warnings
+            assert (not w) if words is None else (len(w) == 1 and words in w[0]), (name, w)
+        s = Session()
+        s.open(os.path.join(tmp, "hole"))
+        wait(s)
+        assert "missing" in s.info()["scan_warnings"][0]
+        assert any(line.startswith("Warning: About 7") for line in s.job["log"])
+
+
+def test_series_split_over_folders_is_whole():
+    """One series in two folders, some slices in both: listed once and opened whole, in order."""
+    import shutil
+    from ribprint import scan_io
+    with tempfile.TemporaryDirectory() as tmp:
+        z = [2.0 * i for i in range(40)]
+        a, b = os.path.join(tmp, "A"), os.path.join(tmp, "B")
+        _tiny_series(b, z[:12], "1.2.3.4")
+        _tiny_series(a, z[12:], "1.2.3.4", first=12)
+        shutil.copy(os.path.join(a, "0012.dcm"), os.path.join(b, "copy.dcm"))
+        listed = scan_io.list_series(tmp)
+        assert [e["slices"] for e in listed] == [40], listed
+        for uid in (None, listed[0]["uid"]):
+            scan = scan_io.load_scan(tmp, uid)
+            assert scan.hu[:, 0, 0].tolist() == z and scan.spacing[0] == 2.0 and not scan.warnings
+
+
+def test_anonymous_copy_blanks_all_patient_fields():
+    import pydicom
+    from ribprint import scan_io
+    with tempfile.TemporaryDirectory() as tmp:
+        src, out = os.path.join(tmp, "scan"), os.path.join(tmp, "anon")
+        _tiny_series(src, [0, 2, 4], "1.2.3.4", PregnancyStatus=3, SmokingStatus="YES", PatientSexNeutered="ALTERED",
+                     PatientWeight=70, PatientName="DOE^JANE")
+        assert scan_io.anonymize_dicom_folder(src, out) == 3
+        ds = pydicom.dcmread(os.path.join(out, "slice_00000.dcm"))
+        left = [(e.keyword, e.value) for e in ds if e.tag.group == 0x10 and e.value not in ("", None)]
+        assert left == [("PatientName", "ANONYMOUS")], left
+
+
+def test_failed_export_leaves_nothing_behind():
+    """An export that breaks off must not leave a few files that look like a finished model."""
+    from unittest.mock import patch
+    from ribprint import scan_io
+    from ribprint.app import session as mod
+    s = Session()
+    shape = (20, 40, 40)
+    s.scan = scan_io.Scan(np.zeros(shape, np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+    s.auto = s.auto_fixed = np.zeros(shape, np.uint8)
+    s.auto[4:16, 8:20, 8:20], s.auto[4:16, 24:32, 8:20] = 1, 2
+    s.fixes, s.edits, s.z_range = np.zeros(shape, np.uint8), np.full(shape, 255, np.uint8), (0, 20)
+
+    def export(where):
+        s.export(where)
+        while s.job["busy"]:
+            time.sleep(0.02)
+    full = OSError(28, "No space left on device")
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "mine.txt"), "w") as f:
+            f.write("keep")
+        with patch.object(mod.threemf, "save_3mf", side_effect=full):
+            export(tmp)
+            assert "No space" in s.job["error"] and "was removed" in s.job["error"], s.job["error"]
+            assert os.listdir(tmp) == ["mine.txt"] and s.last_export_dir is None
+            with patch.object(mod.shutil, "rmtree", side_effect=OSError("in use")):
+                export(tmp)
+            assert "INCOMPLETE" in s.job["error"]
+            assert [n.endswith(" INCOMPLETE") for n in sorted(os.listdir(tmp))] == [True, False]
+        export(tmp)
+        assert not s.job["error"] and "report.json" in os.listdir(s.last_export_dir)
+
+
+def test_command_line_never_mixes_models():
+    """A folder that already holds a model is refused and left alone; a run that fails takes
+    its own files away; single-file scans can be anonymized from the command line."""
+    import SimpleITK as sitk
+    from unittest.mock import patch
+    from ribprint import __main__ as cli, pipeline
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "metal.stl"), "w") as f:
+            f.write("old")
+        try:
+            pipeline.convert("no such scan", tmp)
+            raise AssertionError("mixed two models")
+        except FileExistsError as e:
+            assert "metal.stl" in str(e)
+        assert os.listdir(tmp) == ["metal.stl"]
+
+        @pipeline._whole_or_nothing
+        def breaks(scan_path, out_dir):
+            for n in ("bone.stl", "notes.txt"):
+                open(os.path.join(out_dir, n), "w").close()
+            raise OSError("disk full")
+        out = os.path.join(tmp, "out")
+        os.mkdir(out)
+        try:
+            breaks("", out)
+            raise AssertionError("the error was hidden")
+        except OSError:
+            assert os.listdir(out) == ["notes.txt"]
+        scan, anon = os.path.join(tmp, "Jane Doe.nrrd"), os.path.join(tmp, "anon")
+        sitk.WriteImage(sitk.GetImageFromArray(np.zeros((4, 8, 8), np.int16)), scan)
+        with patch.object(sys, "argv", ["ribprint", scan, "--anonymize-to", anon]), patch.object(cli.tlog, "setup"):
+            cli.main()
+        assert os.listdir(anon) == ["scan_anonymous.nrrd"]
+
+
+def test_scrub_blanks_folders_below_the_scan():
+    from ribprint import tlog
+    home = os.path.expanduser("~")
+    with patch_private(tlog):
+        tlog.private(r"D:\CT CD", "scan")
+        for c in (r"D:\CT CD\DOE_JANE\IM1.dcm", r"D:\CT CD 2\DOE_JANE\IM1.dcm", "D:/CT CD/DOE, JANE/IM1.dcm",
+                  r"D:\\CT CD\\DOE_JANE\\IM1.dcm", home + r"\Desktop\DOE JANE CT\IM1.dcm",
+                  home + "/Desktop/Doe, Jane/IM1.dcm", home + "/scans/O'Jane.dcm", r"E:\Doe, Jane\IM1.dcm"):
+            out = tlog.scrub(f"could not read {c}")
+            assert "jane" not in out.lower() and "doe" not in out.lower(), (c, out)
+            assert tlog.scrub(out) == out, out
+        assert tlog.scrub(f'File "{home}/x/ribprint/app/session.py", line 3') == 'File "~/app/session.py", line 3'
+
+
+def patch_private(tlog):
+    from unittest.mock import patch
+    return patch.dict(tlog._private, clear=True)
+
+
 if __name__ == "__main__":
     test_inspect_open_rim()
     test_fix_provenance_and_export_selection()
     t = time.time()
     test_scrub_paths_and_ids()
+    test_missing_slices_are_said()
+    test_series_split_over_folders_is_whole()
+    test_anonymous_copy_blanks_all_patient_fields()
+    test_failed_export_leaves_nothing_behind()
+    test_command_line_never_mixes_models()
+    test_scrub_blanks_folders_below_the_scan()
     test_log_is_capped_and_crashes_are_caught()
     test_troubleshooting_log_keeps_patient_details_out()
     test_time_estimate_grows_with_scan_size()

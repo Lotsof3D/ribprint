@@ -16,6 +16,7 @@ Output files (all in millimeters, lined up with each other for multi-color print
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 from dataclasses import asdict
@@ -31,6 +32,41 @@ def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing) -> float:
     return seg.estimate_noise(hu, body, spacing)
 
 
+OUTPUT_FILES = tuple(n + ".stl" for n in ("bone", "spine", "cartilage", "calcium", "metal", "skin_metal",
+                                          "skin_markers", "all_parts")) + ("print_model.3mf", "viewer.html", "report.json")
+
+
+def _made_here(out_dir) -> list:
+    return [n for n in OUTPUT_FILES if os.path.exists(os.path.join(out_dir, n))]
+
+
+def check_output_folder(out_dir):
+    """Refuse a folder that already holds a model: a file only the old one has (metal.stl,
+    say) would be left beside the new one and pass for part of it. Nothing is deleted."""
+    old = _made_here(out_dir)
+    if old:
+        raise FileExistsError(f"The output folder already holds a model ({', '.join(old)}). Choose a new or empty "
+                              "folder, so two models can't be mixed.")
+
+
+def _whole_or_nothing(fn):
+    """Only into a folder without a model, and if saving fails, without leaving part of one."""
+    @functools.wraps(fn)
+    def run(scan_path, out_dir, *args, **kw):
+        check_output_folder(out_dir)
+        try:
+            return fn(scan_path, out_dir, *args, **kw)
+        except BaseException:
+            for name in _made_here(out_dir):     # none were there before, so these are this run's
+                try:
+                    os.remove(os.path.join(out_dir, name))
+                except OSError:
+                    kw.get("log", print)(f"Warning: couldn't remove the unfinished {name}. Don't print it.")
+            raise
+    return run
+
+
+@_whole_or_nothing
 def convert(scan_path: str, out_dir: str, region: str = "chest",
             z_range_mm: tuple | None = None, settings: seg.Settings | None = None,
             seeds_vox: list | None = None,
@@ -45,6 +81,8 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
     settings = settings or seg.Settings()
     scan = scan_io.load_scan(scan_path)
     log(f"Loaded {scan.modality} scan: {scan.hu.shape[0]} slices, {scan.shape_mm} mm")
+    for w in scan.warnings:
+        log("Warning: " + w)
     if scan.phi_found:
         log(f"Patient details found in the scan ({len(scan.phi_found)} fields). "
             "They are not copied into any output file.")
@@ -78,6 +116,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
     spacing = scan.spacing
     masks = seg.segment(scan.hu, spacing, settings, z_range, seeds_vox, log=log,
                         description=scan.description)
+    slice_notes = scan.warnings
     del scan
     masks.pop("body", None)
     repair_info = seg.export_fixes(masks["fixes"], z_range or (0, n))
@@ -120,7 +159,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         # sealed rib ends), in ml; the desktop app can show where, or leave them out
         "fixes_ml": fixes_ml,
         "loose_cartilage_to_check": masks["loose_cartilage"],
-        "left_out": masks.get("left_out", {}), "warnings": masks.get("warnings", []),
+        "left_out": masks.get("left_out", {}), "warnings": [*slice_notes, *masks.get("warnings", [])],
         "grain_hu": masks.get("grain_hu"), "cartilage_search": masks.get("cartilage_search"),
         "slices_kept": list(z_range) if z_range else [0, n],
         "settings": asdict(settings), "parts": {},
@@ -143,7 +182,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         log("Saved print_model.3mf with " + ", ".join(placed))
     if make_viewer and placed:
         from . import viewer
-        note = viewer.colors_note(n_discs, n_calc, "metal" in placed)
+        note = " ".join([*slice_notes, viewer.colors_note(n_discs, n_calc, "metal" in placed)])
         if report["spine_notes"]:
             note += " On the spine, worth a look: " + " ".join(report["spine_notes"])
         note += meshlib.filled_viewer_note(filled)
