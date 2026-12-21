@@ -1124,6 +1124,46 @@ def test_skin_metal_shows_and_prints_only_if_chosen():
         assert rep["single_colour"]["pieces"] == 2 and rep["single_colour"]["hollows"] == 0
 
 
+def test_possible_skin_markers_show_and_print_only_if_chosen():
+    """Possible skin markers that aren't metal show in the 3D preview as their own teal
+    part, can't be clicked away, and are printed (skin_markers.stl, a part of the 3MF,
+    with report.json saying how they were found) only when chosen, with the metal ones."""
+    from ribprint import scan_io
+    from ribprint.app.session import NO_EDIT
+    s = Session()
+    s.scan = scan_io.Scan(hu=np.zeros((40, 40, 60), np.float32), spacing=(1.0, 1.0, 1.0), origin=(0, 0, 0))
+    s.auto = np.zeros((40, 40, 60), np.uint8)
+    s.auto[10:30, 10:30, 5:20] = 1
+    s.edits = np.full(s.auto.shape, NO_EDIT, np.uint8)
+    s.z_range, s.settings = (0, 40), seg.Settings()
+    capsule, bead = np.zeros(s.auto.shape, bool), np.zeros(s.auto.shape, bool)
+    capsule[16:24, 34:38, 40:44] = True
+    bead[18:21, 2:5, 50:53] = True
+    s.skin_markers = np.argwhere(capsule).astype(np.int32)
+    s.skin_metal = np.argwhere(bead).astype(np.int32)
+    s.extra = {"metal": {"pieces": 0, "skin_pieces": 1}, "skin_markers": {"pieces": 1, "oil": 1, "dense": 0}}
+    got = []
+    s.preview(got.append)
+    wait(s)
+    parts = {p["name"]: p for p in got[0]}
+    assert set(parts) == {"bone", "skin_metal", "skin_markers"}, set(parts)
+    assert "ids" not in parts["skin_markers"] and parts["skin_markers"]["color"] == "#14B8A6"
+    assert "check the slices" in parts["skin_markers"]["label"]
+    with tempfile.TemporaryDirectory() as tmp:
+        s.export(tmp, "markers")
+        wait(s)
+        out = s.job["result"]["folder"]
+        assert not any(f.startswith("skin_") for f in os.listdir(out))
+        s.export(tmp, "markers", skin_metal=True)
+        wait(s)
+        out = s.job["result"]["folder"]
+        rep = json.load(open(os.path.join(out, "report.json")))
+        assert {"skin_metal.stl", "skin_markers.stl"} <= set(os.listdir(out))
+        assert rep["print_3mf"]["parts"] == ["bone", "skin_metal", "skin_markers"], rep["print_3mf"]["parts"]
+        assert rep["skin_markers_note"] == seg.MARKER_NOTE and "skin_metal_note" in rep
+        assert np.allclose(rep["assembly_size_mm"], s.preview_info["size_with_skin_metal_mm"], atol=0.05)
+
+
 def test_switching_back_shows_the_kept_3d_model():
     """Switching to the other model and back shows the 3D preview kept from before at
     once, with the same bone numbers, but only while nothing has changed: after an edit
@@ -1849,6 +1889,7 @@ if __name__ == "__main__":
     test_gap_marks_show_but_never_print()
     test_metal_is_its_own_part()
     test_skin_metal_shows_and_prints_only_if_chosen()
+    test_possible_skin_markers_show_and_print_only_if_chosen()
     test_one_search_two_models()
     test_fix_pieces_shortest_first()
     test_fix_sliders()

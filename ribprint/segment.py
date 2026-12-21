@@ -151,6 +151,9 @@ class Settings:
     metal_skin_mm: float = 3.0        # metal lying at the skin or outside the body (skin markers, ECG leads
                                       #    and pads, cables, jewelry) is not an implant: never part of the
                                       #    model, but kept apart ("skin_metal") to show, or print if chosen
+    # --- possible skin markers that aren't metal (vitamin E or D capsules, plastic markers): small
+    #     lumps sitting on the skin, never part of the model, kept apart ("skin_markers") to show
+    find_markers: bool = True
 
 
 # What each automatic fix added, as marked in segment()'s "fixes" volume (uint8, one
@@ -295,6 +298,94 @@ METAL_NOTE = ("Only metal is found: screws, plates, rods, wires and clips. Plast
               "cages and plates) look much like soft tissue on CT, so they are not in the model, even when "
               "their metal screws are. Very small metal (clips, thin wires) can be missed on thick-slice scans "
               "and then shows as bone. Tooth enamel and fillings show as metal if the scan reaches the mouth.")
+
+
+MARKER_BUMP_MM = 7.0            # lumps on the body's outline narrower than about twice this are looked at
+MARKER_ML = (0.02, 4.0)         # a skin marker's volume...
+MARKER_MAX_MM = 25.0            # ...and its greatest length
+MARKER_FAT_HU = (-250.0, -30.0)  # an oil capsule (vitamin E or D) reads like fat...
+MARKER_DENSE_HU = 150.0         # ...a plastic marker, denser than skin (and below metal)
+MARKER_SKIN_HU = (-30.0, 100.0)  # skin's brightness: a marker on the skin isn't covered by skin...
+MARKER_COVERED = 0.3            # ...at most this share of its outside, where it meets the air, reads as skin
+MARKER_REACH_MM = 6.0           # a thin marker the body's outline lost is looked for this close to the skin
+MARKER_PEAK = 90                # a lump reads like its brightest part (this percentile): on a small lump most
+                                #    voxels are blurred with the air, which only ever darkens them
+MARKER_NOTE = ("Possible skin markers are small lumps on the skin that read like an oil capsule (vitamin E or D) "
+               "or a plastic marker. They are picked out by their size, shape and brightness only: check each one "
+               "on the slices. A lump can be something else on the skin, and a marker can be missed (one flattened "
+               "against the skin, or one on a thick-slice scan).")
+
+
+def possible_markers(hu: np.ndarray, body: np.ndarray, spacing, s: Settings) -> tuple[np.ndarray, dict]:
+    """Small lumps on the skin that may be skin markers that aren't metal: an oil
+    capsule (vitamin E or D, about fat's brightness) or a plastic marker (denser than
+    skin, far below metal). Never part of the model: for show, and print if chosen.
+    A lump is a piece of the body's outline that a disc of MARKER_BUMP_MM, rolled
+    round the inside of the outline slice by slice, can't reach. One counts if it is
+    marker-sized (MARKER_ML, MARKER_MAX_MM), reads like an oil capsule or a plastic
+    marker (its brightest part, MARKER_PEAK), and isn't covered by skin (little of its
+    outside, where it meets the air, reads as skin). So skin-colored bumps (a nipple, a
+    mole, a skin growth), folds of fat, lumps under the skin and bone just under it
+    don't count. Returns ((N, 3) z/y/x voxels, {"pieces", "oil", "dense", "ml"})."""
+    none = np.zeros((0, 3), np.int32), {"pieces": 0, "oil": 0, "dense": 0, "ml": 0.0}
+    box = _bbox(body, 1, hu.shape)
+    if box is None:
+        return none
+    pad = int(np.ceil(MARKER_REACH_MM / min(spacing[1], spacing[2]))) + 1
+    box = (box[0],) + tuple(slice(max(0, d.start - pad), d.stop + pad) for d in box[1:])
+    b = body[box]
+    h = hu[box]
+    sy, sx = float(spacing[1]), float(spacing[2])
+    bumps = np.zeros(b.shape, bool)
+    for z in range(b.shape[0]):
+        if not b[z].any():
+            continue
+        # the outline, with anything above air just outside it (body_mask's clean-up can take
+        # off a thin marker lying on the skin)
+        outline = b[z] | ((h[z] > -400) & (ndi.distance_transform_edt(~b[z], sampling=(sy, sx)) <= MARKER_REACH_MM))
+        # opening by a disc of MARKER_BUMP_MM, from distances: what the disc can't reach is a lump
+        inner = ndi.distance_transform_edt(np.pad(b[z], 1), sampling=(sy, sx))[1:-1, 1:-1] > MARKER_BUMP_MM
+        if not inner.any():
+            continue
+        reach = ndi.distance_transform_edt(~inner, sampling=(sy, sx)) <= MARKER_BUMP_MM
+        bumps[z] = outline & ~reach
+    bumps &= h < s.metal_edge_hu               # metal is found as metal
+    lab, n = ndi.label(bumps, np.ones((3, 3, 3), bool))
+    if n == 0:
+        return none
+    vox_ml = float(np.prod(spacing)) / 1000.0
+    keep = np.zeros(n + 1, bool)
+    oil = dense = 0
+    for i, sl in enumerate(ndi.find_objects(lab), start=1):
+        if sl is None:
+            continue
+        piece = lab[sl] == i
+        ml = piece.sum() * vox_ml
+        size = np.array([d.stop - d.start for d in sl]) * np.asarray(spacing)
+        if not MARKER_ML[0] <= ml <= MARKER_ML[1] or size.max() > MARKER_MAX_MM:
+            continue
+        mid = float(np.percentile(h[sl][piece], MARKER_PEAK))
+        is_oil = MARKER_FAT_HU[0] <= mid <= MARKER_FAT_HU[1]
+        is_dense = MARKER_DENSE_HU <= mid < s.metal_edge_hu
+        if not (is_oil or is_dense):
+            continue
+        grow = tuple(slice(max(0, d.start - 1), d.stop + 1) for d in sl)
+        own = lab[grow] == i
+        hg = h[grow]
+        # its outside, where it meets the air: skin there means something under the skin (a
+        # fold of fat, a lump, bone just under it such as a finger), not a marker on it
+        outside = own & ndi.binary_dilation(~b[grow], np.ones((3, 3, 3), bool))
+        if not outside.any():
+            continue
+        skin = (hg[outside] >= MARKER_SKIN_HU[0]) & (hg[outside] <= MARKER_SKIN_HU[1])
+        if skin.mean() > MARKER_COVERED:
+            continue
+        keep[i] = True
+        oil += int(is_oil)
+        dense += int(is_dense)
+    found = keep[lab]
+    vox = np.argwhere(found).astype(np.int32) + np.array([d.start for d in box], np.int32)
+    return vox, {"pieces": oil + dense, "oil": oil, "dense": dense, "ml": round(float(found.sum() * vox_ml), 2)}
 
 
 def metal_mask(hu: np.ndarray, body: np.ndarray, spacing, s: Settings) -> tuple[np.ndarray, np.ndarray, dict]:
@@ -1860,6 +1951,14 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             # bone and cartilage are looked for with the metal (and its glow) filled in
             src = fill_in_metal(hu, metal | skin, spacing, s.metal_halo_mm)
         del skin
+    markers, markers_info = np.zeros((0, 3), np.int32), {"pieces": 0, "oil": 0, "dense": 0, "ml": 0.0}
+    if s.find_markers:
+        step(0.02, "Looking for skin markers")
+        markers, markers_info = possible_markers(hu, body, spacing, s)
+        if markers_info["pieces"]:
+            log(f"Possible skin markers that aren't metal: {markers_info['pieces']} "
+                f"({markers_info['oil']} like an oil capsule, {markers_info['dense']} like a plastic marker). "
+                "Not part of the model")
     med = ndi.median_filter(src, size=3) if s.denoise else src
     del src
     hu_b = denoise(med, spacing, s.smooth_mm, median=False)
@@ -2106,6 +2205,8 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     return {"bone": bone, "cartilage": cart, "discs": discs, "calcium": calc, "metal": metal, "metal_info": metal_info,
             # metal at the skin or outside the body (skin markers, ECG leads): (N, 3) z/y/x voxels
             "skin_metal": skin_vox,
+            # possible skin markers that aren't metal (oil capsules, plastic markers): (N, 3) z/y/x voxels
+            "skin_markers": markers, "markers_info": markers_info,
             "body": body, "fixes": fixes, "sealed_hollows": hollows,
             "repairs": repairs, "cartilage_gaps_open": gaps_open,
             # where one vertebra meets the next (see spine.find_joints), and places on the spine worth a look

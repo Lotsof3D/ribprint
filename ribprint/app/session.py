@@ -43,11 +43,12 @@ TURNED_DOWN_NOTE = ("Some automatic fixes were turned down by hand ({}). Hollow 
                     "would have closed can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
 AS_FOUND_NOTE = ("This model is as found, before the automatic fixes. Hollow bones, open rib ends and gaps in it "
                  "can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
+# found on the skin, never part of the model: shown in 3D, printed only when chosen at export
+SKIN_PARTS = ("skin_metal", "skin_markers")
 SKIN_METAL_NOTE = ("The metal at the skin is in this print, as chosen: skin markers, ECG leads or pads, cables or "
                    "jewelry, where they lay when the scan was taken. A marker shows where it was put on the skin, not "
-                   "what is under it, and the skin shifts with breathing and posture. Only metal markers are found: vitamin E or D capsules "
-                   "and plastic markers show on the scan, but ribprint doesn't pick them out. Pieces that don't "
-                   "touch the model need supports in the slicer.")
+                   "what is under it, and the skin shifts with breathing and posture. Pieces that don't touch the model need "
+                   "supports in the slicer.")
 # what the slice views draw for a voxel an automatic fix added, when asked to show them:
 # FIX_SHOWN + the fix's seg.FIX_* code, in place of its tissue label
 FIX_SHOWN = 10
@@ -100,6 +101,8 @@ class Session:
         # metal at the skin or outside the body (skin markers, ECG leads), (N, 3) z/y/x voxels:
         # never part of the model or its edits. Shown in the 3D preview, printed only if chosen.
         self.skin_metal = None
+        # possible skin markers that aren't metal (oil capsules, plastic markers), the same way
+        self.skin_markers = None
         self.pieces = None        # pieceslib.Pieces: the model split into separate bones
         self.pieces_gen = 0       # goes up whenever the split has to be worked out again
         self.preview_info = {}    # piece names and sizes for the 3D preview's clicks
@@ -284,7 +287,7 @@ class Session:
                 else:
                     self.source_file = folder if scan_io.is_volume_file(folder) else ""
                 self.auto = self.auto_fixed = self.fixes = None
-                self.skin_metal = None    # the last scan's markers are no part of this one
+                self.skin_metal = self.skin_markers = None    # the last scan's markers are no part of this one
                 self.compute = {}         # the last search was of another scan
                 self.model = "fixed"      # each scan starts with the model best for printing
                 self.fix_keep, self._fix_pieces = {}, None
@@ -372,8 +375,9 @@ class Session:
         pieces = seg.fix_pieces(fixes, scan.spacing)     # for the fix sliders
         with self.lock:
             self.auto_fixed, self.fixes, self.settings = lab, fixes, st
-            sk = m.get("skin_metal")
-            self.skin_metal = sk if sk is not None and len(sk) else None
+            for name in SKIN_PARTS:
+                sk = m.get(name)
+                setattr(self, name, sk if sk is not None and len(sk) else None)
             self.fix_keep, self._fix_pieces = {}, pieces   # a new search starts with every fix, set automatically
             self.auto = self._model_labels()
             self.live = None    # the finished result takes over from the preview in one step
@@ -384,6 +388,8 @@ class Session:
                 "calcium_spots": int(ndi.label(m["calcium"])[1]),
                 # metal found (screws, plates, wires...) and metal left out (at the skin, dye, shoulders)
                 "metal": m["metal_info"],
+                # possible skin markers that aren't metal (oil capsules, plastic markers): shown in 3D
+                "skin_markers": m.get("markers_info") or {"pieces": 0},
                 "gaps_repaired": {k: len(v) for k, v in m["repairs"].items()},
                 # where cartilage was joined across a gap, or a gap was left open: marked in 3D
                 "cartilage_joins": m["repairs"]["cartilage"],
@@ -936,15 +942,16 @@ class Session:
             if marks:       # for show only: never part of the print files
                 for p in viewer.parts_payload(marks, {})[0]:
                     parts.append(dict(p, onTop=True))       # also seen faintly through bone in front
-            skin = self._skin_metal_mesh(kept, self._screen)
-            if skin is not None:
+            skin = {name: self._skin_metal_mesh(kept, self._screen, name=name) for name in SKIN_PARTS}
+            skin = {name: m for name, m in skin.items() if m is not None}
+            if skin:
                 # for show too: in the print files only when chosen at export
-                parts += viewer.parts_payload({"skin_metal": skin}, {})[0]
+                parts += viewer.parts_payload(skin, {})[0]
             # life size (100%), for the print size and printer fit check, without and with the
             # metal at the skin (the same when there is none in the height kept)
             sizes = {"size_mm": meshlib.assembly_size(placed)}
-            if skin is not None:
-                sizes["size_with_skin_metal_mm"] = meshlib.assembly_size({**placed, "skin_metal": skin})
+            if skin:
+                sizes["size_with_skin_metal_mm"] = meshlib.assembly_size({**placed, **skin})
             with self.lock:
                 # Both sizes go up together, and only if the model hasn't changed since this
                 # was started (say the height sliders moved): then the page shows this preview
@@ -988,22 +995,24 @@ class Session:
                 balls.append(ball)
         return {name: trimesh.util.concatenate(balls) for name, balls in found.items() if balls}
 
-    def _skin_metal_voxels(self, z_range):
-        """The metal found at the skin or outside the body (skin markers, ECG leads and
-        pads) in the slices z_range: (N, 3) z/y/x voxels of the whole scan, or None."""
-        v = self.skin_metal
+    def _skin_metal_voxels(self, z_range, name="skin_metal"):
+        """What was found on the skin, in the slices z_range: (N, 3) z/y/x voxels of the
+        whole scan, or None. name: "skin_metal", metal at the skin or outside the body
+        (skin markers, ECG leads and pads), or "skin_markers", possible skin markers that
+        aren't metal (seg.possible_markers)."""
+        v = getattr(self, name)
         if v is None:
             return None
         lo, hi = z_range
         v = v[(v[:, 0] >= lo) & (v[:, 0] < hi)]
         return v if len(v) else None
 
-    def _skin_metal_mesh(self, z_range, screen=None, voxels=None):
+    def _skin_metal_mesh(self, z_range, screen=None, voxels=None, name="skin_metal"):
         """The metal at the skin in the slices z_range (or just the given voxels of it)
         as one surface, or None. With screen (see _screen_map) it is placed where the 3D
         preview draws that spot; without, in the millimeters of the print files'
         surfaces before they are placed."""
-        v = self._skin_metal_voxels(z_range) if voxels is None else voxels
+        v = self._skin_metal_voxels(z_range, name) if voxels is None else voxels
         if v is None or not len(v):
             return None
         lo = z_range[0]
@@ -1157,14 +1166,14 @@ class Session:
         out["deleted"] = int(idx.size)
         return out
 
-    def _skin_metal_to_print(self, masks, z_range):
+    def _skin_metal_to_print(self, masks, z_range, name="skin_metal"):
         """The metal at the skin to print with the model, given the export's masks
         (slices z_range): (its voxels, z/y/x of the whole scan, and for each whether its
         piece touches the model), or None when there is none in the height. Where
         it shares a voxel with the model, the model keeps that voxel. A piece that
         touches the model joins it in the one-color file (voxel by voxel, so no wall is
         left inside); the rest stand apart from it."""
-        v = self._skin_metal_voxels(z_range)
+        v = self._skin_metal_voxels(z_range, name)
         if v is None:
             return None
         lo = z_range[0]
@@ -1202,16 +1211,26 @@ class Session:
             self.progress(0.0, "Making the bone and cartilage surfaces")
             version = self.model_version     # before anything is read: a change from here on is caught
             kept = self.z_range      # read once: the files and report.json must name the same slices
-            has_skin = self._skin_metal_voxels(kept) is not None
+            has_skin = any(self._skin_metal_voxels(kept, name) is not None for name in SKIN_PARTS)
             masks, spacing = self._masks(z_range=kept)
             extra = None
             if skin_metal and has_skin:
-                found = self._skin_metal_to_print(masks, kept)
-                if found is not None:
+                # the metal at the skin and the possible skin markers, each a part of its own
+                parts, apart, union = {}, [], []
+                for name in SKIN_PARTS:
+                    found = self._skin_metal_to_print(masks, kept, name)
+                    if found is None:
+                        continue
                     every, touching = found
-                    extra = {"extra": {"skin_metal": self._skin_metal_mesh(kept, voxels=every)},
-                             "extra_apart": self._skin_metal_mesh(kept, voxels=every[~touching]),
-                             "extra_union": every[touching] - (kept[0], 0, 0)}
+                    parts[name] = self._skin_metal_mesh(kept, voxels=every)
+                    apart.append(self._skin_metal_mesh(kept, voxels=every[~touching]))
+                    union.append(every[touching] - (kept[0], 0, 0))
+                apart = [m for m in apart if m is not None]
+                if parts:
+                    import trimesh
+                    extra = {"extra": parts,
+                             "extra_apart": trimesh.util.concatenate(apart) if apart else None,
+                             "extra_union": np.concatenate(union)}
             # all the surfaces first: if this fails, no empty export folder is left behind
             placed, single = meshlib.print_meshes(masks, spacing, scale=float(scale),
                                                   progress=lambda t: self.progress(0.5, t), **(extra or {}))
@@ -1263,6 +1282,10 @@ class Session:
                 report["skin_metal_note"] = SKIN_METAL_NOTE
                 note += " " + SKIN_METAL_NOTE
                 self.log("Saved the metal at the skin (skin markers, ECG leads) as a part of its own, as chosen.")
+            if "skin_markers" in placed:
+                report["skin_markers_note"] = seg.MARKER_NOTE
+                note += " " + seg.MARKER_NOTE
+                self.log("Saved the possible skin markers as a part of their own, as chosen.")
             if self.extra.get("spine_notes"):
                 note += " On the spine, worth a look: " + " ".join(self.extra["spine_notes"])
             if report["hand_edited_voxels"]:
@@ -1290,11 +1313,12 @@ class Session:
                 current = self.model_version == version
             self.job["result"] = {"folder": out_dir, "files": sorted(os.listdir(out_dir)), "model": self.model,
                                   "hollows_filled": report.get("hollows_filled"), "turned_down": down,
-                                  "skin_metal": "skin_metal" in placed, "current": current,
+                                  "skin_metal": any(n in placed for n in SKIN_PARTS), "current": current,
                                   # which print the size is of: with no metal at the skin in the
                                   # height kept, it is the same with or without it
                                   "size_covers": ("both" if not has_skin else
-                                                  "with_skin_metal" if "skin_metal" in placed else "without"),
+                                                  "with_skin_metal" if any(n in placed for n in SKIN_PARTS)
+                                                  else "without"),
                                   "size_mm": report["assembly_size_mm"], "scale": report["scale"],
                                   "print_warnings": report["print_warnings"]}
         self._run("exporting", work)

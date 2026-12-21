@@ -24,7 +24,9 @@ const COLORS = { 1: [79, 163, 255], 2: [242, 201, 76], 3: [242, 153, 74], 4: [22
   // what the automatic fixes added, when "show automatic fixes" is checked (10 + the fix's code):
   // filled insides of bones, bone joined across a gap, cartilage joined across a gap, sealed rib ends
   11: [168, 85, 247], 12: [34, 197, 94], 13: [34, 197, 94], 14: [0, 229, 192] };
-const MARK_NAMES = ["joins", "gaps", "bone_joins", "bone_gaps"];   // balls in the 3D preview, never printed
+const MARK_NAMES = ["joins", "gaps", "bone_joins", "bone_gaps"];
+// found on the skin, never part of the model: metal (purple) and possible markers that aren't metal (teal)
+const SKIN_NAMES = ["skin_metal", "skin_markers"];   // balls in the 3D preview, never printed
 const AS_FOUND_WHY = "hollow bones, open rib ends and gaps here can come from the scan itself " +
   "(faint bone or cartilage, noise), not from an injury. Your hand edits stay on top of either model.";
 const st = { info: null, pos: { x: 0, y: 0, z: 0 }, tool: "look", label: 2, hasLabels: false, z_range: [0, 0],
@@ -364,6 +366,10 @@ async function afterJob(s) {
     const skinText = metal.skin_pieces > 0 ? ` ${metal.skin_pieces} piece(s) of metal on the skin (skin markers, ECG leads ` +
       "or pads): shown in purple in 3D, not part of the model, and printed only if you check “Print the markers and metal " +
       "on the skin” in step 4." : metal.skin_ml > 0 ? " Left out metal at the skin (such as ECG leads)." : "";
+    const mk = x.skin_markers || {};
+    const markerText = mk.pieces > 0 ? ` ${mk.pieces} possible skin marker(s) that aren't metal (like a vitamin capsule ` +
+      "or a plastic marker): shown in teal in 3D. They are picked out by size, shape and brightness only, so check each " +
+      "one on the slices: a lump on the skin can be something else, and a marker can be missed." : "";
     if (metal.with_dye_ml > 0) gone.push("contrast dye as bright as metal");
     const joins = (x.cartilage_joins || []).length, open = (x.cartilage_gaps_open || []).length;
     const boneJoins = (x.bone_joins || []).length;
@@ -377,7 +383,7 @@ async function afterJob(s) {
       ((x.spine_notes || []).length ? " On the spine, worth a look: " + x.spine_notes.join(" ") : "");
     setModelPick();
     const metalText = metal.pieces ? `, ${metal.pieces} metal piece(s) (pink on the slices, gray in 3D)` : "";
-    st.summary = `Found ${x.discs ?? 0} spinal discs, ${x.calcium_spots ?? 0} possible calcium spot(s)${metalText}, and repaired ${gaps} gaps.` + skinText + marks +
+    st.summary = `Found ${x.discs ?? 0} spinal discs, ${x.calcium_spots ?? 0} possible calcium spot(s)${metalText}, and repaired ${gaps} gaps.` + skinText + markerText + marks +
       spineNote + (gone.length ? ` Left out ${gone.join(" and ")}.` : "") + (x.chest_only ? " Kept the chest height." : "");
     setLog(st.summary + " Check the slices and touch up anything that's off.");
     showNotice(x.warnings || []);
@@ -754,10 +760,10 @@ async function show3d(r, keepCamera, gen = sizeGen) {
   const metal = viewer3d.parts.find(p => p.name === "metal");
   $("#btnMetal").hidden = !metal;
   $("#btnMetal").classList.toggle("on", !!(metal && metal.visible));
-  const skin = viewer3d.parts.find(p => p.name === "skin_metal");
-  $("#btnSkin").hidden = !skin;
-  $("#btnSkin").classList.toggle("on", !!(skin && skin.visible));
-  $("#btnSkin").setAttribute("aria-pressed", String(!!(skin && skin.visible)));
+  const skin = viewer3d.parts.filter(p => SKIN_NAMES.includes(p.name)), skinOn = skin.some(p => p.visible);
+  $("#btnSkin").hidden = !skin.length;
+  $("#btnSkin").classList.toggle("on", skinOn);
+  $("#btnSkin").setAttribute("aria-pressed", String(skinOn));
   pieces3d = { gen: r.gen ?? -1, names: r.names || [], ml: r.ml || [], sliceMap: r.slice_map };
 }
 function hover3d(e) {
@@ -940,10 +946,11 @@ function updatePrintSize() {
   button.hidden = false; button.disabled = st.busy;
   button.onclick = () => { $("#s_scale").value = fit; $("#s_scale").dispatchEvent(new Event("input")); };
 }
-// metal found on the skin by the last search (skin markers, ECG leads): shown in 3D, printed only if chosen
+// found on the skin by the last search (metal: skin markers, ECG leads; or possible markers that aren't
+// metal): shown in 3D, printed only if chosen
 function hasSkinMetal() {
-  const m = st.hasLabels && st.info && st.info.extra && st.info.extra.metal;
-  return !!(m && m.skin_pieces > 0);
+  const x = st.hasLabels && st.info && st.info.extra;
+  return !!(x && ((x.metal && x.metal.skin_pieces > 0) || (x.skin_markers && x.skin_markers.pieces > 0)));
 }
 for (const id of ["#bedX", "#bedY", "#bedZ", "#s_scale"]) $(id).addEventListener("input", updatePrintSize);
 $("#printSkin").addEventListener("change", updatePrintSize);
@@ -1116,11 +1123,12 @@ $("#btnMetal").onclick = () => {
 };
 // show or hide the metal on the skin: for looking only, printed only if chosen at export
 $("#btnSkin").onclick = () => {
-  const skin = viewer3d ? viewer3d.parts.find(p => p.name === "skin_metal") : null;
-  if (!skin) return;
-  skin.visible = !skin.visible;
-  $("#btnSkin").classList.toggle("on", skin.visible); viewer3d.draw();
-  $("#btnSkin").setAttribute("aria-pressed", String(skin.visible));
+  const skin = viewer3d ? viewer3d.parts.filter(p => SKIN_NAMES.includes(p.name)) : [];
+  if (!skin.length) return;
+  const show = !skin.some(p => p.visible);
+  for (const p of skin) p.visible = show;
+  $("#btnSkin").classList.toggle("on", show); viewer3d.draw();
+  $("#btnSkin").setAttribute("aria-pressed", String(show));
 };
 $("#btnExport").onclick = async () => {
   const folder = await chooseFolder("Choose where to save the print files (each export gets a new folder inside it)");

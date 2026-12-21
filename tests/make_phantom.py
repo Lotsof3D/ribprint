@@ -97,7 +97,23 @@ def metal_parts():
     return {"implant": plate | screws | wire, "skin": lead}
 
 
-def build(seed=0, return_truth=False, defects=False, noise_sd=18.0, calcium=True, slipping_rib=False, metal=False):
+def marker_parts():
+    """Masks of the fake scan's skin lumps (see build(markers=True)): {"capsule": an oil
+    capsule (vitamin E) taped on the front of the chest, "plastic": a flat plastic marker,
+    "bump": a skin-colored bump of the same size (a nipple or a mole), which is no marker}."""
+    Z, Y, X = grid()
+
+    def skin_y(x):                       # the front of the body's outline at x
+        return -98 * np.sqrt(1 - (x / 140) ** 2)
+    capsule = ((X - 40) / 3.5) ** 2 + ((Y - skin_y(40) + 2.5) / 3.5) ** 2 + ((Z - 150) / 6) ** 2 <= 1
+    plastic = ((X + 40) / 5) ** 2 + ((Z - 175) / 5) ** 2 <= 1
+    plastic &= np.abs(Y - skin_y(-40) + 1.6) <= 1.6
+    bump = (X + 75) ** 2 + (Y - skin_y(-75)) ** 2 + (Z - 200) ** 2 <= 5 ** 2
+    return {"capsule": capsule, "plastic": plastic, "bump": bump}
+
+
+def build(seed=0, return_truth=False, defects=False, noise_sd=18.0, calcium=True, slipping_rib=False, metal=False,
+          markers=False):
     """noise_sd: CT noise in HU. ~15-25 is a normal-dose scan; 50-70 is a
     low-dose or thick-body scan, where thresholds start leaving holes.
     slipping_rib: the right rib-9 cartilage comes apart, with muscle in a ~6 mm gap
@@ -107,13 +123,20 @@ def build(seed=0, return_truth=False, defects=False, noise_sd=18.0, calcium=True
     a plate on the front of the spine across one disc, held by two screws into each
     vertebra (as after a spinal fusion), and a wire looped round the breastbone (as
     after heart surgery); plus an ECG lead lying on the skin, which is not an implant.
-    Truth label 6 is implant metal, 7 the ECG lead."""
+    Truth label 6 is implant metal, 7 the ECG lead.
+    markers: the body gets a layer of fat under thin skin, and on the skin an oil capsule
+    (about -110 HU, like vitamin E), a flat plastic marker (300 HU) and a skin-colored bump;
+    truth labels 8, 9 and 10 (see marker_parts)."""
     rng = np.random.default_rng(seed)
     Z, Y, X = grid()
     vol = np.full((NZ, NY, NX), -1000.0, np.float32)
     truth = np.zeros(vol.shape, np.uint8)  # 1 = rib, 2 = cartilage, 3 = spine/sternum, 4 = disc, 5 = calcium
     body = (X / 140) ** 2 + (Y / 98) ** 2 <= 1
     vol[body] = 45
+    if markers:
+        # under 1.5 mm of skin, 12 mm of fat
+        depth = (1 - np.sqrt((X / 140) ** 2 + (Y / 98) ** 2)) * 98
+        vol[body & (depth > 1.5) & (depth < 13.5)] = -100
     # lungs
     for sx in (-1, 1):
         lung = ((X - sx * 62) / 48) ** 2 + ((Y - 5) / 62) ** 2 + ((Z - 215) / 80) ** 2 <= 1
@@ -187,6 +210,10 @@ def build(seed=0, return_truth=False, defects=False, noise_sd=18.0, calcium=True
         for kind, part in metal_parts().items():
             vol[part] = 8000
             truth[part] = 6 if kind == "implant" else 7
+    if markers:
+        for label, (kind, part) in zip((8, 9, 10), marker_parts().items()):
+            vol[part] = {"capsule": -110, "plastic": 300, "bump": 45}[kind]
+            truth[part] = label
     if slipping_rib:
         cut = slipping_rib_cut()[0] & (truth == 2)
         vol[cut], truth[cut] = 45, 0

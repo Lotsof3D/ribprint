@@ -24,6 +24,8 @@ PART_STYLE = {
     "metal": ("Metal (screws, plates, wires)", "#7D8794", 1.0, "gray or silver"),
     # shown in the app's 3D preview; printed only when chosen at export
     "skin_metal": ("Markers and metal on the skin", "#A855F7", 1.0, "gray or silver, with the metal"),
+    "skin_markers": ("Possible skin marker, not metal: check the slices", "#14B8A6", 1.0,
+                     "gray or silver, with the metal"),
     # marks shown in the app's 3D preview only, never printed
     "joins": ("Cartilage joined across a gap: check here", "#2F9BFF", 1.0, ""),
     "gaps": ("Possible cartilage gap: check here", "#FF3FD2", 1.0, ""),
@@ -32,9 +34,9 @@ PART_STYLE = {
 }
 # filament / extruder number for each part in the .3mf files (always the same, so
 # filament 3 is always the red one and 4 the gray one)
-SLOTS = {"bone": 1, "spine": 1, "cartilage": 2, "calcium": 3, "metal": 4, "skin_metal": 4}
+SLOTS = {"bone": 1, "spine": 1, "cartilage": 2, "calcium": 3, "metal": 4, "skin_metal": 4, "skin_markers": 4}
 MAX_FACES = {"bone": 220_000, "spine": 120_000, "cartilage": 120_000, "calcium": None, "metal": None,
-             "skin_metal": None}
+             "skin_metal": None, "skin_markers": None}
 SINGLE_MAX_FACES = 400_000    # the one-color surface the viewer can download (all_parts.stl)
 
 

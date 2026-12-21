@@ -700,12 +700,48 @@ def test_sealed_hollows_filled(verbose=False):
     assert (found == (m0["bone"] & ((m0["fixes"] & segment.FIX_KIND) == 0))).all()   # as found: unchanged
 
 
+def test_possible_skin_markers(verbose=False):
+    """Skin markers that aren't metal (make_phantom.py, markers=True): an oil capsule
+    like vitamin E and a flat plastic marker on the skin are found, at any noise, and a
+    skin-colored bump of the same size (a nipple, a mole) is not. Nothing is found on a
+    chest without markers, or on the lifelike ones, and the whole search keeps them out
+    of the model."""
+    import make_phantom_real
+    import make_phantom_spine
+    for noise in (18, 55):
+        vol, truth = make_phantom.build(return_truth=True, markers=True, metal=True, noise_sd=noise)
+        v, info = segment.possible_markers(vol, segment.body_mask(vol), SP, segment.Settings())
+        found = np.zeros(vol.shape, bool)
+        found[tuple(v.T)] = True
+        got = {name: (found & (truth == lab)).sum() / (truth == lab).sum()
+               for lab, name in ((8, "capsule"), (9, "plastic"), (10, "bump"))}
+        elsewhere = int((found & ~ndi.binary_dilation(np.isin(truth, (8, 9)), iterations=2)).sum())
+        if verbose:
+            print(f"markers, noise {noise}: {info}, share found {got}, elsewhere {elsewhere}")
+        assert info["pieces"] == 2 and info["oil"] == 1 and info["dense"] == 1, info
+        assert got["capsule"] > 0.6 and got["plastic"] > 0.5 and got["bump"] == 0 and elsewhere == 0, got
+    plain = make_phantom.build(noise_sd=25)
+    assert segment.possible_markers(plain, segment.body_mask(plain), SP, segment.Settings())[1]["pieces"] == 0
+    real = make_phantom_real.build(seed=0)
+    real_sp = (make_phantom_real.SZ, make_phantom_real.SY, make_phantom_real.SX)
+    assert segment.possible_markers(real, segment.body_mask(real), real_sp, segment.Settings())[1]["pieces"] == 0
+    spine = make_phantom_spine.build(seed=0)
+    assert segment.possible_markers(spine, segment.body_mask(spine), (0.8, 0.8, 0.8), segment.Settings())[1]["pieces"] == 0
+    # the whole search: kept apart, never in the model
+    vol, truth = make_phantom.build(return_truth=True, markers=True, noise_sd=25)
+    m = segment.segment(vol, SP)
+    assert m["markers_info"]["pieces"] == 2 and len(m["skin_markers"])
+    lumps = np.isin(truth, (8, 9))
+    assert not ((m["bone"] | m["cartilage"] | m["calcium"] | m["metal"]) & lumps).any()
+
+
 if __name__ == "__main__":
     test_sealed_hollows_filled(verbose=True)
     test_cartilage_joins_one_bone_only()
     test_vertebrae_and_thin_discs(verbose=True)
     test_metal_found_as_its_own_part(verbose=True)
     test_metal_bright_dye_is_not_metal(verbose=True)
+    test_possible_skin_markers(verbose=True)
     test_slipping_rib_gaps(verbose=True)
     test_contrast_blood_left_out(verbose=True)
     test_joins_meet_flush(verbose=True)
