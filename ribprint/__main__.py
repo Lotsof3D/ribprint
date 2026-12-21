@@ -63,6 +63,10 @@ def main():
             mark = "  (recommended, " + s["recommendation"] + ")" if s.get("recommendation") else ""
             print(f"{s['slices']:4d} slices  {s['modality']:3s} {s['slice_mm']:.1f} mm  {s['description']}{mark}")
         return
+    if a.anonymize_to and scan_io.is_volume_file(a.scan):
+        f = scan_io.anonymize_volume_file(a.scan, a.anonymize_to)
+        print(f"Wrote {f} without any extra header details")
+        return
     if a.anonymize_to:
         info = {}
         n = scan_io.anonymize_dicom_folder(a.scan, a.anonymize_to, info)
@@ -76,6 +80,10 @@ def main():
         return
     if not a.out:
         p.error("OUTPUT_FOLDER is required")
+    try:
+        pipeline.check_output_folder(a.out)
+    except FileExistsError as e:
+        p.error(str(e))
     s = segment.Settings(bone_hu=a.bone_hu, cart_lo_hu=a.cart_lo, cart_hi_hu=a.cart_hi,
                          find_discs=not a.no_discs, find_calcium=not a.no_calcium, find_metal=not a.no_metal,
                          calc_hu=a.calcium_hu, calc_peak_hu=a.calcium_hu + 100,

@@ -42,6 +42,7 @@ class Scan:
     modality: str = "CT"
     description: str = ""
     phi_found: list = field(default_factory=list)  # names of PHI tags that were present (values never kept)
+    warnings: list = field(default_factory=list)   # plain words on slices that are missing or unevenly spaced
 
     @property
     def shape_mm(self):
@@ -85,8 +86,78 @@ def _pick_series(folder: str) -> tuple[str, list[str]]:
     entries = _folder_series(folder, volumes=False)
     if not entries:
         raise FileNotFoundError(f"No DICOM series found under {folder}")
-    first = entries[0]
-    return first["uid"], list(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(first["folder"], first["uid"]))
+    uid = entries[0]["uid"]
+    return uid, _merged_files(_series_folders(folder)[uid])
+
+
+def _series_folders(folder: str) -> dict:
+    """Every DICOM series under folder: {uid: [(folder, its files in order), ...]}. CDs and
+    downloads often spread one series over several folders."""
+    found = {}
+    for root, _dirs, _files in os.walk(folder):
+        for uid in sitk.ImageSeriesReader.GetGDCMSeriesIDs(root) or []:
+            found.setdefault(uid, []).append((root, list(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(root, uid))))
+    return found
+
+
+def _slice_position(path) -> tuple:
+    """(the image's own ID, its height along the scan in mm or None, its number in the series)."""
+    import pydicom
+    ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=[
+        "SOPInstanceUID", "ImagePositionPatient", "ImageOrientationPatient", "InstanceNumber"])
+    try:
+        across = np.asarray(ds.ImageOrientationPatient, float)
+        height = float(np.cross(across[:3], across[3:]) @ np.asarray(ds.ImagePositionPatient, float))
+        height = height if np.isfinite(height) else None
+    except (AttributeError, TypeError, ValueError):
+        height = None
+    return str(ds.get("SOPInstanceUID", "") or path), height, int(ds.get("InstanceNumber") or 0)
+
+
+def _merged_files(places) -> list:
+    """All the files of one series in slice order, from every folder it is in. A slice that
+    is there twice (the same image copied to two folders) counts once."""
+    if len(places) == 1:
+        return places[0][1]
+    unique = {}
+    for _root, files in places:
+        for f in files:
+            uid, height, number = _slice_position(f)
+            unique.setdefault(uid, (height, number, f))
+    slices = list(unique.values())
+    by = 1 if any(s[0] is None for s in slices) else 0
+    return [s[2] for s in sorted(slices, key=lambda s: s[by])]
+
+
+def slice_warnings(files) -> list:
+    """Plain words when a series has slices missing, doubled or unevenly spaced. The reader
+    spreads the slices evenly over the height, so the anatomy then comes out in the wrong place."""
+    if len(files) < 3:
+        return []
+    try:
+        heights = [_slice_position(f)[1] for f in files]
+    except Exception:  # noqa: BLE001  (the reader may still manage; say it wasn't checked)
+        heights = [None]
+    if any(h is None for h in heights):
+        return ["ribprint couldn't check that this scan has all its slices, because some don't say where they "
+                "belong. The model's shape and height may be wrong. Compare it with the original scan."]
+    steps = np.diff(np.sort(heights))
+    usual = float(np.median(steps))
+    doubled = int((steps < 0.01).sum())
+    if doubled:
+        return [f"This series has {doubled} slice(s) at the same height as another, so it may be more than one scan "
+                "mixed together. The model's shape and height can be wrong. Don't rely on it: choose another series, "
+                "or ask for a new copy of the scan."]
+    # positions are often rounded to 0.1 mm, which is not a gap
+    odd = np.abs(steps - usual) > max(0.2 * usual, 0.11)
+    if not odd.any():
+        return []
+    missing = int(np.maximum(np.round(steps[odd] / usual) - 1, 0).sum())
+    what = f"About {missing} slice(s) seem to be missing from this scan" if missing else \
+        "The slices of this scan are not evenly spaced"
+    return [f"{what} (usual step {usual:.2f} mm, largest {steps.max():.2f} mm). The model is stretched or squeezed "
+            "there, so ribs and gaps can be in the wrong place. Don't rely on it: copy the whole scan again, or ask "
+            "for a new copy."]
 
 
 def list_series(folder: str) -> list[dict]:
@@ -107,21 +178,22 @@ def _folder_series(folder: str, volumes: bool) -> list[dict]:
                     out.append(_volume_entry(os.path.join(root, f)))
                 except Exception:
                     pass        # not a readable scan after all
-        for uid in sitk.ImageSeriesReader.GetGDCMSeriesIDs(root) or []:
-            files = sitk.ImageSeriesReader.GetGDCMSeriesFileNames(root, uid)
-            try:      # one damaged or odd file must not hide every other scan on the CD
-                ds = pydicom.dcmread(files[0], stop_before_pixels=True)
-                samples[root, uid] = (files[len(files) // 2], str(getattr(ds, "StudyInstanceUID", "")))
-                entry = {"uid": uid, "folder": root, "slices": len(files),
-                         "modality": str(getattr(ds, "Modality", "")),
-                         "description": str(getattr(ds, "SeriesDescription", ""))}
-                try:
-                    entry["slice_mm"] = float(getattr(ds, "SliceThickness", 0) or 0)
-                except (TypeError, ValueError):
-                    entry["slice_mm"] = 0.0
-            except Exception:
-                continue   # load_scan couldn't read its header either
-            out.append(entry)
+    for uid, places in _series_folders(folder).items():
+        root = places[0][0]
+        try:      # one damaged or odd file must not hide every other scan on the CD
+            files = _merged_files(places)
+            ds = pydicom.dcmread(files[0], stop_before_pixels=True)
+            samples[root, uid] = (files[len(files) // 2], str(getattr(ds, "StudyInstanceUID", "")))
+            entry = {"uid": uid, "folder": root, "slices": len(files),
+                     "modality": str(getattr(ds, "Modality", "")),
+                     "description": str(getattr(ds, "SeriesDescription", ""))}
+            try:
+                entry["slice_mm"] = float(getattr(ds, "SliceThickness", 0) or 0)
+            except (TypeError, ValueError):
+                entry["slice_mm"] = 0.0
+        except Exception:
+            continue   # load_scan couldn't read its header either
+        out.append(entry)
     out.sort(key=lambda s: (series_rank(s), -s["slices"]))
     if len(out) > 1:
         _recommend_series(out, samples)
@@ -261,22 +333,20 @@ def load_scan(path: str, series_uid: str | None = None, progress=None) -> Scan:
     if series_uid and series_uid.startswith(FILE_PREFIX):
         path, series_uid = series_uid[len(FILE_PREFIX):], None
     p = Path(path)
-    phi, modality, desc = [], "CT", ""
+    phi, modality, desc, warnings = [], "CT", "", []
     if p.is_dir():
         if series_uid:
-            files = None
-            for root, _d, _f in os.walk(path):
-                if series_uid in (sitk.ImageSeriesReader.GetGDCMSeriesIDs(root) or []):
-                    files = sitk.ImageSeriesReader.GetGDCMSeriesFileNames(root, series_uid)
-                    break
-            if not files:
+            places = _series_folders(path).get(series_uid)
+            if not places:
                 raise FileNotFoundError(f"Series {series_uid} not found")
+            files = _merged_files(places)
         else:
             _uid, files = _pick_series(path)
         ds = pydicom.dcmread(files[0], stop_before_pixels=True)
         phi = [k for k in PHI_KEYWORDS if str(getattr(ds, k, "") or "").strip()]
         modality = str(getattr(ds, "Modality", "CT")) or "CT"
         desc = str(getattr(ds, "SeriesDescription", ""))
+        warnings = slice_warnings(files)
         r = sitk.ImageSeriesReader()
         r.SetFileNames(files)
         img = _read_watched(r, progress)   # applies RescaleSlope/Intercept -> HU for CT
@@ -290,7 +360,7 @@ def load_scan(path: str, series_uid: str | None = None, progress=None) -> Scan:
     arr = sitk.GetArrayFromImage(img).astype(np.float32)  # (z, y, x)
     sx, sy, sz = img.GetSpacing()
     return Scan(hu=arr, spacing=(sz, sy, sx), origin=img.GetOrigin(),
-                modality=modality, description=desc, phi_found=phi)
+                modality=modality, description=desc, phi_found=phi, warnings=warnings)
 
 
 def to_sitk(arr: np.ndarray, scan: Scan) -> sitk.Image:
@@ -386,14 +456,16 @@ def _scrub(ds, new_uid) -> None:
         # walk visits nested datasets too. Unknown binary payloads can hold text.
         if (elem.tag.group & 0xFF00) in (0x5000, 0x6000) or vr == "UN":
             del dataset[elem.tag]
+        elif elem.tag.group == 0x0010 and vr not in _BLANK_VRS | {"SQ", "CS", "DS", "IS"}:
+            del dataset[elem.tag]      # a number about the patient (such as pregnancy status) has no blank
         elif vr == "SQ":
-            if kw in _BLANK_SEQUENCES:
+            if kw in _BLANK_SEQUENCES or elem.tag.group == 0x0010:
                 elem.value = Sequence()
         elif kw == "PatientName" and dataset is top:
             elem.value = "ANONYMOUS"
         elif kw == "SeriesDescription":
             elem.value = series_name if dataset is top else ""
-        elif vr in _BLANK_VRS or kw in phi:
+        elif vr in _BLANK_VRS or kw in phi or elem.tag.group == 0x0010:    # 0010: all about the patient
             elem.value = ""
         elif vr == "UI" and elem.value:
             vals = list(elem.value) if elem.VM > 1 else [elem.value]

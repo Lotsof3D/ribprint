@@ -406,6 +406,9 @@ sharpened lung or bone series. For comparable stacks it checks a central slice
 and can recommend a matching view with substantially less grain. This is a
 quick comparison and cannot verify the body region. See the choices with `--list`.
 
+`OUTPUT_FOLDER` must not already hold a model: ribprint stops rather than mix two.
+If slices are missing or unevenly spaced, it warns that the model's shape can't be relied on.
+
 Useful options:
 
 - `--region whole`: everything scanned (the default, `chest`, keeps the rib cage height,

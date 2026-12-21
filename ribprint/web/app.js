@@ -573,6 +573,7 @@ async function loadInfo(resetPos) {
     $("#s_lo").value = st.info.z_range[0]; $("#s_hi").value = st.info.z_range[1];
   }
   st.z_range = st.info.z_range;
+  if (resetPos) showNotice(st.info.scan_warnings || []);   // missing slices and the like, before the search
   showSearchAdvice();
   showRange();
   setModelPick();

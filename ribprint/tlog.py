@@ -13,7 +13,8 @@ faulthandler to ribprint-crash.txt, and copied into the log at the next start.
 
 PRIVACY. People post these logs on public GitHub issues, so every line goes
 through scrub() as it is written, and again when a report is put together:
-  - the scan's folder and file name become <scan>, chosen output folders <folder>
+  - the scan's folder and file name become <scan>, chosen output folders <folder>,
+    with every folder and file name below them left out
   - the home folder becomes ~, other full paths <path> (Python file names kept)
   - the computer's user name and network name, e-mail addresses and DICOM UIDs
     are blanked
@@ -112,8 +113,14 @@ def _who():
 
 _HOME_RE = re.compile(r"(?i)(?:[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\\/\"'\n\r]+"
                       r"|/(?:Users|home)/[^/\"'\s]+|/var/root|/root(?=/|\b))")
+# The rest of a path. A comma, semicolon or apostrophe belongs to it ("DOE, JANE", "O'Brien")
+# when more of a path or a file's ending comes after it.
+_REST = r"""(?:[^"'\n\r<>|*?,;]|[,;'](?=[^"'\n\r<>|*?:]*(?:[\\/]|\.[A-Za-z]\w{1,4}\b)))*"""
 _PATH_RE = re.compile(r"(?i)(?:\b[a-z]:[\\/]|\\\\[^\\\s]+\\|(?<![\w.~])/(?:Volumes|media|mnt|run|opt|srv|"
-                      r"private|tmp|var|data|net|nfs|cdrom)/)[^\"'\n\r<>|*?,;]*")
+                      r"private|tmp|var|data|net|nfs|cdrom)/)" + _REST)
+# what is left of a path once its start was blanked: folders below it can be named after the
+# patient too. Also "<scan> 2/...", a folder whose name only starts like the one blanked.
+_BELOW_RE = re.compile(r"(<scan>|<folder>|~)(?=[^\"'\n\r<>|*?:\\/]*[\\/])(" + _REST + ")")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _UID_RE = re.compile(r"\b\d+(?:\.\d+){5,}\b")
 
@@ -126,6 +133,11 @@ def _short_path(m):
     if parts and parts[-1].endswith((".py", ".pyc", ".pyd", ".dll", ".so", ".dylib", ".js")):
         return "<path>/" + "/".join(parts[-2:] if len(parts) > 2 else parts[-1:])
     return "<path>"
+
+
+def _short_below(m):
+    """The same for a path whose start is already blanked."""
+    return m.group(1) + _short_path(re.match("(?s)(.*)", m.group(2)))[len("<path>"):]
 
 
 def scrub(text):
@@ -141,6 +153,7 @@ def scrub(text):
         for h in {home, home.replace("\\", "/"), home.replace("\\", "\\\\")}:
             text = re.sub(re.escape(h), "~", text, flags=re.IGNORECASE)
     text = _HOME_RE.sub("~", text)
+    text = _BELOW_RE.sub(_short_below, text)
     text = _PATH_RE.sub(_short_path, text)
     for w in sorted(_who(), key=len, reverse=True):
         text = re.sub(r"(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", "<user>", text,
