@@ -1,4 +1,16 @@
-### New in this version (since 0.3.27)
+### New in this version (since 0.3.28)
+
+**New: a warning when slices seem to be missing.** If a DICOM scan has missing, doubled or unevenly spaced slices, the model's height and shape can be wrong there. ribprint now says so when you open the scan, in viewer.html and in report.json. It can't notice slices missing at the very top or bottom of the scan, or a scan where exactly every other slice is missing.
+
+**Fixed: a scan split over several folders could open with only some of its slices.** Slices of the same series in neighboring folders are now put back together, and copies of the same slice are used once.
+
+**Fixed: an export that fails part-way no longer leaves files that look finished.** Its new folder is removed, or marked INCOMPLETE if it can't be. The command line also refuses an output folder that already holds a model, so files from two models never mix.
+
+**Safer: patient details.** The copy without patient details now blanks every field in the patient section of each file, including ones such as smoking and pregnancy status. The troubleshooting report now also hides the names of folders and files inside the scan folder; before, a folder named after the patient could show there. If you shared a troubleshooting report or a copy made with an older version, check it for these details.
+
+**Fixed: `--anonymize-to` with a single-file scan** (such as .nrrd) copied nothing. It now handles these files.
+
+### Earlier changes (0.3.28)
 
 **Advanced cartilage settings.** The scanning controls are grouped under **Advanced settings** with clearer explanations, individual reset buttons, a pending-search reminder and saved slider values restored when reopening a scan.
 
