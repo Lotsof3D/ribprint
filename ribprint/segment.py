@@ -64,6 +64,7 @@ class Settings:
     bridge_bone_mm: float = 12.0    # join bone pieces across gaps up to this long...
     bridge_bone_hu: float = 120.0   # ...if the gap is brighter than muscle (faint bone, not a joint space)
     # --- cartilage
+    auto_cart_noise: bool = True    # compensate for high measured grain, without moving the HU sliders
     detail_cartilage: bool = False  # experimental, compare the slices before relying on it
     cart_smooth_mm: float = 3.0     # cartilage is faint: find it on a strongly blurred copy...
     cart_edge_smooth_mm: float = 1.0  # ...then trace its true edges on a lightly blurred one
@@ -322,6 +323,7 @@ CONTRAST_WALL_MM = 5.0        # ...and from there out this far to the vessel's w
 CONTRAST_LUNG_SHARE = 0.6    # a small loose bright piece this much surrounded by lung is a dye-filled vessel
 DYE_CART_SHARE = 0.2          # a loose piece this much wrapped in cartilage is calcium in cartilage: keep
 GRAINY_HU = 10.0              # warn when the lightly blurred scan is grainier than this (sharp 'lung' series)
+CART_NOISE_SMOOTH_MM = 0.9    # extra in-slice smoothing before averaging on grainy scans
 MUCH_CARTILAGE_ML = 300.0     # warn above this much cartilage (most chests have about 50-200 ml)
 CHEST_BELOW_MM = 130.0        # the chest, for the starting height: from this far below the lungs...
 CHEST_ABOVE_MM = 40.0         # ...to this far above them
@@ -1289,7 +1291,7 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
         touches = _labels_hit(lab, n, near_bone)
         return lab, n, sizes, touches
 
-    reverted = False
+    faint_pass = False
     # 1) clear cartilage, at or above cart_lo_hu, touching bone
     level = s.cart_lo_hu
     lab, n, sizes, touches = pieces(level)
@@ -1332,21 +1334,17 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
             # ...and well clear of the tissue around it
             level = min(s.cart_lo_hu, max(s.cart_faint_min_hu, mid, med + s.cart_faint_margin_hu))
         if level < s.cart_lo_hu - 0.5:
+            faint_pass = True
             lab, n, sizes, touches = pieces(level)
-            ids = np.arange(1, n + 1)
             joined = _labels_hit(lab, n, clear)
             keep = np.zeros(n + 1, bool)
-            keep[1:] = joined & (sizes <= s.max_cart_piece_ml)
+            # Reject growth into a large region only for that component. A leak
+            # at one rib must not discard independent faint tips elsewhere.
             big = joined & (sizes > s.max_cart_piece_ml)
-            if (joined & ~keep[1:]).any():          # grew into something huge: keep the clear part
-                # Retain the original clear selection, plus only bounded faint
-                # components explicitly seeded. Never re-admit the whole leak.
-                keep[1:] = False
-                reverted = True
-            else:
-                # faint parts around thin cartilage too, but nothing big: that would be a leak
-                keep[1:] |= _labels_hit(lab, n, thin) & ~joined & (sizes <= s.cart_thin_join_ml)
-            log(f"Faint cartilage included down to {level:.0f} HU (clear cartilage starts at {s.cart_lo_hu:.0f})")
+            keep[1:] = joined & ~big
+            thin_limit = min(s.cart_thin_join_ml, s.max_cart_piece_ml)
+            keep[1:] |= _labels_hit(lab, n, thin) & ~joined & (sizes <= thin_limit)
+            log(f"Checked for faint cartilage down to {level:.0f} HU (clear cartilage starts at {s.cart_lo_hu:.0f})")
     if big.any():
         log(f"Left out {int(big.sum())} very large cartilage-like piece(s) "
             f"({', '.join(f'{v:.0f}' for v in sizes[big])} ml): probably an organ, not cartilage")
@@ -1354,13 +1352,13 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
         z, y, x = (int(round(v)) for v in zyx)
         if 0 <= z < lab.shape[0] and 0 <= y < lab.shape[1] and 0 <= x < lab.shape[2] and lab[z, y, x]:
             label = lab[z, y, x]
-            if not reverted or sizes[label - 1] <= s.max_cart_piece_ml:
+            if not faint_pass or sizes[label - 1] <= s.max_cart_piece_ml:
                 keep[label] = True
             else:
                 log("Seed in an oversized faint region ignored to prevent leakage.")
     cart = keep[lab] | thin
-    if reverted:
-        cart |= clear
+    if faint_pass and big.any():
+        cart |= clear  # keep the original clear tissue where growth was rejected
     if thin.any():
         log(f"Found {ndi.label(thin)[1]} thin cartilage piece(s) that only show on the lightly blurred copy")
     # Re-attach cartilage to the bone across the left-out edge band.
@@ -1369,6 +1367,37 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
     if scaffold is not None:
         out &= ~scaffold
     return out, level
+
+
+def _local_faint_edges(light, selected, tissue, band, spacing, level, s):
+    """Experimental recovery of a single faint layer beside clear cartilage.
+    Use nearby soft tissue outside the edge band as background. A lower local
+    cutoff may extend a tip, but must not connect two separate pieces."""
+    if not 0 < s.cart_faint_min_hu < level:
+        return selected
+    clear = selected & (light >= s.cart_lo_hu)
+    possible = (ndi.binary_dilation(clear) & ~selected & tissue & band &
+                (light >= s.cart_faint_min_hu) & (light < min(level, s.cart_lo_hu)))
+    if not possible.any():
+        return selected
+    # A physical neighborhood keeps the comparison local even on thick slices.
+    size = tuple(2 * int(np.ceil(8 / step)) + 1 for step in spacing)
+    background = tissue & ~band & (light > -30) & (light < s.cart_hi_hu)
+    weight = ndi.uniform_filter(background.astype(np.float32), size, mode="constant")[possible]
+    total = ndi.uniform_filter(np.where(background, light, 0.0), size, mode="constant")[possible]
+    possible[possible] = ((weight >= 0.1) &
+                          (light[possible] >= total / np.maximum(weight, 0.1) + s.cart_faint_margin_hu))
+    if not possible.any():
+        return selected
+    # Reject the entire growth where even a chain of new voxels would join
+    # previously separate components. Never remove the original selection.
+    old, count = ndi.label(selected)
+    grown, n = ndi.label(selected | possible)
+    # Each original component lies entirely inside a single grown label.
+    parent = np.zeros(count + 1, dtype=np.int32)
+    parent[old[selected]] = grown[selected]
+    single = np.bincount(parent[1:], minlength=n + 1) == 1
+    return selected | (possible & single[grown])
 
 
 def _cartilage_valleys(light, selected, spacing, level, clear_hu):
@@ -2162,6 +2191,18 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     hu_e = masked_smooth(med, not_bone, spacing, s.cart_edge_smooth_mm or 1.0,
                          limits, margin, (lo, lo + k))
     grain = estimate_noise(med[lo:lo + k], body[lo:lo + k], spacing, hu_e[lo:lo + k])
+    # Keep the original measurement for warnings and the thin-tip safety check.
+    # Compensate before averaging the selected samples. Blurring just the
+    # final edges can spread residual bright noise into neighboring tissue.
+    compensate = bool(s.auto_cart_noise and np.isfinite(grain) and grain > GRAINY_HU)
+    if compensate:
+        log(f"Cartilage noise compensation active ({grain:.1f} HU after a light blur).")
+        del hu_e
+        cart_src = thin_blur(med, spacing, CART_NOISE_SMOOTH_MM)
+        hu_e = masked_smooth(cart_src, not_bone, spacing, s.cart_edge_smooth_mm or 1.0,
+                             limits, margin, (lo, lo + k))
+    else:
+        cart_src = med
     if s.cart_thin_max_ml > 0:
         if np.isfinite(grain) and grain <= s.cart_thin_noise_hu:
             light = hu_e
@@ -2176,8 +2217,10 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             z, _, x = bounds
             strong_limits = (min(z.start, limits[0]), max(z.stop, limits[1]),
                              min(x.start, limits[2]), max(x.stop, limits[3]))
-    hu_c = masked_smooth(med, not_bone, spacing, s.cart_smooth_mm, strong_limits)
-    del not_bone
+    hu_c = masked_smooth(cart_src, not_bone, spacing, s.cart_smooth_mm, strong_limits)
+    del cart_src
+    if not (compensate and s.find_discs):
+        del not_bone
     scaffold = None
     if s.detail_cartilage and s.find_calcium:
         evidence = (hu_e >= s.cart_lo_hu) & (hu_e < s.cart_hi_hu) & tissue & body & ~bone & ~dropped
@@ -2191,6 +2234,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     del scaffold
     show(bone=bone, cartilage=cart)
     step(0.62, "Tracing the edges of the cartilage")
+    local_added = 0
     box = _bbox(cart, int(np.ceil(s.cart_edge_band_mm / min(spacing))) + 3, cart.shape)
     if s.cart_edge_smooth_mm and box is not None:
         # A strong blur finds cartilage reliably in noise but smears its edges. Re-trace
@@ -2224,9 +2268,14 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             keep[np.unique(lab[core | (c3 & ~band)])] = True
             keep[0] = False
             c3 = keep[lab]
+        del lab, core, edge, opened, ring
+        if s.detail_cartilage and light is not None:
+            before_local = np.count_nonzero(c3)
+            c3 = _local_faint_edges(e3, c3, t3 & body[box], band, spacing, edge_level, s)
+            local_added = np.count_nonzero(c3) - before_local
         cart = np.zeros_like(cart)
         cart[box] = c3
-        del band, core, edge, opened, ring, c3, e3, t3, lab
+        del band, c3, e3, t3
     show(bone=bone, cartilage=cart)
     repairs = {"bone": [], "cartilage": []}
     step(0.7, "Repairing gaps in bone and cartilage")
@@ -2240,7 +2289,10 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         show(bone=bone, cartilage=cart)
     gaps_open = []      # gaps that could have been joined but were left open, as asked
     if s.bridge_cart_mm > 0:
-        joined, found = repair.bridge_gaps(cart, hu_e, spacing, s.bridge_cart_mm, s.bridge_cart_hu, other=bone)
+        joined, found = repair.bridge_gaps(cart, hu_e, spacing, s.bridge_cart_mm, s.bridge_cart_hu,
+                                           other=bone, held_open=gaps_open)
+        if gaps_open:
+            log(f"Left {len(gaps_open)} cartilage gap(s) open because part of the gap was dark.")
         if s.join_cart_gaps:
             before = cart
             cart, repairs["cartilage"] = joined & ~bone, found
@@ -2248,7 +2300,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             del before
             show(bone=bone, cartilage=cart)
         else:
-            gaps_open = found
+            gaps_open.extend(found)
             log(f"Left {len(found)} short gap(s) in the cartilage open, as asked")
         del joined
     before = bone
@@ -2273,6 +2325,11 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     log(f"Repaired {len(repairs['bone'])} gaps in bone and {len(repairs['cartilage'])} in cartilage")
     if s.find_discs:
         step(0.8, "Finding spinal discs")
+        if compensate:
+            # The cartilage adjustment must not change the disc search image.
+            del hu_c
+            hu_c = masked_smooth(med, not_bone, spacing, s.cart_smooth_mm, strong_limits)
+            del not_bone
     discs = disc_mask(hu_c, body, bone, spacing, s) if s.find_discs else np.zeros_like(bone)
     del hu_c
     if s.find_discs and s.disc_layer_depth_hu > 0:
@@ -2355,6 +2412,9 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     step(0.98, "Checking for loose pieces")
     loose = repair.loose_pieces(cart, bone, spacing)
     warnings = scan_warnings(grain, float(cart.sum() * vox_ml), description)
+    if compensate:
+        warnings.append("Automatic noise compensation was applied to cartilage. It can change thin tips "
+                        "and gaps. Check the slices or turn it off in Advanced settings and compare.")
     if s.detail_cartilage:
         warnings.append("Experimental cartilage tracing was used. Check thin tips, calcium and separations on the slices.")
     metal_info["pieces"] = int(ndi.label(metal, np.ones((3, 3, 3), bool))[1]) if metal.any() else 0
@@ -2384,6 +2444,11 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             # where one vertebra meets the next (see spine.find_joints), and places on the spine worth a look
             "spine_joints": joints, "spine_notes": spine_notes, "loose_cartilage": loose, "left_out": left_out, "warnings": warnings,
             "grain_hu": round(float(grain), 1) if np.isfinite(grain) else None,
+            "cartilage_search": {"noise_compensated": compensate,
+                                 "noise_smoothing_mm": CART_NOISE_SMOOTH_MM if compensate else 0.0,
+                                 "faint_cutoff_hu": round(float(cart_level), 1),
+                                 "grainy": bool(np.isfinite(grain) and grain > GRAINY_HU),
+                                 "local_edge_voxels_added": int(local_added)},
             "chest_range": chest_range(lungs, hu.shape[0], spacing)}
 
 

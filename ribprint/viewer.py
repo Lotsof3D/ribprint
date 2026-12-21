@@ -219,9 +219,9 @@ TEMPLATE = r"""<!DOCTYPE html>
   <div class="btns" id="dl"></div>
   <p class="fine" id="note"></p>
   <p class="fine">Made from a CT scan with ribprint, free and open source. For understanding and
-  education only, not for diagnosis. A CT is a still picture: a rib that only slips when you move can
-  look normal here, so a normal-looking model does not rule out slipping rib syndrome. Everything stays
-  on this device: nothing is uploaded.</p>
+  education only, not for diagnosis. A CT scan is a still picture. A normal-looking model cannot rule
+  out a problem that only appears when you move, breathe or twist. Everything stays on this device.
+  Nothing is uploaded.</p>
 </div>
 <script id="model" type="application/json">__MODEL_JSON__</script>
 <script>

@@ -340,6 +340,35 @@ def test_picks_soft_tissue_series():
         assert scan_io.load_scan(tmp).description == "CHEST 1.0 SOFT"
 
 
+def test_series_grain_recommendation():
+    import SimpleITK as sitk
+    from unittest.mock import patch
+    from ribprint import scan_io
+    from ribprint.app import selftest
+
+    plain = selftest.fake_chest()
+    noisy = plain + np.random.default_rng(19).normal(0, 65, plain.shape)
+    with tempfile.TemporaryDirectory() as tmp:
+        def write(name, data, thickness=1):
+            image = sitk.GetImageFromArray(data.astype(np.int16))
+            image.SetSpacing((1, 1, thickness))
+            path = os.path.join(tmp, name + ".nrrd")
+            sitk.WriteImage(image, path, useCompression=True)
+            return path
+
+        sharp = write("a", noisy)
+        write("b", np.roll(plain, 40, axis=1))
+        write("c", plain, 5)
+        assert scan_io.list_series(tmp)[0]["file"] == sharp
+        smooth = write("d", plain)
+        series = scan_io.list_series(tmp)
+        assert series[0]["file"] == smooth and "grain" in series[0]["recommendation"]
+        assert sum("recommendation" in s for s in series) == 1
+        assert scan_io.list_series(sharp)[0]["file"] == sharp
+        with patch.object(scan_io, "_series_sample", side_effect=RuntimeError):
+            assert scan_io.list_series(tmp)[0]["file"] == sharp
+
+
 def test_theme_setting_is_remembered():
     """The light/dark pick is saved by the app (the window forgets its own storage),
     only known values are kept, and a fresh start reads it back."""
@@ -817,6 +846,53 @@ def test_slice_shows_edits_without_copying_the_scan():
     s.labels = whole_scan
     for axis, i, view in (("z", 2, expected[2]), ("y", 3, expected[::-1, 3, :]), ("x", 4, expected[::-1, :, 4])):
         assert s.slice_bytes(axis, i)[12 + view.size:] == view.tobytes()
+
+
+def test_faint_overlay_is_display_only():
+    from ribprint import scan_io
+    from ribprint.app.session import NO_EDIT, FAINT_SHOWN, FIX_SHOWN
+    s = Session()
+    hu = np.array([[[70, 75, 80, 50, 60, 40]]], np.float32)
+    s.scan = scan_io.Scan(hu, (1, 1, 1), (0, 0, 0))
+    s.settings = seg.Settings(cart_lo_hu=75)
+    s.auto = np.array([[[2, 2, 2, 2, 2, 1]]], np.uint8)
+    s.edits = np.full(hu.shape, NO_EDIT, np.uint8)
+    s.edits[0, 0, 3] = 2
+    s.fixes = np.zeros_like(s.auto)
+    s.fixes[0, 0, 4] = seg.FIX_JOINED
+    before = s.slice_bytes("z", 0)
+    assert list(s.slice_bytes("z", 0, faint=True)[-6:]) == [FAINT_SHOWN, 2, 2, 2, 2, 1]
+    assert s.slice_bytes("z", 0, faint=True, fixes=True)[-2] == FIX_SHOWN + seg.FIX_JOINED
+    assert s.slice_bytes("z", 0) == before and s.labels().tobytes() == before[-6:]
+
+
+def test_cartilage_noise_controls():
+    from unittest.mock import patch
+    from ribprint.app import selftest
+    from ribprint import scan_io
+
+    s = Session()
+    raw = selftest.fake_chest()
+    s.scan = scan_io.Scan(raw.copy(), selftest.SPACING, (0, 0, 0))
+    s.edits = np.full(raw.shape, 255, np.uint8)
+    s.z_range = (0, len(raw))
+    # Force the decision at the measurement boundary on a small scan.
+    with patch.object(seg, "estimate_noise", return_value=seg.GRAINY_HU + 1):
+        for auto in (True, False):
+            s.find_tissues({"auto_cart_noise": auto, "cart_lo_hu": 90, "processing": "cpu"})
+            wait(s)
+            info = s.info()
+            assert info["settings"]["cart_lo_hu"] == 90
+            assert info["settings"]["auto_cart_noise"] == auto
+            x = info["extra"]
+            assert x["grain_hu"] == seg.GRAINY_HU + 1 and x["cartilage_search"]["grainy"]
+            assert x["cartilage_search"]["noise_compensated"] == auto
+            assert (x["cartilage_search"]["noise_smoothing_mm"] > 0) == auto
+            assert any("compensation" in w for w in x["warnings"]) == auto
+            assert np.array_equal(raw, s.scan.hu)
+    with patch.object(seg, "estimate_noise", return_value=float("nan")):
+        m = seg.segment(raw, selftest.SPACING, seg.Settings(find_discs=False))
+        assert m["grain_hu"] is None and not m["cartilage_search"]["noise_compensated"]
 
 
 def test_old_model_not_served_after_opening_another_scan():
@@ -1942,8 +2018,11 @@ if __name__ == "__main__":
     test_troubleshooting_log_keeps_patient_details_out()
     test_time_estimate_grows_with_scan_size()
     test_picks_soft_tissue_series()
+    test_series_grain_recommendation()
     test_list_series_skips_unreadable_header()
     test_slice_shows_edits_without_copying_the_scan()
+    test_faint_overlay_is_display_only()
+    test_cartilage_noise_controls()
     test_empty_preview_says_so()
     test_old_model_not_served_after_opening_another_scan()
     test_gap_marks_show_but_never_print()

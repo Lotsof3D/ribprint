@@ -1,4 +1,18 @@
-### New in this version (since 0.3.26)
+### New in this version (since 0.3.27)
+
+**Advanced cartilage settings.** The scanning controls are grouped under **Advanced settings** with clearer explanations, individual reset buttons, a pending-search reminder and saved slider values restored when reopening a scan.
+
+**Automatic noise compensation.** Grain is measured before cartilage detection. Above 10 HU, the cartilage search applies 0.9 mm of additional in-slice smoothing. It keeps the original CT and threshold values, shows the measured noise and advises checking the slices. Turn it off in Advanced settings or with `--no-cartilage-noise-compensation`.
+
+**Better scan recommendations.** When a folder contains comparable series from the same study, ribprint samples a central slice and can recommend a matching reconstruction with substantially less grain. The selection remains changeable.
+
+**More cartilage review tools.** Cyan highlights show detected cartilage whose original CT brightness is below the clear cartilage threshold. Gap review shows endpoint distance and median gap brightness. A cartilage bridge is held open when a continuous dark stretch of at least 1 mm appears between its ends.
+
+**Cartilage search improvements.** A leak into an oversized region no longer discards unrelated faint cartilage tips. Experimental cartilage tracing can also follow faint edges next to clear cartilage when the scan is clean enough.
+
+These changes have passed the full synthetic regression suite and were compared on matching real CT series. The real scans show improved consistency, which does not by itself verify anatomical accuracy.
+
+### Earlier changes (0.3.26)
 
 **Fixed: a rib cut off by the edge of the scan showed as a hollow tube with an oval hole.** Where the scan stops part way along a bone, such as a low rib running on below the last slice, the marrow inside was open at the cut, so the fill for bone insides left it alone and the slanting cut showed as an oval hole with a thin rim. The scan's first and last slices now count as a wall when bone insides are filled, so a cut bone ends in a solid cut face. Real openings in a bone are still left open, and the fill shows under **show automatic fixes** and on its slider as before.
 

@@ -81,39 +81,28 @@ def _phi_in_header(img: sitk.Image) -> list[str]:
 
 
 def _pick_series(folder: str) -> tuple[str, list[str]]:
-    """Return (series_uid, files) of the series to open in a folder tree: a plain CT
-    series before sharpened lung or bone series and the like (see series_rank), then
-    the one with the most slices."""
-    import pydicom
-    reader = sitk.ImageSeriesReader
-    best, best_key = (None, []), None
-    for root, _dirs, _files in os.walk(folder):
-        for uid in reader.GetGDCMSeriesIDs(root) or []:
-            files = reader.GetGDCMSeriesFileNames(root, uid)
-            try:
-                ds = pydicom.dcmread(files[0], stop_before_pixels=True)
-                entry = {"modality": str(getattr(ds, "Modality", "")),
-                         "description": str(getattr(ds, "SeriesDescription", ""))}
-            except Exception:
-                entry = {}
-            key = (series_rank(entry), -len(files))
-            if best_key is None or key < best_key:
-                best, best_key = (uid, list(files)), key
-    if not best[1]:
+    """Use the same DICOM recommendation as the app, without loading volume files."""
+    entries = _folder_series(folder, volumes=False)
+    if not entries:
         raise FileNotFoundError(f"No DICOM series found under {folder}")
-    return best
+    first = entries[0]
+    return first["uid"], list(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(first["folder"], first["uid"]))
 
 
 def list_series(folder: str) -> list[dict]:
-    """List every scan in a folder tree (a scan CD often holds several DICOM series),
-    including single-file scans (.nrrd, .nii.gz, .mha). `folder` may also be one such file."""
-    import pydicom
+    """List scans with the suggested series first. Opening a single file bypasses ranking."""
     if is_volume_file(folder):
         return [_volume_entry(folder)]
+    return _folder_series(folder, volumes=True)
+
+
+def _folder_series(folder: str, volumes: bool) -> list[dict]:
+    import pydicom
     out = []
+    samples = {}
     for root, _dirs, files in os.walk(folder):
         for f in sorted(files):
-            if f.lower().endswith(VOLUME_EXTS):
+            if volumes and f.lower().endswith(VOLUME_EXTS):
                 try:
                     out.append(_volume_entry(os.path.join(root, f)))
                 except Exception:
@@ -122,6 +111,7 @@ def list_series(folder: str) -> list[dict]:
             files = sitk.ImageSeriesReader.GetGDCMSeriesFileNames(root, uid)
             try:      # one damaged or odd file must not hide every other scan on the CD
                 ds = pydicom.dcmread(files[0], stop_before_pixels=True)
+                samples[root, uid] = (files[len(files) // 2], str(getattr(ds, "StudyInstanceUID", "")))
                 entry = {"uid": uid, "folder": root, "slices": len(files),
                          "modality": str(getattr(ds, "Modality", "")),
                          "description": str(getattr(ds, "SeriesDescription", ""))}
@@ -132,7 +122,93 @@ def list_series(folder: str) -> list[dict]:
             except Exception:
                 continue   # load_scan couldn't read its header either
             out.append(entry)
-    return sorted(out, key=lambda s: (series_rank(s), -s["slices"]))
+    out.sort(key=lambda s: (series_rank(s), -s["slices"]))
+    if len(out) > 1:
+        _recommend_series(out, samples)
+    return out
+
+
+def _series_sample(path):
+    """Central plane for comparing two reconstructions. Return only a small
+    thumbnail and a rough measure of grain, never exported or sent to the UI."""
+    from scipy import ndimage as ndi
+    r = sitk.ImageFileReader()
+    r.SetFileName(str(path))
+    r.ReadImageInformation()
+    size = r.GetSize()
+    if len(size) != 3 or min(size[:2]) < 64 or r.GetNumberOfComponents() != 1:
+        return None
+    if size[2] > 1:
+        r.SetExtractIndex([0, 0, size[2] // 2])
+        r.SetExtractSize([size[0], size[1], 1])
+    plane = sitk.GetArrayFromImage(r.Execute())[0].astype(np.float32)
+    # Select by local average so individual bright/dark noise peaks still count.
+    avg = ndi.uniform_filter(plane, size=7)
+    soft = (avg > 0) & (avg < 100)
+    pairs = soft[:, 1:] & soft[:, :-1]
+    if pairs.sum() < 1000:
+        return None
+    grain = float(np.median(np.abs(np.diff(plane, axis=1)[pairs])))
+    thumb = avg[::6, ::6].copy()
+    if not np.isfinite(grain) or not np.isfinite(thumb).all() or thumb.std() < 100:
+        return None
+    return thumb, grain
+
+
+def _recommend_series(entries, samples):
+    """Prefer a substantially smoother reconstruction of the same view.
+    Never trade a different body region or a very thick stack for less noise."""
+    first = entries[0]
+    if series_rank(first) or first["slices"] < 20:
+        return
+    first["recommendation"] = "Most slices" if first.get("file") else "Plain CT with the most slices"
+
+    def source(e):
+        # Keep identifiers internal. Avoid switching studies just because two
+        # thumbnails look similar. Single-file scans must share a folder.
+        if e.get("file"):
+            return e["file"], ("file", e["folder"])
+        path, study = samples[e["folder"], e["uid"]]
+        return path, ("dicom", study or e["folder"])
+
+    group = source(first)[1]
+    height = first["slices"] * first["slice_mm"]
+    candidates = []
+    for e in entries:
+        if series_rank(e) or e["slices"] < 20 or source(e)[1] != group:
+            continue
+        same = e["slice_mm"] == first["slice_mm"] and e["slices"] == first["slices"]
+        if same or (height > 0 and 0 < e["slice_mm"] <= 2 and
+                    abs(e["slices"] * e["slice_mm"] / height - 1) < 0.15):
+            candidates.append(e)
+    if len(candidates) < 2:
+        return
+    best = first
+    for e in candidates:
+        try:
+            sample = _series_sample(source(e)[0])
+        except (RuntimeError, OSError, ValueError):
+            sample = None  # missing pixel decoder or unreadable data: keep the header ranking
+        if e is first:
+            if sample is None:
+                return
+            ref, initial = sample
+            lowest = initial
+            continue
+        if sample is None:
+            continue
+        thumb, grain = sample
+        if thumb.shape != ref.shape or np.corrcoef(thumb.ravel(), ref.ravel())[0, 1] < 0.95:
+            continue
+        if grain < lowest and grain <= initial * 0.7:
+            best, lowest = e, grain
+        elif best is first and initial < grain and initial <= grain * 0.7:
+            first["recommendation"] = "Less grain in a matching view"
+    if best is not first:
+        first.pop("recommendation")
+        best["recommendation"] = "Less grain in a matching view"
+        entries.remove(best)
+        entries.insert(0, best)
 
 
 # Series that suit bone and cartilage finding badly: sharpened lung or bone series are

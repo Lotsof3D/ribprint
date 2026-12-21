@@ -561,6 +561,43 @@ def test_cartilage_joins_one_bone_only():
     assert out[:, :, 13:18].any() and not out[:, :, 53:59].any()      # joined to A only
 
 
+def test_dark_section_blocks_cartilage_bridge():
+    from ribprint import repair
+    cart = np.zeros((12, 12, 50), bool)
+    cart[4:8, 4:8, 2:20] = True
+    cart[4:8, 4:8, 29:48] = True
+    hu = np.full(cart.shape, 95, np.float32)
+    hu[:, :, 23:25] = 30
+    held = []
+    out, joins = repair.bridge_gaps(cart, hu, (1, 1, 1), 12, 65, other=np.zeros_like(cart), held_open=held)
+    assert not joins and np.array_equal(out, cart)
+    assert len(held) == 1 and held[0]["median_hu"] > 65 and held[0]["dark_span_mm"] >= 1
+    hu.fill(95)
+    out, joins = repair.bridge_gaps(cart, hu, (1, 1, 1), 12, 65, other=np.zeros_like(cart))
+    assert len(joins) == 1 and joins[0]["median_hu"] == 95 and ndi.label(out)[1] == 1
+
+
+def test_local_faint_edges():
+    shape = (20, 40, 65)
+    selected = np.zeros(shape, bool)
+    selected[8:12, 8:12, 5:16] = True
+    selected[8:12, 8:12, 45:56] = True
+    selected[8:12, 27:31, 5:16] = True
+    selected[8:12, 27:31, 17:25] = True
+    light = np.full(shape, 35, np.float32)
+    light[:, :, 35:] = 55
+    light[selected] = 100
+    light[9, 9, 16] = light[9, 9, 56] = light[9, 28, 16] = 70
+    def grow(floor):
+        return segment._local_faint_edges(light, selected, np.ones(shape, bool),
+                                          ndi.binary_dilation(selected, iterations=2),
+                                          (1, 1, 1), 76, segment.Settings(cart_faint_min_hu=floor))
+    out = grow(65)
+    assert out[9, 9, 16] and not out[9, 9, 56] and not out[9, 28, 16]
+    assert ndi.label(out)[1] == ndi.label(selected)[1]
+    assert np.array_equal(grow(0), selected) and np.array_equal(grow(75), selected)
+
+
 def test_vertebrae_and_thin_discs(verbose=False):
     """Joints between vertebrae are found even where the disc is too thin to show as a
     gap (make_phantom_spine.py: thin, squashed and tilted discs), and nothing is made
@@ -809,6 +846,40 @@ def test_smoothing_and_seed_revert():
         assert bool(cart[14, 12, 54]) == bool(seeds)
 
 
+def test_faint_cartilage_rejection_is_local():
+    """Growth into a 512 ml region at one rib must not cost another rib its faint tip."""
+    hu = np.full((30, 180, 100), 30, np.float32)
+    bone = np.zeros_like(hu, bool)
+    for z in (3, 20):
+        bone[z:z+5, 10:15, 2:5] = True
+        hu[z:z+5, 10:15, 5:10] = 100
+    tip = np.s_[20:25, 10:15, 10:18]
+    leak = np.s_[2:12, 5:85, 10:90]
+    hu[tip] = 78
+
+    def find(settings, seeds=None, light=None):
+        return segment.cartilage_mask(hu, np.ones_like(bone), bone, (2, 2, 2), settings, seeds, hu_light=light)[0]
+
+    defaults = segment.Settings()
+    reference = find(defaults)
+    assert reference[tip].all()
+    hu[leak] = 78
+    for seeds in ([], [(6, 12, 20)]):
+        cart = find(defaults, seeds)
+        assert cart[5, 12, 7] and not cart[leak].any()
+        assert np.array_equal(cart[18:], reference[18:])
+    for floor in (0, 80):
+        assert not find(segment.Settings(cart_faint_min_hu=floor))[tip].any()
+
+    # The same tip can be anchored by thin cartilage visible only on the light blur.
+    bone[20:25, 1:85, :5] = True  # 16.8 ml, large enough for the thin-cartilage check
+    light = hu.copy()
+    hu[20:25, 10:15, 5:10] = 78
+    assert not find(defaults)[tip].any()
+    cart = find(defaults, light=light)
+    assert cart[tip].all() and not cart[leak].any()
+
+
 def test_anterior_wall_guard():
     bone = np.zeros((20, 60, 50), bool)
     bone[6:12, 8:51, 10:15] = True
@@ -851,10 +922,13 @@ def test_bone_cut_by_the_scan_edge_is_filled():
 if __name__ == "__main__":
     test_optional_cartilage_tracing()
     test_smoothing_and_seed_revert()
+    test_faint_cartilage_rejection_is_local()
     test_anterior_wall_guard()
     test_sealed_hollows_filled(verbose=True)
     test_bone_cut_by_the_scan_edge_is_filled()
     test_cartilage_joins_one_bone_only()
+    test_dark_section_blocks_cartilage_bridge()
+    test_local_faint_edges()
     test_vertebrae_and_thin_discs(verbose=True)
     test_metal_found_as_its_own_part(verbose=True)
     test_metal_bright_dye_is_not_metal(verbose=True)

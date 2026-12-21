@@ -21,6 +21,7 @@ async function api(path, body) {
 
 // ---------- state ----------
 const COLORS = { 1: [79, 163, 255], 2: [242, 201, 76], 3: [242, 153, 74], 4: [224, 49, 49], 5: [236, 72, 153],
+  6: [0, 232, 255], // faint cartilage on the original slice, for review only
   // what the automatic fixes added, when "show automatic fixes" is checked (10 + the fix's code):
   // filled insides of bones, bone joined across a gap, cartilage joined across a gap, sealed rib ends
   11: [168, 85, 247], 12: [34, 197, 94], 13: [34, 197, 94], 14: [0, 229, 192],
@@ -86,6 +87,11 @@ function enable() {
   $("#btnFixAuto").disabled = fixBusy;
   $("#btnExport").textContent = asFound() ? "Export print files (as found)…" : "Export print files…";
   $("#c_fixes").disabled = !lab;
+  $("#c_faint").disabled = !lab || st.info?.modality !== "CT";
+  $("#faintHint").hidden = $("#c_faint").disabled || !$("#c_faint").checked;
+  if (!$("#faintHint").hidden) $("#faintHint").textContent = $("#c_overlay").checked
+    ? `Cyan marks detected cartilage below ${st.info.settings.cart_lo_hu} HU on the original CT. Noise can also cause this. The model stays unchanged.`
+    : "Turn on show colors to see the highlights.";
   $("#fixKey").hidden = !(lab && $("#c_fixes").checked);
   if (!lab) dropSize();
   $("#gapReview").hidden = !lab || !reviewSpots.length;
@@ -93,7 +99,7 @@ function enable() {
   updatePrintSize();
   for (const id of ["#btnOpen", "#btnOpenFile", "#btnGo", "#series"]) $(id).disabled = !idle;
   $("#processing").disabled = !idle;
-  for (const r of $$("#advanced input, #resetAdvanced, #c_join, #c_markers")) r.disabled = !idle;
+  updateSearchControls();
   $("#btnFind").disabled = !open || !idle;
   $("#btnAnon").disabled = !open || !idle;
   $("#btnInspect").disabled = !lab || !idle;
@@ -478,7 +484,7 @@ async function openFolder(folder, singleFile = false) {
     showWork({
       task: singleFile ? "Checking the scan file" : "Looking for the best scan",
       progress: [null, singleFile ? "Reading the file's header before opening the scan." :
-        "Reading the folders and file headers. The biggest plain CT series is opened; any others are listed under the folder box."],
+        "Checking scan headers and comparing grain in similar series. You can switch series after the scan opens."],
       elapsed: Math.floor((performance.now() - started) / 1000), can_stop: false
     });
     $("#workNext").textContent = "Then it will open the scan, find bone and cartilage, and build the 3D model by itself.";
@@ -496,13 +502,17 @@ async function openFolder(folder, singleFile = false) {
   const sel = $("#series"); sel.innerHTML = "";
   for (const s of series) {
     const o = document.createElement("option"); o.value = s.uid;
-    o.textContent = `${s.slices} slices · ${s.modality} · ${s.slice_mm ? s.slice_mm + " mm" : ""} ${s.description || ""}`;
+    const label = `${s.slices} slices · ${s.modality} · ${s.slice_mm ? s.slice_mm + " mm" : ""} ${s.description || ""}`;
+    o.textContent = s.recommendation ? `Recommended · ${label} · ${s.recommendation}` : label;
+    o.title = o.textContent;
     sel.append(o);
   }
   sel.hidden = series.length < 2;
   const selectSeries = entry => {
+    sel.title = entry.recommendation || "Switch scan series";
     seriesSummary = (series.length === 1 ? "One scan found" : series.length + " series found") +
-      " · " + (entry.modality || "Scan") + " · " + entry.slices + " slices";
+      " · " + (entry.modality || "Scan") + " · " + entry.slices + " slices" +
+      (entry.recommendation ? " · " + entry.recommendation : "");
     return openSeries(folder, entry.uid);
   };
   sel.onchange = () => selectSeries(series[sel.selectedIndex]);
@@ -512,6 +522,7 @@ async function openFolder(folder, singleFile = false) {
 async function openSeries(folder, uid) {
   clearProbe();
   st.info = null;
+  $("#searchAdvice").hidden = true;
   for (const v of views) {
     v.asked = (v.asked || 0) + 1;
     v.img = v.meta = v.fit = null;
@@ -529,6 +540,29 @@ $("#btnOpenFile").onclick = async () => openFolder(await chooseFolder("Choose th
 $("#btnGo").onclick = () => openFolder($("#folderPath").value.trim());
 $("#folderPath").onkeydown = e => { if (e.key === "Enter") $("#btnGo").click(); };
 
+function showSearchAdvice() {
+  const info = st.info, x = info.extra, search = x?.cartilage_search;
+  $("#searchAdvice").hidden = !st.hasLabels || !search || info.modality !== "CT";
+  if ($("#searchAdvice").hidden) return;
+  const grain = x.grain_hu == null ? "Noise unknown" : `Noise ~${x.grain_hu} HU`;
+  const status = search.noise_compensated ? "compensation applied" :
+    !info.settings.auto_cart_noise ? "compensation off" : "standard search";
+  $("#searchFacts").textContent = `${grain} · ${status} · ${x.loose_cartilage_count} loose pieces`;
+  let tip;
+  if (search.grainy) {
+    tip = search.noise_compensated
+      ? "Check thin tips with colors off. Try a soft-tissue series before lowering Cartilage starts at."
+      : "Try a soft-tissue series or turn on Automatic noise compensation before lowering Cartilage starts at.";
+  } else if (x.loose_cartilage_count) {
+    tip = "Review loose pieces in Touch up. If muscle is included, try raising Cartilage starts at one step.";
+  } else if (x.cartilage_gaps_open?.length) {
+    tip = "Check the marked gaps in Touch up before changing Maximum gap or enabling joining.";
+  } else {
+    tip = "If tips look incomplete, highlight faint cartilage in Touch up and check the original slices.";
+  }
+  $("#searchTip").textContent = tip;
+}
+
 async function loadInfo(resetPos) {
   st.info = await api("info");
   if (!st.info.open) return;
@@ -539,6 +573,7 @@ async function loadInfo(resetPos) {
     $("#s_lo").value = st.info.z_range[0]; $("#s_hi").value = st.info.z_range[1];
   }
   st.z_range = st.info.z_range;
+  showSearchAdvice();
   showRange();
   setModelPick();
   buildFixRows();
@@ -561,7 +596,10 @@ function prepareReview() {
     (x[key] || []).forEach((g, j) => {
       const [z, y, xx] = g.from_voxel.map((v, i) => Math.round((v + g.to_voxel[i]) / 2));
       const why = leftOpen.has(j) ? " (left open with its slider)" : "";
-      if (z >= lo && z < hi) reviewSpots.push({ label: label + why, pos: { z, y, x: xx } });
+      const length = g.gap_mm != null ? ` · ${g.gap_mm} mm` : "";
+      const evidence = g.median_hu != null ? ` · median ${g.median_hu} HU` : "";
+      const dark = g.dark_span_mm ? ` · ${g.dark_span_mm} mm dark stretch prevented joining` : "";
+      if (z >= lo && z < hi) reviewSpots.push({ label: label + why + length + evidence + dark, pos: { z, y, x: xx } });
     });
   }
   for (const piece of x.loose_cartilage || []) {
@@ -598,7 +636,8 @@ async function loadSlice(v) {
   if (!st.info || !st.info.open) return;
   const asked = v.asked = (v.asked || 0) + 1;
   const fixes = st.hasLabels && $("#c_fixes").checked ? 1 : 0;   // for show only: never changes the model
-  const buf = await api(`slice?axis=${v.axis}&i=${sliceIndex(v)}&window=${$("#window").value}&fixes=${fixes}&k=${KEY}`);
+  const faint = st.hasLabels && $("#c_faint").checked ? 1 : 0;
+  const buf = await api(`slice?axis=${v.axis}&i=${sliceIndex(v)}&window=${$("#window").value}&fixes=${fixes}&faint=${faint}&k=${KEY}`);
   if (asked !== v.asked) return;    // a newer slice was asked for while this one was on its way: drop it
   const dv = new DataView(buf);
   const w = dv.getUint16(0, true), h = dv.getUint16(2, true);
@@ -1012,24 +1051,66 @@ api("settings").then(s => {
 }).catch(() => {});
 
 // ---------- controls ----------
-const sliderText = [["#s_bone", "#v_bone"], ["#s_cart", "#v_cart"], ["#s_calc", "#v_calc"], ["#s_brush", "#v_brush"], ["#s_depth", "#v_depth"], ["#s_scale", "#v_scale"]];
+const searchInputs = $$("#secFind input[name]");
 const advanced = $$("#advanced input[type=range]");
-function advancedWarning() {
-  $("#advancedWarning").hidden = !$("#c_join").checked && !$("#c_detail").checked && !advanced.some(r => r.value !== r.defaultValue);
-}
-for (const r of advanced) {
-  sliderText.push(["#" + r.id, "#v_" + r.name]);
-  r.addEventListener("input", advancedWarning);
-}
-$("#c_detail").addEventListener("change", advancedWarning);
-$("#c_join").addEventListener("change", advancedWarning);
-$("#resetAdvanced").onclick = () => {
-  for (const r of advanced) { r.value = r.defaultValue; r.dispatchEvent(new Event("input")); }
+const searchValue = r => r.type === "checkbox" ? r.checked : +r.value;
+const offHints = {
+  bridge_cart_mm: "No gaps will be flagged or joined.",
+  cart_break_mm: "Thin connection cleanup is off.",
+  cart_faint_min_hu: "Faint cartilage recovery is off.",
+  cage_inset_mm: "The search has no chest wall depth limit.",
 };
+const searchSliders = searchInputs.filter(r => r.type === "range").map(r => {
+  const row = r.parentElement, value = row.querySelector("b"), hint = row.querySelector("span");
+  const help = hint.textContent, reset = document.createElement("button");
+  reset.textContent = "Reset";
+  reset.title = "Reset " + r.labels[0].textContent + " to " + r.defaultValue + " " + r.dataset.unit;
+  reset.setAttribute("aria-label", reset.title);
+  reset.onclick = () => {
+    r.value = r.defaultValue;
+    updateSearchControls();
+    r.focus();
+  };
+  row.append(reset);
+  return { r, value, hint, help, reset };
+});
+
+function updateSearchControls() {
+  const gaps = +$("#s_bridge_cart_mm").value > 0, join = $("#c_join").checked;
+  const applied = st.hasLabels && st.info?.settings;
+  for (const r of searchInputs) r.disabled = st.busy;
+  $("#gapMode").textContent = !gaps ? "Gap search is off, even if joining is checked."
+    : join ? "The search flags qualifying gaps and adds artificial bridges."
+    : "The search flags qualifying gaps and leaves them open.";
+  for (const { r, value, hint, help, reset } of searchSliders) {
+    const off = +r.value === 0;
+    const inactive = (r.name === "bridge_cart_hu" && !gaps) || (r.name === "calc_hu" && !$("#c_calc").checked);
+    r.disabled = st.busy || inactive;
+    value.textContent = off ? "Off (0)" : r.value + " " + r.dataset.unit;
+    r.setAttribute("aria-valuetext", value.textContent);
+    hint.textContent = inactive ? (r.name === "calc_hu" ? "Enable possible calcium buildup to use this slider."
+      : "Raise Maximum gap to use this slider.") : off ? offHints[r.name] : help;
+    reset.hidden = r.value === r.defaultValue;
+    reset.disabled = st.busy;
+  }
+  $("#resetAdvanced").disabled = st.busy;
+  $("#advancedWarning").hidden = !join && !$("#c_detail").checked && !advanced.some(r => r.value !== r.defaultValue);
+  $("#searchPending").hidden = !applied || !searchInputs.some(r => searchValue(r) !== applied[r.name]);
+}
+$("#secFind").addEventListener("input", updateSearchControls);
+$("#resetAdvanced").onclick = () => {
+  for (const r of advanced) r.value = r.defaultValue;
+  updateSearchControls();
+};
+const sliderText = [["#s_brush", "#v_brush"], ["#s_depth", "#v_depth"], ["#s_scale", "#v_scale"]];
 for (const [s, t] of sliderText) { const f = () => $(t).textContent = $(s).value; $(s).addEventListener("input", f); f(); }
 $$("#tools button").forEach(b => b.onclick = () => pickTool(b.dataset.tool));
 $$("#labels button").forEach(b => b.onclick = () => { $$("#labels button").forEach(x => x.classList.remove("on")); b.classList.add("on"); st.label = parseInt(b.dataset.label); });
-$("#c_overlay").onchange = refreshAll;
+$("#c_overlay").onchange = () => { enable(); refreshAll(); };
+$("#c_faint").onchange = () => {
+  if ($("#c_faint").checked) $("#c_overlay").checked = true;
+  enable(); refreshAll();
+};
 $("#c_fixes").onchange = () => { enable(); refreshAll(); };
 // one search gives both models: switching needs no new search. The 3D preview of the model left
 // behind is kept, and coming back shows it again at once if nothing has changed since (no edit,
@@ -1126,13 +1207,9 @@ function plan3d() {
 $("#btnFixAuto").onclick = () => { if (!fixInFlight) sendFix(true); };
 $("#window").onchange = refreshAll;
 const findSettings = () => ({ settings: {
-  ...Object.fromEntries(advanced.map(r => [r.name, +r.value])), find_markers: $("#c_markers").checked,
-  detail_cartilage: $("#c_detail").checked,
-  processing: $("#processing").value,
-  bone_hu: +$("#s_bone").value, cart_lo_hu: +$("#s_cart").value,
-  calc_hu: +$("#s_calc").value, calc_peak_hu: +$("#s_calc").value + 100,
-  find_discs: $("#c_discs").checked, find_calcium: $("#c_calc").checked, find_metal: $("#c_metal").checked,
-  keep_shoulders: $("#c_shoulders").checked, join_cart_gaps: $("#c_join").checked } });
+  ...Object.fromEntries(searchInputs.map(r => [r.name, searchValue(r)])),
+  processing: $("#processing").value, calc_peak_hu: +$("#s_calc").value + 100,
+} });
 $("#btnFind").onclick = () => { chain = [["preview", {}]]; st.goView = true; start("find", findSettings); };
 async function undo() {
   if (st.busy) return;
@@ -1282,10 +1359,11 @@ api("settings").then(s => {
       st.hasLabels = s.has_labels; await loadInfo(true);
       if (st.hasLabels && st.info.settings) {
         const settings = st.info.settings;
-        $("#c_join").checked = !!settings.join_cart_gaps;
-        $("#c_detail").checked = !!settings.detail_cartilage;
-        $("#c_markers").checked = !!settings.find_markers;
-        for (const r of advanced) { r.value = settings[r.name]; r.dispatchEvent(new Event("input")); }
+        for (const r of searchInputs) {
+          if (r.type === "checkbox") r.checked = settings[r.name];
+          else r.value = settings[r.name];
+        }
+        updateSearchControls();
       }
       setLog(s.has_labels ? "Scan open. Touch up, then preview or export." : "Scan open. Press “Find bone and cartilage”.");
     }

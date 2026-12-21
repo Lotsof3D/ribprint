@@ -59,10 +59,12 @@ def _faces_gap(pts_mm: np.ndarray, p_end: np.ndarray, toward: np.ndarray,
 
 def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
                 min_gap_hu: float, other: np.ndarray | None = None,
-                min_piece_ml: float = 0.02) -> tuple[np.ndarray, list]:
+                min_piece_ml: float = 0.02, held_open: list | None = None) -> tuple[np.ndarray, list]:
     """Join pieces of `mask` across short gaps of brighter-than-muscle tissue.
     If `other` is given (bone, when fixing cartilage), cartilage pieces are also
-    joined to it. Returns (new_mask, list of bridges made)."""
+    joined to it. A sustained dark section vetoes a cartilage bridge even when
+    the median passes. Append those candidates to held_open for visual review.
+    Returns (new_mask, list of bridges made)."""
     lab, n = ndi.label(mask)
     if n == 0:
         return mask, []
@@ -105,14 +107,27 @@ def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
     out = mask.copy()
     bridges = []
 
-    def paint(ia, ib, p0, p1, gap):
+    def paint(ia, ib, p0, p1, profile, gap):
+        mark = {"gap_mm": round(gap, 1), "to": "bone" if ib < 0 else "cartilage",
+                "from_voxel": [int(round(v)) for v in (p0 / np.array(spacing))],
+                "to_voxel": [int(round(v)) for v in (p1 / np.array(spacing))]}
+        if other is not None:
+            mark["median_hu"] = round(float(np.median(profile)), 1)
+            # The sampled middle 60% can have bright shoulders on both sides
+            # of a dark notch. Require a continuous millimeter, not one low sample.
+            dark = np.r_[False, profile < min_gap_hu - 10, False]
+            starts, ends = np.flatnonzero(dark[1:] != dark[:-1]).reshape(-1, 2).T
+            width = max(ends - starts - 1, default=0) * (0.6 * gap / (len(profile) - 1))
+            if width >= 1.0:
+                mark["dark_span_mm"] = round(float(width), 1)
+                if held_open is not None:
+                    held_open.append(mark)
+                return
         r = radius_at(ia, p0)
         if ib > 0:
             r = min(r, radius_at(ib, p1))
         _paint_segment(out, p0, p1, r, spacing)
-        bridges.append({"gap_mm": round(gap, 1), "to": "bone" if ib < 0 else "cartilage",
-                        "from_voxel": [int(round(v)) for v in (p0 / np.array(spacing))],
-                        "to_voxel": [int(round(v)) for v in (p1 / np.array(spacing))]})
+        bridges.append(mark)
 
     for a_idx, (ia, pa, ta, ra) in enumerate(pieces):
         to_bone = None           # a piece joins at most ONE bone (the nearest), or it would tie ribs together
@@ -130,16 +145,17 @@ def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
             p0, p1 = pa[k], pb[j[k]]
             if np.all(np.abs(p1 - p0) <= 1.01 * np.array(spacing)):
                 continue                         # neighboring voxels: already touching
-            if np.median(_line_hu(hu_s, p0, p1, spacing)) < min_gap_hu:
+            profile = _line_hu(hu_s, p0, p1, spacing)
+            if not np.isfinite(profile).all() or np.median(profile) < min_gap_hu:
                 continue                         # muscle or fat between: a real space
             u = (p1 - p0) / max(np.linalg.norm(p1 - p0), 1e-6)
             if not _faces_gap(pa, p0, u) or (ib > 0 and not _faces_gap(pb, p1, -u)):
                 continue                         # side by side, not a broken end
             if ib < 0:
                 if to_bone is None or gap < to_bone[-1]:
-                    to_bone = (ib, p0, p1, gap)
+                    to_bone = (ib, p0, p1, profile, gap)
                 continue
-            paint(ia, ib, p0, p1, gap)
+            paint(ia, ib, p0, p1, profile, gap)
         if to_bone is not None:
             paint(ia, *to_bone)
     return out, bridges

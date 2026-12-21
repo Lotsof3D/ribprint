@@ -53,6 +53,7 @@ SKIN_METAL_NOTE = ("The metal at the skin is in this print, as chosen: skin mark
 # what the slice views draw for a voxel an automatic fix added, when asked to show them:
 # FIX_SHOWN + the fix's seg.FIX_* code, in place of its tissue label
 FIX_SHOWN = 10
+FAINT_SHOWN = 6  # slice display only, never a paint label
 WINDOWS = {"soft": (50.0, 450.0), "bone": (400.0, 1800.0)}   # (level, width) in HU
 UNDO_LIMIT = 40
 HISTORY_LIMIT = 2000
@@ -407,6 +408,9 @@ class Session:
                 "bone_bridge_over_cartilage_voxels": int(np.count_nonzero(
                     fixes == (seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE))),
                 "loose_cartilage": m["loose_cartilage"][:20],
+                "loose_cartilage_count": len(m["loose_cartilage"]),
+                "grain_hu": m.get("grain_hu"),
+                "cartilage_search": m.get("cartilage_search"),
                 "left_out": m["left_out"],
                 "warnings": m["warnings"],
             }
@@ -683,7 +687,8 @@ class Session:
                         result["enclosed"].append(VIEW_NAMES["zyx"[axis]])
             return result
 
-    def slice_bytes(self, axis: str, i: int, window: str = "soft", fixes: bool = False) -> bytes:
+    def slice_bytes(self, axis: str, i: int, window: str = "soft", fixes: bool = False,
+                    faint: bool = False) -> bytes:
         """Header: uint16 width, uint16 height, float32 mm per row, float32 mm per
         column, then gray pixels, then label pixels (one byte each).
 
@@ -710,6 +715,13 @@ class Session:
             # only this slice: labels() would copy the whole scan for every slice shown
             e = _cut(self.edits, None, axis, i, s.spacing)[0]
             lb = np.where(e != NO_EDIT, e, lb)
+            if faint and live is None and s.modality == "CT":
+                # Compare the original CT value to the applied clear threshold.
+                # Hand paint and artificial bridges are not detected tissue.
+                weak = (lb == 2) & (e == NO_EDIT) & (img < self.settings.cart_lo_hu)
+                if fx is not None:
+                    weak &= (_cut(fx, None, axis, i, s.spacing)[0] & seg.FIX_KIND) != seg.FIX_JOINED
+                lb[weak] = FAINT_SHOWN
             if fixes and live is None and fx is not None:
                 f = _cut(fx, None, axis, i, s.spacing)[0] & seg.FIX_KIND
                 lb = np.where((f != 0) & (e == NO_EDIT), FIX_SHOWN + f, lb)

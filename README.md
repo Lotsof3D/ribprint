@@ -236,11 +236,28 @@ unlabeled point it checks whether bone surrounds it on each slice. A continuous
 rim can leave a window through one connected bone. Gap joining only checks
 separate pieces. Blue on a slice shows a bone label, including paint.
 
-In step 1, **Advanced / Slipping-rib** adjusts maximum gap length, minimum brightness in
-a gap, opening radius, faint cartilage floor and chest wall depth. Changes take effect
-on the next search. Experimental cartilage tracing (`--detail-cartilage`) checks
+In step 1, **Advanced settings** groups the five sliders by what they change.
+**Cartilage gaps** controls how wide a gap can be and how bright the tissue between
+the ends must be. These limits apply even when joining is off. Set maximum gap to
+zero to stop searching for gaps. **Cartilage detection** controls thin connection
+cleanup, faint cartilage recovery and chest wall depth. Zero turns off the
+corresponding filter. Use **Reset** beside a changed slider to restore its default.
+Run **Find bone and cartilage** again to apply changes, including resets.
+
+**Automatic noise compensation** is on by default. If the noise estimate
+after light smoothing exceeds 10 HU, ribprint applies 0.9 mm of extra smoothing
+within each slice before the cartilage search. It leaves the original CT and the
+slider values alone. If the estimate is unavailable, it uses the standard search.
+**Last search** shows what happened and suggests what to check. Thin tips and
+narrow gaps can change. Compare with compensation off if needed. Both the app
+and command line record the measured noise and the settings used in `report.json`.
+
+Experimental cartilage tracing (`--detail-cartilage`) checks
 for dark valleys across ridges, retains bright tapered edges and lets isolated calcium
-support connectivity before material separation. It can split or join tissue
+support connectivity before material separation. On cleaner scans, the extra edge
+check compares faint tissue with its surroundings. It can add one layer beside
+clear cartilage, subject to the faint floor, and rejects growth that would connect
+separate pieces. The overall tracing process can split or join tissue
 incorrectly and stays off by default. Check the source slices with colors off. The nonmetal skin marker
 search is experimental and off by default. The R and L indicators follow the scan's
 orientation metadata and refer to the patient's sides.
@@ -250,7 +267,10 @@ above). There is nothing to install first. Then:
 
 1. **Open scan folder** (for example the files copied off the scan CD), or
    **Open scan file** for a one-file scan (`.nrrd`, `.nii` / `.nii.gz`, `.mha`), as
-   shared online or saved by 3D Slicer. The app then finds bone and cartilage and
+   shared online or saved by 3D Slicer. When a folder has several choices, look for
+   **Recommended** in the series menu. Hover over the selection for the reason.
+   You can select a different series, which opens it as a new scan.
+   The app then finds bone and cartilage and
    builds the 3D model by itself. A box shows each step, how far along it is and
    the time so far, how long that step usually takes for a scan of that size, and a
    **Stop** button. Finding bone and cartilage is the slow step: usually 2 to 5
@@ -297,11 +317,18 @@ above). There is nothing to install first. Then:
 3. **Touch up** on the front, side and top-down slices: *Paint* or *Erase* bone,
    cartilage, disc or calcium, or *Delete piece* to remove one bone. Ctrl+Z undoes.
    Hand edits survive re-running step 2.
+   **Highlight faint cartilage in cyan** marks automatically detected cartilage
+   whose original CT value falls below the clear cartilage threshold used for
+   that search. Noise can also cause this. The highlight is a visual check only,
+   excludes hand edits and artificial cartilage joins, and never prints.
    **Spots to check** (at the top of *Touch up*) counts the places where the search
    joined bone or cartilage across a gap, left a gap open, or found loose cartilage.
    **Show on the slices** puts the crosshairs on the first one, and **Next** and
    **Previous** step through the rest. Uncheck **show colors** to see the scan itself
-   there: a gap can be real, or tissue too faint to find.
+   there. A gap can be real, or tissue too faint to find. Cartilage gap details
+   show the distance between endpoints and the median brightness sampled in
+   the middle 60% of the gap. Even with joining enabled, a continuous stretch
+   of at least 1 mm more than 10 HU below the minimum stays open for review.
    **Delete a bone in 3D**: press **Click to delete** above the 3D view, point at a
    bone (it turns red), and click. Only that bone goes: ribprint splits the model into
    each vertebra, each rib, the breastbone and any other loose bones (the skeleton is
@@ -374,14 +401,17 @@ python -m ribprint SCAN_FOLDER OUTPUT_FOLDER
 
 `SCAN_FOLDER` is the folder of DICOM files (for example copied off the scan CD),
 or a single `.nrrd`, `.nii.gz` or `.mha` file. If a folder holds several series,
-the biggest plain one is used (a sharpened lung or bone series only if there is
-nothing else); see them with `--list`.
+ribprint starts with the plain CT series with the most slices, preferring it to
+sharpened lung or bone series. For comparable stacks it checks a central slice
+and can recommend a matching view with substantially less grain. This is a
+quick comparison and cannot verify the body region. See the choices with `--list`.
 
 Useful options:
 
 - `--region whole`: everything scanned (the default, `chest`, keeps the rib cage height,
   which is all of a chest CT); `--region lower-ribs`: only the band around ribs 8 to 12
 - `--keep-shoulders`: keep the shoulder blades, collar bones and arm bones
+- `--no-cartilage-noise-compensation` turns off the extra smoothing on grainy scans.
 - `--join-cartilage-gaps` adds artificial bridges across qualifying gaps. These may hide a real separation.
 - `--leave-cartilage-gaps` keeps the default behavior. The report lists the gaps left open.
 - `--calcium-hu 200`: calcium sensitivity. Lower finds fainter calcium but may mark plain cartilage

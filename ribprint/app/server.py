@@ -272,7 +272,8 @@ def make_handler(app: App):
                     return self._json(S.info())
                 if u.path == "/api/slice":
                     body = S.slice_bytes(q["axis"][0], int(q["i"][0]), q.get("window", ["soft"])[0],
-                                         fixes=q.get("fixes", ["0"])[0] == "1")
+                                         fixes=q.get("fixes", ["0"])[0] == "1",
+                                         faint=q.get("faint", ["0"])[0] == "1")
                     return self._send(200, body, "application/octet-stream")
                 if u.path == "/api/preview":
                     # current: nothing has changed since it was built but click deletes it hides,

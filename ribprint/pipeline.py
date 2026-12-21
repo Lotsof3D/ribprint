@@ -121,6 +121,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         "fixes_ml": fixes_ml,
         "loose_cartilage_to_check": masks["loose_cartilage"],
         "left_out": masks.get("left_out", {}), "warnings": masks.get("warnings", []),
+        "grain_hu": masks.get("grain_hu"), "cartilage_search": masks.get("cartilage_search"),
         "slices_kept": list(z_range) if z_range else [0, n],
         "settings": asdict(settings), "parts": {},
     }

@@ -176,7 +176,20 @@ button.linkish:hover:not(:disabled) { background:none; color:var(--accent-hover)
 :root[data-theme=dark] button.linkish { color:#8fb8e6; }
 :root[data-theme=dark] button.linkish:hover:not(:disabled) { color:#b3d0f0; }
 
+#processing { width:100%; margin-top:3px; font-size:12.5px; }
+#series { max-width:min(460px, 100%); }
+#searchAdvice { margin:9px 0; padding:8px; font-size:12px; line-height:1.4; background:var(--on); border-radius:7px; }
+#searchFacts { margin-top:2px; font-variant-numeric:tabular-nums; }
+#searchTip { margin:5px 0 0; }
 #advanced summary { cursor:pointer; margin-top:8px; font-weight:600; }
+#advanced h3 { font-size:12px; border-top:1px solid var(--line); margin:12px 0 4px; padding-top:8px; }
+.tune { display:grid; grid-template-columns:1fr auto; align-items:center; column-gap:6px; margin:11px 0; }
+.tune label { font-size:12.5px; font-weight:500; }
+.tune b { justify-self:end; font-size:12px; font-variant-numeric:tabular-nums; background:var(--on);
+  padding:2px 6px; border-radius:5px; }
+.tune input { grid-column:1 / -1; width:100%; margin:3px 0; accent-color:var(--accent); }
+.tune span { font-size:11.5px; line-height:1.35; color:var(--label); }
+.tune button { font-size:11.5px; padding:2px 5px; }
 #orientation { position:absolute; right:12px; bottom:12px; color:white; background:#000b;
   padding:4px 8px; border-radius:5px; font:bold 13px system-ui; pointer-events:none; }
 #orientation:empty { display:none; }

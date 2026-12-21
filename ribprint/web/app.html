@@ -21,7 +21,7 @@
   <button id="btnOpenFile" title="One-file scans: .nrrd, .nii / .nii.gz, .mha">Open scan file…</button>
   <input id="folderPath" placeholder="…or paste a folder or file path here" spellcheck="false">
   <button id="btnGo">Open</button>
-  <select id="series" hidden></select>
+  <select id="series" aria-label="Scan series" hidden></select>
   <span id="scanInfo" class="muted"></span>
   <button id="btnTheme" title="Switch between the light and dark look (remembered next time)">Dark mode</button>
   <button id="btnQuit" title="Close ribprint">Quit</button>
@@ -42,37 +42,72 @@
         <option value="cpu">CPU only</option>
       </select>
       <p id="computeInfo" class="hint">Only changes how fast the search runs, never the model. Without a supported NVIDIA card the search runs on the CPU, as before. The card is checked against the CPU at the start of every search.</p>
-      <label class="sl">Bone starts at <b id="v_bone">200</b> HU
-        <input type="range" id="s_bone" min="120" max="400" step="10" value="200"></label>
-      <label class="sl">Cartilage starts at <b id="v_cart">85</b> HU
-        <input type="range" id="s_cart" min="50" max="150" step="5" value="85"></label>
-      <label class="sl">Calcium starts at <b id="v_calc">200</b> HU
-        <input type="range" id="s_calc" min="150" max="450" step="10" value="200"></label>
-      <label class="ck"><input type="checkbox" id="c_discs" checked> Spinal discs (printed with cartilage)</label>
-      <label class="ck"><input type="checkbox" id="c_calc" checked> Possible calcium buildup</label>
-      <label class="ck" title="Screws, plates, rods, wires and clips, as their own part. Plastic implants (such as PEEK) look like soft tissue on CT and can't be found."><input type="checkbox" id="c_metal" checked> Metal implants</label>
-      <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" id="c_shoulders"> Shoulder blades, collar bones and arms</label>
-      <label class="ck" title="Uncheck to leave short gaps in the cartilage open, for example to look for a rib tip that has come apart. Either way the 3D model marks each spot to check."><input type="checkbox" id="c_join"> Join small gaps in cartilage</label>
+      <div id="searchAdvice" hidden>
+        <strong>Last search</strong>
+        <div id="searchFacts"></div>
+        <p id="searchTip"></p>
+      </div>
+      <p class="hint">HU measures brightness on the CT. Lower values can pick up more tissue, including nearby muscle.</p>
+      <div class="tune">
+        <label for="s_bone">Bone starts at</label><b id="v_bone">200 HU</b>
+        <input type="range" id="s_bone" name="bone_hu" min="120" max="400" step="10" value="200" data-unit="HU" aria-describedby="help_bone">
+        <span id="help_bone">Lower to include fainter bone.</span>
+      </div>
+      <div class="tune">
+        <label for="s_cart">Cartilage starts at</label><b id="v_cart">85 HU</b>
+        <input type="range" id="s_cart" name="cart_lo_hu" min="50" max="150" step="5" value="85" data-unit="HU" aria-describedby="help_cart">
+        <span id="help_cart">Lower to find fainter cartilage.</span>
+      </div>
+      <div class="tune">
+        <label for="s_calc">Calcium starts at</label><b id="v_calc">200 HU</b>
+        <input type="range" id="s_calc" name="calc_hu" min="150" max="450" step="10" value="200" data-unit="HU" aria-describedby="help_calc">
+        <span id="help_calc">Raise to keep only brighter spots.</span>
+      </div>
+      <label class="ck"><input type="checkbox" id="c_discs" name="find_discs" checked> Spinal discs (printed with cartilage)</label>
+      <label class="ck"><input type="checkbox" id="c_calc" name="find_calcium" checked> Possible calcium buildup</label>
+      <label class="ck" title="Screws, plates, rods, wires and clips, as their own part. Plastic implants (such as PEEK) look like soft tissue on CT and can't be found."><input type="checkbox" id="c_metal" name="find_metal" checked> Metal implants</label>
+      <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" id="c_shoulders" name="keep_shoulders"> Shoulder blades, collar bones and arms</label>
+      <label class="ck" title="Uncheck to leave short gaps in the cartilage open, for example to look for a rib tip that has come apart. Either way the 3D model marks each spot to check."><input type="checkbox" id="c_join" name="join_cart_gaps"> Join small gaps in cartilage</label>
       <p class="hint">Joining adds artificial bridges that can hide a real separation. Open gaps may also be faint tissue.</p>
       <details id="advanced">
-        <summary>Advanced / Slipping-rib</summary>
-        <p class="hint">The first two settings also control which open gaps are flagged. Zero turns off the corresponding filter or search.</p>
-        <label class="sl">Maximum gap <b id="v_bridge_cart_mm">12</b> mm
-          <input type="range" id="s_bridge_cart_mm" name="bridge_cart_mm" min="0" max="20" step="1" value="12"></label>
-        <label class="sl">Minimum brightness in a gap <b id="v_bridge_cart_hu">65</b> HU
-          <input type="range" id="s_bridge_cart_hu" name="bridge_cart_hu" min="40" max="150" step="5" value="65"></label>
-        <label class="sl">Opening radius <b id="v_cart_break_mm">1</b> mm
-          <input type="range" id="s_cart_break_mm" name="cart_break_mm" min="0" max="3" step="0.25" value="1"></label>
-        <label class="sl">Faint cartilage floor <b id="v_cart_faint_min_hu">65</b> HU
-          <input type="range" id="s_cart_faint_min_hu" name="cart_faint_min_hu" min="0" max="120" step="5" value="65"></label>
-        <label class="sl">Chest wall depth <b id="v_cage_inset_mm">30</b> mm
-          <input type="range" id="s_cage_inset_mm" name="cage_inset_mm" min="0" max="60" step="1" value="30"></label>
-        <label class="ck"><input type="checkbox" id="c_detail"> Experimental cartilage tracing</label>
-        <p class="hint">Checks thin tips and dark lines between ridges. With calcium detection on, it also follows tissue around isolated calcium. It can split or join tissue incorrectly.</p>
-        <button id="resetAdvanced" class="wide">Reset these five settings</button>
+        <summary>Advanced settings</summary>
+        <h3>Cartilage gaps</h3>
+        <p class="hint" id="gapMode">The search flags qualifying gaps and leaves them open.</p>
+        <div class="tune">
+          <label for="s_bridge_cart_mm">Maximum gap</label><b id="v_bridge_cart_mm">12 mm</b>
+          <input type="range" id="s_bridge_cart_mm" name="bridge_cart_mm" min="0" max="20" step="1" value="12" data-unit="mm" aria-describedby="help_bridge_cart_mm">
+          <span id="help_bridge_cart_mm">Raise to check wider gaps. Zero turns off the gap search.</span>
+        </div>
+        <div class="tune">
+          <label for="s_bridge_cart_hu">Minimum gap brightness</label><b id="v_bridge_cart_hu">65 HU</b>
+          <input type="range" id="s_bridge_cart_hu" name="bridge_cart_hu" min="40" max="150" step="5" value="65" data-unit="HU" aria-describedby="help_bridge_cart_hu">
+          <span id="help_bridge_cart_hu">Raise to require brighter tissue between the ends.</span>
+        </div>
+        <h3>Cartilage detection</h3>
+        <label class="ck"><input type="checkbox" id="c_noise" name="auto_cart_noise" checked> Automatic noise compensation</label>
+        <p class="hint">Reduces grain before looking for cartilage on noisy scans. It can soften thin tips or narrow gaps. Your slider values stay the same.</p>
+        <div class="tune">
+          <label for="s_cart_break_mm">Opening radius</label><b id="v_cart_break_mm">1 mm</b>
+          <input type="range" id="s_cart_break_mm" name="cart_break_mm" min="0" max="3" step="0.25" value="1" data-unit="mm" aria-describedby="help_cart_break_mm">
+          <span id="help_cart_break_mm">Raise to remove more thin connections. This can also remove thin tips.</span>
+        </div>
+        <div class="tune">
+          <label for="s_cart_faint_min_hu">Faint cartilage floor</label><b id="v_cart_faint_min_hu">65 HU</b>
+          <input type="range" id="s_cart_faint_min_hu" name="cart_faint_min_hu" min="0" max="120" step="5" value="65" data-unit="HU" aria-describedby="help_cart_faint_min_hu">
+          <span id="help_cart_faint_min_hu">Lower to follow fainter tissue attached to clear cartilage.</span>
+        </div>
+        <div class="tune">
+          <label for="s_cage_inset_mm">Chest wall depth</label><b id="v_cage_inset_mm">30 mm</b>
+          <input type="range" id="s_cage_inset_mm" name="cage_inset_mm" min="0" max="60" step="1" value="30" data-unit="mm" aria-describedby="help_cage_inset_mm">
+          <span id="help_cage_inset_mm">Raise to search farther inside the rib cage. This can include organs.</span>
+        </div>
+        <label class="ck"><input type="checkbox" id="c_detail" name="detail_cartilage"> Experimental cartilage tracing</label>
+        <p class="hint">Checks dark lines between ridges. On cleaner scans, compares faint edges with nearby tissue. With calcium detection on, also checks around isolated calcium. It can split or join tissue incorrectly.</p>
+        <button id="resetAdvanced" class="wide">Reset all five sliders</button>
       </details>
-      <p id="advancedWarning" class="hint warnline" role="status" hidden>Settings differ from the defaults. They can hide separations, miss thin tissue or include muscle. Run the search again and check the slices.</p>
-      <label class="ck"><input type="checkbox" id="c_markers"> Look for nonmetal skin markers (experimental, tested on simulated scans only)</label>
+      <p id="advancedWarning" class="hint warnline" role="status" hidden>Custom cartilage settings can hide gaps, miss thin tissue or include muscle. Check the original slices.</p>
+      <label class="ck"><input type="checkbox" id="c_markers" name="find_markers"> Look for nonmetal skin markers (experimental, tested on simulated scans only)</label>
+      <p class="hint warnline" id="searchPending" role="status" hidden>The model still uses the previous settings. Run the search again to apply your changes.</p>
       <button id="btnFind" class="primary wide" disabled>Find bone and cartilage</button>
       <p class="hint">This runs by itself when you open a scan, then the 3D model is built. To redo it, change the
         numbers and press the button again. Lower numbers find fainter tissue but may grab extra. Your hand edits are kept.</p>
@@ -87,6 +122,8 @@
           Uncheck “show colors” to check the scan itself at the crosshairs: a gap can be real, or faint tissue.</p>
       </div>
       <div class="sliceOnly">
+      <label class="ck"><input type="checkbox" id="c_faint" disabled> Highlight faint cartilage in cyan</label>
+      <p class="hint" id="faintHint" hidden></p>
       <button id="btnInspect" class="wide" disabled>Inspect at crosshairs</button>
       <p id="voxelInfo" class="hint" role="status" hidden></p>
       <div class="tools" id="tools">
@@ -255,10 +292,9 @@
   <h2 id="aboutTitle">About ribprint</h2>
   <p><b>ribprint is not a medical device.</b> The models are for understanding and education, not for diagnosis or
     planning treatment. They can miss things or show things that aren't there. Talk to your doctor about what your scan shows.</p>
-  <p><b>A CT scan is a still picture.</b> A rib that only slips when you move, breathe or twist can look normal on it,
-    so a normal-looking model does not rule out slipping rib syndrome. A hands-on exam (such as the "hooking" test)
-    or a moving ultrasound can show what a still scan can't. A gap in the model's cartilage can also be faint
-    cartilage the scan didn't pick up, so check marked spots against the slices.</p>
+  <p><b>A CT scan is a still picture.</b> A normal-looking model cannot rule out a problem that only
+    appears when you move, breathe or twist. Faint cartilage can look like a gap in the model.
+    Check marked spots against the original slices.</p>
   <p>Your scan stays on this computer. Nothing is uploaded.</p>
   <p><label><input type="checkbox" id="c_updates" checked> Check for a newer version when ribprint starts.</label>
     <span class="muted">It only asks GitHub for the list of ribprint versions. Nothing about you, this computer or your scans is sent.</span>
