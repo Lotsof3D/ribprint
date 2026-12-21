@@ -175,3 +175,8 @@ button.linkish { background:none; border:0; padding:2px 0; color:var(--accent); 
 button.linkish:hover:not(:disabled) { background:none; color:var(--accent-hover); }
 :root[data-theme=dark] button.linkish { color:#8fb8e6; }
 :root[data-theme=dark] button.linkish:hover:not(:disabled) { color:#b3d0f0; }
+
+#advanced summary { cursor:pointer; margin-top:8px; font-weight:600; }
+#orientation { position:absolute; right:12px; bottom:12px; color:white; background:#000b;
+  padding:4px 8px; border-radius:5px; font:bold 13px system-ui; pointer-events:none; }
+#orientation:empty { display:none; }

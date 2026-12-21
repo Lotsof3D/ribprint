@@ -562,7 +562,14 @@ def save_stls(placed, single, out_dir, report, log):
         if mesh is None:
             continue
         filename = name + ".stl"
-        mesh.export(str(Path(out_dir) / filename))
+        path = Path(out_dir) / filename
+        mesh.export(str(path))
+        # Binary STL has an 80-byte header. Keep all triangle records untouched.
+        bridges = report.get("bridge_materials", [])
+        if bridges:
+            warning = "Artificial " + "/".join(bridges) + " bridges may hide gaps. Check report.json"
+            with path.open("r+b") as stream:
+                stream.write(warning.encode("ascii").ljust(80))
         info = {"file": filename, **mesh_report(mesh)}
         if name == "all_parts":
             report["single_colour"] = info
@@ -570,6 +577,8 @@ def save_stls(placed, single, out_dir, report, log):
             report["parts"][name] = info
         log(f"Saved {filename} ({info['triangles']:,} triangles)")
     report["print_warnings"] = print_warnings(report)
+    if report.get("bridge_materials"):
+        report["print_warnings"].insert(0, report["repair_note"])
     for warning in report["print_warnings"]:
         log("Warning: " + warning)
 

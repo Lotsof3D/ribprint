@@ -145,7 +145,7 @@ def series_rank(entry: dict) -> int:
     open only if nothing better is there: sharpened lung or bone series, scouts, dose
     reports and the like (judged from the series name), and non-CT scans."""
     rank = 0 if str(entry.get("modality", "CT")).upper() in ("CT", "") else 2
-    if _POOR_SERIES.search(str(entry.get("description", "")).upper()):
+    if not entry.get("file") and _POOR_SERIES.search(str(entry.get("description", "")).upper()):
         rank += 1
     return rank
 
@@ -235,7 +235,7 @@ def anonymize_volume_file(src: str, dst: str) -> str:
     clean.SetDirection(img.GetDirection())
     os.makedirs(dst, exist_ok=True)
     # Keep known scan words from the file name ("... LUNG.nrrd" -> "scan_anonymous LUNG.nrrd"),
-    # so the warnings about lung and MIP series still work on the copy.
+    # to help distinguish anonymous copies without retaining the raw filename.
     words = safe_series_name(re.sub(r"\.(nii\.gz|[a-z]+)$", "", os.path.basename(str(src)), flags=re.I))
     out = os.path.join(dst, "scan_anonymous.nrrd" if words == "CT" else f"scan_anonymous {words}.nrrd")
     sitk.WriteImage(clean, out, useCompression=True)
@@ -252,7 +252,7 @@ _BLANK_SEQUENCES = {
     "RequestAttributesSequence", "InstitutionCodeSequence", "PatientInsurancePlanCodeSequence",
     "ReferringPhysicianIdentificationSequence", "PerformingPhysicianIdentificationSequence",
     "PhysiciansOfRecordIdentificationSequence", "OperatorIdentificationSequence",
-    "RequestingPhysicianIdentificationSequence", "ReferencedPatientPhotoSequence",
+    "RequestingPhysicianIdentificationSequence", "ReferencedPatientPhotoSequence", "IconImageSequence",
 }
 _DICOMDIR_CLASS = "1.2.840.10008.1.3.10"
 _SECONDARY_CAPTURE = "1.2.840.10008.5.1.4.1.1.7"     # screenshots; .7.1-.7.4 are its multi-frame kinds
@@ -307,7 +307,10 @@ def _scrub(ds, new_uid) -> None:
 
     def clean(dataset, elem):
         kw, vr = elem.keyword, elem.VR
-        if vr == "SQ":
+        # walk visits nested datasets too. Unknown binary payloads can hold text.
+        if (elem.tag.group & 0xFF00) in (0x5000, 0x6000) or vr == "UN":
+            del dataset[elem.tag]
+        elif vr == "SQ":
             if kw in _BLANK_SEQUENCES:
                 elem.value = Sequence()
         elif kw == "PatientName" and dataset is top:
@@ -323,17 +326,21 @@ def _scrub(ds, new_uid) -> None:
 
     ds.remove_private_tags()
     ds.walk(clean)
-    # Overlays (60xx) and curves (50xx) can hold text drawn over the image.
-    for tag in [t for t in ds.keys() if (t.group & 0xFF00) in (0x5000, 0x6000) and t.group % 2 == 0]:
-        del ds[tag]
+    # The file preamble and file_meta are outside walk(). Retain only encoding
+    # and SOP information, never sender, implementation or private payloads.
+    ds.preamble = bytes(128)
     meta = getattr(ds, "file_meta", None)
-    if meta is not None:                      # walk() doesn't visit the file header
-        for kw in ("SourceApplicationEntityTitle", "SendingApplicationEntityTitle",
-                   "ReceivingApplicationEntityTitle", "PrivateInformationCreatorUID", "PrivateInformation"):
-            if kw in meta:
-                del meta[kw]
+    if meta is not None:
+        from pydicom.uid import PYDICOM_IMPLEMENTATION_UID
+        for tag in list(meta.keys()):
+            if meta[tag].keyword not in {"MediaStorageSOPClassUID", "MediaStorageSOPInstanceUID",
+                                        "TransferSyntaxUID", "FileMetaInformationVersion"}:
+                del meta[tag]
+        meta.ImplementationClassUID = PYDICOM_IMPLEMENTATION_UID
         if "SOPInstanceUID" in ds:
             meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+        elif meta.get("MediaStorageSOPInstanceUID"):
+            meta.MediaStorageSOPInstanceUID = new_uid(meta.MediaStorageSOPInstanceUID)
     ds.PatientIdentityRemoved = "YES"
 
 
@@ -357,9 +364,12 @@ def anonymize_dicom_folder(src: str, dst: str, summary: dict | None = None) -> i
             uids[old] = generate_uid()
         return uids[old]
 
+    dest = Path(dst).resolve()
+    if dest == Path(src).resolve() or (dest.exists() and any(dest.iterdir())):
+        raise ValueError("Choose an empty folder for the anonymous copy so scans cannot be mixed.")
     n, skipped, other = 0, {}, 0
     for root, dirs, files in os.walk(src):
-        dirs.sort()
+        dirs[:] = sorted(d for d in dirs if (Path(root) / d).resolve() != dest)
         for name in sorted(files):
             f = os.path.join(root, name)
             try:
@@ -367,13 +377,20 @@ def anonymize_dicom_folder(src: str, dst: str, summary: dict | None = None) -> i
             except Exception:
                 other += 1
                 continue
-            why = _skip_reason(ds, name)
+            try:
+                why = _skip_reason(ds, name)
+                if not why:
+                    _scrub(ds, new_uid)
+                    if "PixelData" not in ds:
+                        why = "uncleanable"
+            except (ValueError, TypeError, OverflowError, OSError):
+                why = "uncleanable"
             if why:
                 skipped[why] = skipped.get(why, 0) + 1
                 continue
-            _scrub(ds, new_uid)
-            os.makedirs(dst, exist_ok=True)
-            ds.save_as(os.path.join(dst, f"slice_{n:05d}.dcm"))
+            dest.mkdir(parents=True, exist_ok=True)
+            with (dest / f"slice_{n:05d}.dcm").open("xb") as target:
+                ds.save_as(target)
             n += 1
     if summary is not None:
         summary.update(copied=n, skipped=skipped, other_files=other)

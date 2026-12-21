@@ -163,8 +163,8 @@ the scan itself does.
   wall only a pixel thick around dark, fatty marrow. Faint wall that joins clear
   bone is kept, and the marrow inside is filled, so they print solid instead of
   turning into cartilage or holes. On scans too noisy for this, the step is skipped.
-- **Gaps in ribs and cartilage**: broken pieces are rejoined end to end when the
-  tissue in the gap is brighter than muscle, i.e. faint bone or cartilage.
+- **Gaps in ribs and cartilage** are flagged for review. Cartilage gaps stay open
+  by default. Bone bridges remain automatic and can be removed in step 4.
 - **Smooth joins**: bone and cartilage (and the discs) share the face where they
   touch and are smoothed as one surface, so a rib runs straight into its cartilage
   with no rounded ends or groove, and the parts fit together exactly in a
@@ -189,7 +189,8 @@ One search gives two models. The model **with the automatic fixes** is the one m
 for printing. The model **as found** is the same search with everything the fixes
 added taken back out: filled bone insides (including dark, fatty marrow sealed inside
 a rib or vertebra) and sealed pinholes, rib ends made solid
-where they meet their cartilage, and bone or cartilage joined across a gap. What was
+where they meet their cartilage, traced thin walls and any gap bridges. Fitted
+disc pads and marrow corrections revert to their earlier tissue labels. What was
 left out (dye, shoulder blades, loose bits in the belly) stays out of both.
 
 In the app, check **show automatic fixes** under the slices to color what the fixes
@@ -206,9 +207,9 @@ compare it with the slices before reading anything into it.
 
 ### Turn each fix up or down
 
-In the model with the fixes, step 4 has one slider for each kind of fix: filled bone
-insides and pinholes, sealed rib ends, bone joined across gaps, and cartilage joined
-across gaps. Each starts where the search set it (all of its pieces). Sliding one left
+Step 4 has separate sliders for filled bone insides and pinholes, sealed rib ends,
+bone bridges, cartilage bridges, thin walls, fitted disc pads and vertebral marrow.
+Only fixes found in the scan appear. Bone bridges show how much cartilage they cover. Each starts where the search set it (all of its pieces). Sliding one left
 takes that fix's biggest pieces out first, so the small pinholes stay filled longest;
 the label says how many pieces are kept, how much they add and the longest one kept.
 All the way left is that fix turned off. The slices change as you slide, and the 3D
@@ -219,7 +220,30 @@ check. `report.json` lists each slider (`fix_sliders`) and which joins were left
 and the app, the viewer and the report say plainly when a fix was turned down, since
 gaps and hollow spots it would have closed can come from the scan, not from an injury.
 
+The join lists in `report.json` describe the original search. Check
+`exported_fix_voxels` and `bridge_materials` for the selected height and edits before
+meshing. Bridge warnings appear in the viewer, 3MF metadata and binary STL headers.
+Some slicers ignore metadata. Keep the report with the files. Print from the original
+`print_model.3mf`, since viewer downloads use reduced detail.
+
 ## Use the desktop app
+
+To check an opening, click its **rim** in the 3D preview with **Look**. A click through
+the middle can land on a different rib behind it. On the slices, move the crosshairs
+to the opening and choose **Inspect at crosshairs** in step 2. It shows the raw scan
+value, the selected automatic label, any recorded fix and any hand edit. For an
+unlabeled point it checks whether bone surrounds it on each slice. A continuous
+rim can leave a window through one connected bone. Gap joining only checks
+separate pieces. Blue on a slice shows a bone label, including paint.
+
+In step 1, **Advanced / Slipping-rib** adjusts maximum gap length, minimum brightness in
+a gap, opening radius, faint cartilage floor and chest wall depth. Changes take effect
+on the next search. Experimental cartilage tracing (`--detail-cartilage`) checks
+for dark valleys across ridges, retains bright tapered edges and lets isolated calcium
+support connectivity before material separation. It can split or join tissue
+incorrectly and stays off by default. Check the source slices with colors off. The nonmetal skin marker
+search is experimental and off by default. The R and L indicators follow the scan's
+orientation metadata and refer to the patient's sides.
 
 Double-click the app you downloaded (see [Download](#download-nothing-else-to-install)
 above). There is nothing to install first. Then:
@@ -358,7 +382,8 @@ Useful options:
 - `--region whole`: everything scanned (the default, `chest`, keeps the rib cage height,
   which is all of a chest CT); `--region lower-ribs`: only the band around ribs 8 to 12
 - `--keep-shoulders`: keep the shoulder blades, collar bones and arm bones
-- `--leave-cartilage-gaps`: don't join cartilage across short gaps; `report.json` lists the gaps left open
+- `--join-cartilage-gaps` adds artificial bridges across qualifying gaps. These may hide a real separation.
+- `--leave-cartilage-gaps` keeps the default behavior. The report lists the gaps left open.
 - `--calcium-hu 200`: calcium sensitivity. Lower finds fainter calcium but may mark plain cartilage
 - `--no-discs`, `--no-calcium`, `--no-metal`, `--no-viewer`
 - `--scale 0.5`: print at half size
@@ -518,8 +543,8 @@ themselves, and each part is given back the small volume the smoothing took.
   twist can look normal on it, so a normal-looking model does not rule out slipping
   rib syndrome. A hands-on exam (such as the "hooking" test) or a moving ultrasound
   can show what a still scan can't.
-- **Gaps in the cartilage can go either way.** By default, short gaps in the cartilage
-  that are brighter than muscle are joined, which can hide a real separation. Faint,
+- **Gaps in the cartilage can go either way.** Cartilage bridges are off by default.
+  Turning them on can hide a real separation. Faint,
   thin cartilage can also be missed, which can make a healthy rib tip look detached.
   The app marks every join (blue balls in 3D) and, with *Join small gaps in
   cartilage* unchecked, every gap it left open (pink balls). Green balls mark where

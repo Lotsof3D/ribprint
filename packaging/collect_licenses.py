@@ -8,7 +8,7 @@ import sys
 import sysconfig
 
 NAMES = ("LICEN", "NOTICE", "COPYING")
-SKIP = {"pip", "setuptools", "wheel"}       # used to install things, not packed in
+SKIP = {"pip", "setuptools", "wheel", "pyinstaller", "pyinstaller-hooks-contrib"}       # used to install things, not packed in
 
 
 def python_license():

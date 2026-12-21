@@ -118,12 +118,14 @@ def model_settings(title: str, names: list) -> str:
 
 
 def save_3mf(meshes: dict, path: str, title: str = "3D model from CT scan",
-             app: str = "ribprint") -> list:
+             app: str = "ribprint", note: str = "") -> list:
     """Write meshes (name -> trimesh, in mm, already placed together) to path as one
     3MF. Returns the names of the parts saved, in order."""
     parts = usable(meshes)
     if not parts:
         raise ValueError("Nothing to save: the model is empty")
+    if note.startswith("Artificial "):
+        title += " [artificial bridges]"
     names = list(parts)
     styles = [style(k) for k in names]
     allv = np.vstack([np.asarray(parts[k].vertices) for k in names])
@@ -142,7 +144,7 @@ def save_3mf(meshes: dict, path: str, title: str = "3D model from CT scan",
                      f'<model unit="millimeter" xml:lang="en-US" xmlns="{CORE_NS}" xmlns:cura="{CURA_NS}">\n'
                      f' <metadata name="Title">{_esc(title)}</metadata>\n'
                      f' <metadata name="Application">{_esc(app)}</metadata>\n'
-                     f' <metadata name="Description">{_esc("Suggested filaments: " + tip)}</metadata>\n'
+                     f' <metadata name="Description">{_esc(note + " Suggested filaments: " + tip)}</metadata>\n'
                      ' <resources>\n  <basematerials id="1">\n').encode())
             for label, color, _, _ in styles:
                 f.write(f'   <base name={quoteattr(label)} displaycolor="{color}FF"/>\n'.encode())

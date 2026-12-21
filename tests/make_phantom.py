@@ -100,7 +100,8 @@ def metal_parts():
 def marker_parts():
     """Masks of the fake scan's skin lumps (see build(markers=True)): {"capsule": an oil
     capsule (vitamin E) taped on the front of the chest, "plastic": a flat plastic marker,
-    "bump": a skin-colored bump of the same size (a nipple or a mole), which is no marker}."""
+    "bump": a skin-colored bump of the same size (a nipple or a mole), "nipple": a small thin
+    one, both no marker}."""
     Z, Y, X = grid()
 
     def skin_y(x):                       # the front of the body's outline at x
@@ -109,7 +110,9 @@ def marker_parts():
     plastic = ((X + 40) / 5) ** 2 + ((Z - 175) / 5) ** 2 <= 1
     plastic &= np.abs(Y - skin_y(-40) + 1.6) <= 1.6
     bump = (X + 75) ** 2 + (Y - skin_y(-75)) ** 2 + (Z - 200) ** 2 <= 5 ** 2
-    return {"capsule": capsule, "plastic": plastic, "bump": bump}
+    # a small, thin nipple: blurred with the air, most of it reads darker than skin, near oil
+    nipple = ((X - 75) / 4) ** 2 + ((Y - skin_y(75) + 0.5) / 2) ** 2 + ((Z - 200) / 4) ** 2 <= 1
+    return {"capsule": capsule, "plastic": plastic, "bump": bump, "nipple": nipple}
 
 
 def build(seed=0, return_truth=False, defects=False, noise_sd=18.0, calcium=True, slipping_rib=False, metal=False,
@@ -125,8 +128,8 @@ def build(seed=0, return_truth=False, defects=False, noise_sd=18.0, calcium=True
     after heart surgery); plus an ECG lead lying on the skin, which is not an implant.
     Truth label 6 is implant metal, 7 the ECG lead.
     markers: the body gets a layer of fat under thin skin, and on the skin an oil capsule
-    (about -110 HU, like vitamin E), a flat plastic marker (300 HU) and a skin-colored bump;
-    truth labels 8, 9 and 10 (see marker_parts)."""
+    (about -110 HU, like vitamin E), a flat plastic marker (300 HU), a skin-colored bump and a
+    small thin nipple; truth labels 8, 9, 10 and 11 (see marker_parts)."""
     rng = np.random.default_rng(seed)
     Z, Y, X = grid()
     vol = np.full((NZ, NY, NX), -1000.0, np.float32)
@@ -211,8 +214,8 @@ def build(seed=0, return_truth=False, defects=False, noise_sd=18.0, calcium=True
             vol[part] = 8000
             truth[part] = 6 if kind == "implant" else 7
     if markers:
-        for label, (kind, part) in zip((8, 9, 10), marker_parts().items()):
-            vol[part] = {"capsule": -110, "plastic": 300, "bump": 45}[kind]
+        for label, (kind, part) in zip((8, 9, 10, 11), marker_parts().items()):
+            vol[part] = {"capsule": -110, "plastic": 300, "bump": 45, "nipple": 45}[kind]
             truth[part] = label
     if slipping_rib:
         cut = slipping_rib_cut()[0] & (truth == 2)

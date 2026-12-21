@@ -191,7 +191,7 @@ def test_app_flow():
         assert s.range_by_hand
         got = {}
         s.preview(lambda parts: got.update(parts={p["name"]: p for p in parts})); wait(s)
-        marks = {"joins", "bone_joins"}           # balls where cartilage or bone was joined across a gap
+        marks = {"joins", "gaps", "bone_joins"}           # balls where cartilage or bone was joined across a gap
         assert set(got["parts"]) - marks == {"bone", "spine", "cartilage", "calcium"}, set(got["parts"])
 
         def any_in_range(joins):
@@ -847,6 +847,7 @@ def test_old_model_not_served_after_opening_another_scan():
             call("/api/find", {"settings": {}})
             assert call("/api/preview")["parts"] == []
             wait(app.session)
+            assert call("/api/quit", {})["ok"] and app.quitting.wait(2)
     finally:
         httpd.shutdown()
 
@@ -1323,7 +1324,7 @@ def test_one_search_two_models():
     s.scan = scan_io.Scan(hu=vol, spacing=(R.SZ, R.SY, R.SX), origin=(0, 0, 0))
     s.edits = np.full(vol.shape, NO_EDIT, np.uint8)
     s.z_range = (0, vol.shape[0])
-    s.find_tissues({}); wait(s)
+    s.find_tissues({"join_cart_gaps": True}); wait(s)
     assert s.model == "fixed" and s.auto is s.auto_fixed and s.info()["model"] == "fixed"
     fixed = s.labels().copy()
     kind = s.fixes & seg.FIX_KIND
@@ -1355,7 +1356,10 @@ def test_one_search_two_models():
     found = s.labels().copy()
     assert (s.auto_fixed == before).all()        # the model with the fixes is kept as it was
     gone = (kind != 0) & ~edited
-    assert (found[gone & ~was_cart] == 0).all() and (found[gone & was_cart] == 2).all()
+    restored = np.zeros_like(found)
+    for flag, label in ((seg.FIX_WAS_CARTILAGE, 2), (seg.FIX_WAS_BONE, 1), (seg.FIX_WAS_DISC, 3)):
+        restored[(s.fixes & flag) != 0] = label
+    assert np.array_equal(found[gone], restored[gone])
     assert (found[~gone] == with_edit[~gone]).all()     # everything else, hand edits too, is unchanged
     assert (found[edited] == 2).all()
     assert (found == 1).sum() < (with_edit == 1).sum()
@@ -1638,11 +1642,12 @@ def test_fix_sliders():
     s.scan = scan_io.Scan(hu=vol, spacing=(R.SZ, R.SY, R.SX), origin=(0, 0, 0))
     s.edits = np.full(vol.shape, NO_EDIT, np.uint8)
     s.z_range = (0, vol.shape[0])
-    s.find_tissues({}); wait(s)
+    s.find_tissues({"join_cart_gaps": True}); wait(s)
     st = s.info()["fix_sliders"]
     assert st["auto"] and st["joins_off"] == {"cartilage_joins": [], "bone_joins": []}
     kinds = st["kinds"]
-    assert all(k["total"] > 0 and k["kept"] == k["total"] for k in kinds.values()), kinds
+    assert all(kinds[n]["total"] > 0 for n in ("filled", "bridged", "joined", "sealed"))
+    assert all(k["kept"] == k["total"] for k in kinds.values()), kinds
     for name, k in kinds.items():
         assert abs(sum(k["ml"]) - s.extra["fixes_ml"][name]) < 0.05 + 0.01 * s.extra["fixes_ml"][name]
     fixed = s.labels().copy()
@@ -1875,7 +1880,62 @@ def test_print_service_link_and_reveal_folder():
         assert "PRINT_SERVICE_URL = " in f.read()
 
 
+def test_inspect_open_rim():
+    from ribprint import scan_io
+    from ribprint.app.session import NO_EDIT
+    s = Session()
+    shape = (15, 15, 15)
+    s.scan = scan_io.Scan(np.full(shape, 70, np.float32), (1, 1, 1), (0, 0, 0))
+    s.edits = np.full(shape, NO_EDIT, np.uint8)
+    s.auto = np.zeros(shape, np.uint8)
+    s.auto[6:9, 3:12, 3:12] = 1
+    s.auto[6:9, 5:10, 5:10] = 0
+    s.edits[7, 7, 7] = 1
+    before = s.labels()
+    p = s.inspect_voxel(7, 7, 7)
+    assert p["value"] == 70 and p["automatic"] == "nothing" and p["edit"] == "bone"
+    assert p["enclosed"] == ["top-down"] and np.array_equal(s.labels(), before)
+    s.auto[7, 7, :7] = 0
+    assert s.inspect_voxel(7, 7, 7)["enclosed"] == []
+
+
+def test_fix_provenance_and_export_selection():
+    from ribprint import scan_io
+    from ribprint.app.session import NO_EDIT
+    s = Session()
+    shape = (2, 1, 6)
+    s.scan = scan_io.Scan(np.zeros(shape, np.float32), (1, 1, 1), (0, 0, 0))
+    s.edits = np.full(shape, NO_EDIT, np.uint8)
+    s.auto_fixed = np.zeros(shape, np.uint8)
+    s.fixes = np.zeros_like(s.auto_fixed)
+    s.auto_fixed[0, 0] = [1, 3, 3, 1, 1, 2]
+    s.fixes[0, 0] = [seg.FIX_WALL, seg.FIX_PAD | seg.FIX_WAS_BONE, seg.FIX_PAD,
+                     seg.FIX_MARROW | seg.FIX_WAS_DISC, seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE, seg.FIX_JOINED]
+    s.auto = s._model_labels()
+
+    def exported(z=(0, 2)):
+        return seg.export_fixes(s.fixes, z, s.auto, s.edits, NO_EDIT, s.model == "found")
+
+    assert exported()["bridge_materials"] == ["bone", "cartilage"]
+    assert s.inspect_voxel(0, 0, 0)["automatic"] == "bone"
+    assert exported()["exported_bone_bridge_over_cartilage_voxels"] == 1
+    assert not exported((1, 2))["bridge_materials"]
+    s.set_fix_keep({"joined": 0})
+    assert exported()["bridge_materials"] == ["bone"]
+    s.edits[0, 0, 4] = 0
+    assert not exported()["bridge_materials"]
+    s.set_model("found")
+    assert not any(exported()["exported_fix_voxels"].values())
+    assert s.labels()[0, 0].tolist() == [0, 1, 0, 3, 0, 0]
+    probe = s.inspect_voxel(0, 0, 4)
+    assert probe["automatic"] == "cartilage" and probe["edit"] == "nothing" and probe["fix"]
+    s.edits.fill(NO_EDIT)
+    assert s.labels()[0, 0].tolist() == [0, 1, 0, 3, 2, 0]
+
+
 if __name__ == "__main__":
+    test_inspect_open_rim()
+    test_fix_provenance_and_export_selection()
     t = time.time()
     test_scrub_paths_and_ids()
     test_log_is_capped_and_crashes_are_caught()

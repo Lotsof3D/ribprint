@@ -93,7 +93,7 @@ def test_files_and_privacy():
         one = trimesh.load(os.path.join(out, "all_parts.stl"))
         assert one.is_watertight and one.is_winding_consistent
         assert np.allclose(one.extents, rep["single_colour"]["size_mm"], atol=0.051)
-        assert set(rep["fixes_ml"]) == {"filled", "bridged", "joined", "sealed"} and rep["fixes_ml"]["filled"] > 0
+        assert set(rep["fixes_ml"]) == set(segment.FIX_NAMES.values()) and rep["fixes_ml"]["filled"] > 0
         for f in os.listdir(out):
             data = open(os.path.join(out, f), "rb").read()
             if f.endswith(".3mf"):                      # zipped: check what's inside
@@ -135,6 +135,13 @@ def anonymize_hard_cases(src, anon, shape):
         nested = Dataset()
         nested.PatientName, nested.PatientID = "DOE^JANE", "FAKE12345"
         nested.StudyInstanceUID = first.StudyInstanceUID
+        nested.add_new((0x6012, 0x3000), "OW", b"DOE^JANE overlay")
+        nested.add_new((0x7000, 0x1234), "UN", b"DOE^JANE")
+        ds.file_meta.ImplementationVersionName = "HOSP_CT1"
+        ds.preamble = b"HOSP_CT1".ljust(128, b"\0")
+        ds.IconImageSequence = Sequence([Dataset()])
+        ds.IconImageSequence[0].BitsAllocated = 8
+        ds.IconImageSequence[0].PixelData = b"DOE^JANE"
         ds.ReferencedSeriesSequence = Sequence([nested])
         ds.add_new((0x6000, 0x3000), "OW", b"DOE^JANE overlay")   # text drawn over the image
         ds.save_as(p)
@@ -176,6 +183,13 @@ def anonymize_hard_cases(src, anon, shape):
     ds = pydicom.dcmread(os.path.join(anon, sorted(os.listdir(anon))[0]))
     assert ds.ReferencedSeriesSequence[0].StudyInstanceUID == ds.StudyInstanceUID   # renumbered alike
     assert ds.file_meta.MediaStorageSOPInstanceUID == ds.SOPInstanceUID
+    assert not ds.PatientSex and not ds.PatientAge and not ds.AccessionNumber
+    assert not ds.IconImageSequence and (0x6012, 0x3000) not in ds.ReferencedSeriesSequence[0]
+    try:
+        scan_io.anonymize_dicom_folder(src, anon)
+        raise AssertionError("mixed two anonymous copies")
+    except ValueError as e:
+        assert "empty" in str(e)
     assert scan_io.safe_series_name("Smith^John 2026-01-26") == "CT"
 
 
@@ -354,6 +368,9 @@ def test_contrast_blood_left_out(verbose=False):
 def test_warnings_and_series_choice():
     """Plain-words warnings for scans the rules don't suit, and which series opens first."""
     assert segment.scan_warnings(5.0, 150.0) == []
+    assert segment.scan_warnings(5, 150, "LUNG BONE MIP.nrrd") == []
+    assert "grainy" in segment.scan_warnings(14, 150, "BONE.nii.gz")[0]
+    assert "DOE" not in segment.scan_warnings(5, 150, "LUNG DOE")[0]
     assert len(segment.scan_warnings(14.0, 150.0)) == 1                   # grainy: a lung-filter series
     assert "LUNG" in segment.scan_warnings(5.0, 150.0, "7 LUNG 1.0")[0]
     assert "MIP" in segment.scan_warnings(5.0, 150.0, "603 CHEST MIP")[0]
@@ -414,7 +431,7 @@ def test_joins_meet_flush(verbose=False):
 
 def test_slipping_rib_gaps(verbose=False):
     """Slipping rib: a rib-9 cartilage that has come apart (muscle in a ~6 mm gap) must
-    stay apart, never be joined. Faint cartilage elsewhere is joined by default, and
+    stay apart, never be joined. Faint cartilage elsewhere is joined on request, and
     every join is listed; with joining off the same spots are listed as gaps left open
     and the cartilage isn't changed there."""
     vol, truth = make_phantom.build(return_truth=True, defects=True, slipping_rib=True)
@@ -423,8 +440,8 @@ def test_slipping_rib_gaps(verbose=False):
     def vox(p):
         return (int(round(p[2] / make_phantom.SZ)), int(round(p[1] / make_phantom.SY + make_phantom.NY / 2)),
                 int(round(p[0] / make_phantom.SX + make_phantom.NX / 2)))
-    on = segment.segment(vol, SP)
-    off = segment.segment(vol, SP, segment.Settings(join_cart_gaps=False))
+    on = segment.segment(vol, SP, segment.Settings(join_cart_gaps=True))
+    off = segment.segment(vol, SP)
     for m in (on, off):
         lab = ndi.label(m["cartilage"], np.ones((3, 3, 3)))[0]
         a, b = lab[vox(end_a)], lab[vox(end_b)]
@@ -703,7 +720,9 @@ def test_sealed_hollows_filled(verbose=False):
 def test_possible_skin_markers(verbose=False):
     """Skin markers that aren't metal (make_phantom.py, markers=True): an oil capsule
     like vitamin E and a flat plastic marker on the skin are found, at any noise, and a
-    skin-colored bump of the same size (a nipple, a mole) is not. Nothing is found on a
+    skin-colored bump of the same size (a mole) and a small thin nipple are not. (On a
+    real scan, nipples and wisps blurred with the air read near oil; MARKER_CORE_ML keeps
+    them out, checked on that scan, which is never committed.) Nothing is found on a
     chest without markers, or on the lifelike ones, and the whole search keeps them out
     of the model."""
     import make_phantom_real
@@ -714,12 +733,13 @@ def test_possible_skin_markers(verbose=False):
         found = np.zeros(vol.shape, bool)
         found[tuple(v.T)] = True
         got = {name: (found & (truth == lab)).sum() / (truth == lab).sum()
-               for lab, name in ((8, "capsule"), (9, "plastic"), (10, "bump"))}
+               for lab, name in ((8, "capsule"), (9, "plastic"), (10, "bump"), (11, "nipple"))}
         elsewhere = int((found & ~ndi.binary_dilation(np.isin(truth, (8, 9)), iterations=2)).sum())
         if verbose:
             print(f"markers, noise {noise}: {info}, share found {got}, elsewhere {elsewhere}")
         assert info["pieces"] == 2 and info["oil"] == 1 and info["dense"] == 1, info
-        assert got["capsule"] > 0.6 and got["plastic"] > 0.5 and got["bump"] == 0 and elsewhere == 0, got
+        assert got["capsule"] > 0.6 and got["plastic"] > 0.5 and got["bump"] == got["nipple"] == 0, got
+        assert elsewhere == 0
     plain = make_phantom.build(noise_sd=25)
     assert segment.possible_markers(plain, segment.body_mask(plain), SP, segment.Settings())[1]["pieces"] == 0
     real = make_phantom_real.build(seed=0)
@@ -729,14 +749,111 @@ def test_possible_skin_markers(verbose=False):
     assert segment.possible_markers(spine, segment.body_mask(spine), (0.8, 0.8, 0.8), segment.Settings())[1]["pieces"] == 0
     # the whole search: kept apart, never in the model
     vol, truth = make_phantom.build(return_truth=True, markers=True, noise_sd=25)
-    m = segment.segment(vol, SP)
+    assert not segment.Settings().find_markers
+    m = segment.segment(vol, SP, segment.Settings(find_markers=True))
     assert m["markers_info"]["pieces"] == 2 and len(m["skin_markers"])
     lumps = np.isin(truth, (8, 9))
     assert not ((m["bone"] | m["cartilage"] | m["calcium"] | m["metal"]) & lumps).any()
 
 
+def test_optional_cartilage_tracing():
+    assert not segment.Settings().detail_cartilage
+    light = np.full((7, 8, 9), 100, np.float32)
+    light[3] = 72
+    light[:, :, 0] = 72
+    v = segment._cartilage_valleys(light, np.ones_like(light, bool), (1, 1, 1), 77, 85)
+    assert v[3, :, 1:].all() and not v[:, :, 0].any()
+    # A separate bright island counts only during connectivity. The far
+    # portion does not touch a rib and would otherwise be missed.
+    hu = np.zeros((12, 35, 40), np.float32)
+    bone = np.zeros_like(hu, bool)
+    bone[3:8, 3:8, 1:4] = True
+    hu[3:8, 3:8, 4:34] = 110
+    island = np.zeros_like(bone)
+    island[3:8, 3:8, 16:19] = True
+    hu[island] = 400
+    body = np.ones_like(bone)
+    s = segment.Settings(detail_cartilage=True, cart_break_mm=0, bone_edge_mm=0)
+    a, _ = segment.cartilage_mask(hu, body, bone, (1, 1, 1), s)
+    b, _ = segment.cartilage_mask(hu, body, bone, (1, 1, 1), s, scaffold=island)
+    assert not a[5, 5, 28] and b[5, 5, 28] and not (b & island).any()
+
+
+def test_smoothing_and_seed_revert():
+    rng = np.random.default_rng(2026)
+    hu = rng.normal(75, 35, (50, 36, 70)).astype(np.float32)
+    keep = rng.random(hu.shape) > 0.45
+    sp = (1.7, 0.7, 0.82)
+    for mm in (1.0, 3.0):
+        sigma = mm / np.asarray(sp)
+        num = ndi.gaussian_filter(np.where(keep, hu, 0), sigma)
+        den = ndi.gaussian_filter(keep.astype(np.float32), sigma)
+        ref = hu.copy()
+        ok = den > 0.05
+        ref[ok] = num[ok] / den[ok]
+        assert np.array_equal(segment.masked_smooth(hu, keep, sp, mm), ref)
+        crop = segment.masked_smooth(hu, keep, sp, mm, (12, 40, 15, 59), noise_slab=(4, 11))
+        assert np.array_equal(crop[12:40, :, 15:59], ref[12:40, :, 15:59])
+        assert np.array_equal(crop[4:11], ref[4:11]) and np.array_equal(crop[:4], hu[:4])
+
+    hu = np.full((32, 64, 72), 20, np.float32)
+    bone = np.zeros_like(hu, bool)
+    bone[12:17, 10:15, 8:10] = True
+    hu[12:17, 10:15, 10:15] = 100
+    hu[12:17, 10:15, 15:40] = 78    # faint growth overruns the volume limit
+    hu[12:17, 10:15, 52:57] = 76    # isolated, valid seed outside clear
+    settings = segment.Settings(max_cart_piece_ml=0.4, cart_break_mm=0, bone_edge_mm=0)
+    for seeds in ([], [(14, 12, 54)]):
+        cart, level = segment.cartilage_mask(hu, np.ones_like(bone), bone, (1, 1, 1), settings, seeds)
+        assert level < 76 and cart[14, 12, 12] and not cart[14, 12, 25]
+        assert bool(cart[14, 12, 54]) == bool(seeds)
+
+
+def test_anterior_wall_guard():
+    bone = np.zeros((20, 60, 50), bool)
+    bone[6:12, 8:51, 10:15] = True
+    bone[6:12, 8:51, 21:26] = True
+    bone[6:12, 48:51, 10:26] = True   # connected behind the front half
+    hu = np.zeros_like(bone, np.float32)
+    hu[8, 10, 15:21] = 140
+    settings = segment.Settings(skeleton_min_ml=0.2, min_bone_ml=0.1)
+    body = np.ones_like(bone)
+    assert not segment.thin_walls(hu, bone, body, (1, 1, 1), settings).any()
+    bone[:, :, 21:] = False
+    assert segment.thin_walls(hu, bone, body, (1, 1, 1), settings).any()
+
+
+def test_bone_cut_by_the_scan_edge_is_filled():
+    """A hollow bone (a tube of hard wall round marrow) that the scan cuts across, running
+    on past its first slice at a slant, is filled where it is cut: the scan's edge is no
+    opening in the body. A tube with a real hole in its wall stays open, as does one
+    open at the sides of the scan's box (only the first and last slices are walls)."""
+    z, y, x = np.mgrid[0:40, 0:40, 0:40].astype(float)
+    sp = (1.0, 1.0, 1.0)
+    r = np.hypot(y - (12 + 0.3 * z), x - 20)          # slanting along z, through the first slice
+    marrow = (r <= 3.5) & (z < 24)
+    wall = (r <= 6.5) & (z <= 26) & ~marrow           # closed at its far end, inside the scan
+    other = np.zeros(wall.shape, bool)
+    hu = np.full(wall.shape, -50.0)
+    fill, info = segment.fill_sealed_hollows(wall, other, hu, sp, max_ml=60.0)
+    assert fill[marrow].mean() > 0.95 and info["filled"] == 1, info
+    assert not (fill & ~marrow).any()
+    # the same tube with a hole through its wall halfway along: a real opening, left open
+    holed = wall.copy()
+    holed[12:16] &= ~(x[12:16] > 22)
+    fill2, _ = segment.fill_sealed_hollows(holed, other, hu, sp, max_ml=60.0)
+    assert not fill2[marrow].any()
+    # cut by the side of the box instead (the scan's field of view): left as it was
+    side = np.ascontiguousarray(np.transpose(wall, (1, 0, 2)))
+    fill3, _ = segment.fill_sealed_hollows(side, other, np.transpose(hu, (1, 0, 2)), sp, max_ml=60.0)
+    assert not fill3.any()
+
 if __name__ == "__main__":
+    test_optional_cartilage_tracing()
+    test_smoothing_and_seed_revert()
+    test_anterior_wall_guard()
     test_sealed_hollows_filled(verbose=True)
+    test_bone_cut_by_the_scan_edge_is_filled()
     test_cartilage_joins_one_bone_only()
     test_vertebrae_and_thin_discs(verbose=True)
     test_metal_found_as_its_own_part(verbose=True)

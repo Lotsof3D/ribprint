@@ -1,39 +1,346 @@
 {
+  "exported_fix_voxels": {
+    "filled": 17860,
+    "bridged": 176,
+    "joined": 0,
+    "sealed": 1036,
+    "wall": 17,
+    "pad": 0,
+    "marrow": 0
+  },
+  "exported_bone_bridge_over_cartilage_voxels": 0,
+  "bridge_materials": [
+    "bone"
+  ],
+  "repair_note": "Artificial bone bridges may hide real separations. Check the source slices before printing. Includes automatic corrections. Faint tissue can look like a gap. See report.json for the search results and exported fix counts.",
+  "repair_scope": "Join lists describe the search. Exported counts reflect the selected masks before meshing.",
   "method": "threshold",
   "scale": 1.0,
-  "noise_hu": 27.7,
-  "spinal_discs_found": 11,
-  "calcium_spots_found": 6,
-  "calcium_ml": 0.51,
+  "noise_hu": 18.9,
+  "spinal_discs_found": 9,
+  "vertebra_joints": [
+    {
+      "z_mm": 32.5,
+      "voxel": [
+        13,
+        152,
+        128
+      ],
+      "tilt_deg": 0.0,
+      "seen": "disc",
+      "plane": [
+        32.513,
+        0.00038,
+        -0.00051
+      ]
+    },
+    {
+      "z_mm": 62.5,
+      "voxel": [
+        25,
+        152,
+        128
+      ],
+      "tilt_deg": 0.1,
+      "seen": "disc",
+      "plane": [
+        62.192,
+        0.00028,
+        0.00175
+      ]
+    },
+    {
+      "z_mm": 92.5,
+      "voxel": [
+        37,
+        152,
+        128
+      ],
+      "tilt_deg": 0.1,
+      "seen": "disc",
+      "plane": [
+        92.329,
+        -0.00038,
+        0.0016
+      ]
+    },
+    {
+      "z_mm": 122.5,
+      "voxel": [
+        49,
+        152,
+        128
+      ],
+      "tilt_deg": 0.1,
+      "seen": "disc",
+      "plane": [
+        122.378,
+        -0.00123,
+        0.00221
+      ]
+    },
+    {
+      "z_mm": 152.5,
+      "voxel": [
+        61,
+        152,
+        128
+      ],
+      "tilt_deg": 0.2,
+      "seen": "disc",
+      "plane": [
+        152.811,
+        0.00137,
+        -0.00357
+      ]
+    },
+    {
+      "z_mm": 182.5,
+      "voxel": [
+        73,
+        152,
+        128
+      ],
+      "tilt_deg": 0.1,
+      "seen": "disc",
+      "plane": [
+        182.221,
+        0.0001,
+        0.00164
+      ]
+    },
+    {
+      "z_mm": 212.5,
+      "voxel": [
+        85,
+        152,
+        128
+      ],
+      "tilt_deg": 0.1,
+      "seen": "disc",
+      "plane": [
+        212.267,
+        0.00074,
+        0.0006
+      ]
+    },
+    {
+      "z_mm": 242.5,
+      "voxel": [
+        97,
+        152,
+        128
+      ],
+      "tilt_deg": 0.1,
+      "seen": "disc",
+      "plane": [
+        242.056,
+        0.00212,
+        0.00023
+      ]
+    },
+    {
+      "z_mm": 272.5,
+      "voxel": [
+        109,
+        152,
+        128
+      ],
+      "tilt_deg": 0.1,
+      "seen": "disc",
+      "plane": [
+        272.759,
+        -0.0007,
+        -0.00078
+      ]
+    }
+  ],
+  "spine_notes": [],
+  "calcium_spots_found": 4,
+  "calcium_ml": 0.28,
+  "metal": {
+    "can_find": false,
+    "scan_max_hu": 718.0,
+    "skin_ml": 0.0,
+    "skin_pieces": 0,
+    "with_dye_ml": 0.0,
+    "with_shoulders_ml": 0.0,
+    "clipped": false,
+    "pieces": 0,
+    "ml": 0.0
+  },
   "gaps_repaired": {
-    "bone": 0,
-    "cartilage": 3
+    "bone": 2,
+    "cartilage": 0
+  },
+  "cartilage_joins": [],
+  "cartilage_gaps_open": [
+    {
+      "gap_mm": 5.7,
+      "to": "cartilage",
+      "from_voxel": [
+        49,
+        46,
+        74
+      ],
+      "to_voxel": [
+        50,
+        43,
+        77
+      ]
+    },
+    {
+      "gap_mm": 4.8,
+      "to": "cartilage",
+      "from_voxel": [
+        72,
+        35,
+        130
+      ],
+      "to_voxel": [
+        72,
+        35,
+        126
+      ]
+    },
+    {
+      "gap_mm": 8.4,
+      "to": "cartilage",
+      "from_voxel": [
+        77,
+        35,
+        126
+      ],
+      "to_voxel": [
+        77,
+        35,
+        133
+      ]
+    },
+    {
+      "gap_mm": 4.5,
+      "to": "cartilage",
+      "from_voxel": [
+        88,
+        35,
+        119
+      ],
+      "to_voxel": [
+        89,
+        34,
+        116
+      ]
+    },
+    {
+      "gap_mm": 5.5,
+      "to": "cartilage",
+      "from_voxel": [
+        99,
+        35,
+        126
+      ],
+      "to_voxel": [
+        98,
+        34,
+        130
+      ]
+    }
+  ],
+  "bone_joins": [
+    {
+      "gap_mm": 4.9,
+      "to": "cartilage",
+      "from_voxel": [
+        55,
+        77,
+        36
+      ],
+      "to_voxel": [
+        55,
+        81,
+        35
+      ]
+    },
+    {
+      "gap_mm": 6.5,
+      "to": "cartilage",
+      "from_voxel": [
+        60,
+        122,
+        219
+      ],
+      "to_voxel": [
+        60,
+        127,
+        217
+      ]
+    }
+  ],
+  "fixes_ml": {
+    "filled": 64.3,
+    "bridged": 0.63,
+    "joined": 0.0,
+    "sealed": 3.73,
+    "wall": 0.06,
+    "pad": 0.0,
+    "marrow": 0.0
   },
   "loose_cartilage_to_check": [],
+  "left_out": {
+    "shoulders_ml": 0.0,
+    "dye_ml": 0.0,
+    "contrast_ml": 0.0
+  },
+  "warnings": [],
+  "slices_kept": [
+    0,
+    120
+  ],
   "settings": {
     "denoise": false,
     "smooth_mm": 1.0,
-    "bone_hu": 200,
-    "bone_low_hu": 0.0,
+    "bone_hu": 200.0,
+    "bone_low_hu": 150.0,
+    "thin_smooth_mm": -1.0,
+    "thin_noise_hu": 16.0,
+    "thin_wall_hu": 45.0,
+    "thin_wall_min_hu": 90.0,
+    "thin_wall_reach_mm": 5.0,
+    "skeleton_min_ml": 15.0,
     "bone_close_mm": 1.5,
+    "rib_end_close_mm": 2.5,
+    "rib_end_reach_mm": 25.0,
+    "rib_end_hull_ml": 6.0,
     "fill_marrow": true,
     "max_hole_mm2": 2500.0,
     "hole_min_hu": 90.0,
+    "fill_front_marrow": true,
+    "front_marrow_max_mm": 6.0,
+    "fill_sealed_ml": 60.0,
     "min_bone_ml": 0.3,
     "bridge_bone_mm": 12.0,
     "bridge_bone_hu": 120.0,
     "cart_smooth_mm": 3.0,
     "cart_edge_smooth_mm": 1.0,
     "cart_edge_band_mm": 2.5,
-    "cart_lo_hu": 85,
-    "cart_hi_hu": 200,
+    "cart_lo_hu": 85.0,
+    "cart_faint_min_hu": 65.0,
+    "cart_faint_margin_hu": 25.0,
+    "cart_hi_hu": 200.0,
+    "cage_inset_mm": 30.0,
     "min_cart_ml": 0.05,
-    "max_cart_piece_ml": 40.0,
+    "cart_max_thick_mm": 24.0,
+    "max_cart_piece_ml": 400.0,
     "cart_touch_mm": 4.0,
     "bone_edge_mm": 1.5,
     "cart_break_mm": 1.0,
     "bridge_cart_mm": 12.0,
     "bridge_cart_hu": 65.0,
+    "join_cart_gaps": false,
+    "cart_thin_max_ml": 8.0,
+    "cart_thin_max_mm": 12.0,
+    "cart_thin_join_ml": 20.0,
+    "cart_thin_noise_hu": 7.0,
     "find_discs": true,
     "disc_lo_hu": 55.0,
     "disc_hi_hu": 200.0,
@@ -41,55 +348,123 @@
     "disc_min_width_mm": 18.0,
     "disc_min_ml": 0.5,
     "disc_cut_mm": 2.0,
+    "find_vertebrae": true,
     "find_calcium": true,
-    "calc_hu": 200,
-    "calc_peak_hu": 300,
+    "calc_hu": 200.0,
+    "calc_peak_hu": 300.0,
     "calc_embed_frac": 0.5,
     "calc_max_piece_ml": 5.0,
     "calc_min_ml": 0.005,
-    "disc_min_fill": 0.3
+    "disc_min_fill": 0.3,
+    "disc_layer_mm": 10.0,
+    "disc_layer_depth_hu": 50.0,
+    "disc_keep_hu": 120.0,
+    "keep_shoulders": false,
+    "shoulder_far_mm": 20.0,
+    "shoulder_side_mm": 50.0,
+    "drop_dye": true,
+    "dye_depth_mm": 30.0,
+    "dye_gap_mm": 20.0,
+    "contrast_min_mm": 16.0,
+    "contrast_rim_hu": 50.0,
+    "contrast_min_ml": 5.0,
+    "find_metal": true,
+    "metal_hu": 3000.0,
+    "metal_edge_hu": 2000.0,
+    "metal_reach_mm": 1.5,
+    "metal_halo_mm": 1.5,
+    "metal_skin_mm": 3.0,
+    "find_markers": false
   },
   "parts": {
     "bone": {
       "file": "bone.stl",
-      "triangles": 396300,
+      "triangles": 255302,
       "watertight": true,
-      "volume_ml": 701.2,
+      "volume_ml": 477.4,
       "size_mm": [
-        282.6,
-        215.7,
-        340.0
+        247.8,
+        172.2,
+        224.2
       ],
-      "pieces": 14
+      "pieces": 25,
+      "hollows": 0
+    },
+    "spine": {
+      "file": "spine.stl",
+      "triangles": 50388,
+      "watertight": true,
+      "volume_ml": 215.5,
+      "size_mm": [
+        36.3,
+        36.0,
+        289.0
+      ],
+      "pieces": 10,
+      "hollows": 0
     },
     "cartilage": {
       "file": "cartilage.stl",
-      "triangles": 92728,
+      "triangles": 87342,
       "watertight": true,
-      "volume_ml": 85.4,
+      "volume_ml": 149.7,
       "size_mm": [
-        251.2,
-        171.7,
-        307.7
+        187.0,
+        165.1,
+        248.7
       ],
-      "pieces": 26
+      "pieces": 26,
+      "hollows": 0
     },
     "calcium": {
       "file": "calcium.stl",
-      "triangles": 776,
+      "triangles": 444,
       "watertight": true,
       "volume_ml": 0.2,
       "size_mm": [
-        136.0,
-        8.5,
-        41.7
+        90.7,
+        5.4,
+        20.1
       ],
-      "pieces": 6
+      "pieces": 4,
+      "hollows": 0
     }
   },
+  "assembly_size_mm": [
+    247.81512390143251,
+    172.19782242799755,
+    288.9930065476295
+  ],
+  "single_colour": {
+    "file": "all_parts.stl",
+    "triangles": 335864,
+    "watertight": true,
+    "volume_ml": 845.1,
+    "size_mm": [
+      247.8,
+      172.2,
+      289.5
+    ],
+    "pieces": 10,
+    "hollows": 0
+  },
+  "print_warnings": [
+    "Artificial bone bridges may hide real separations. Check the source slices before printing. Includes automatic corrections. Faint tissue can look like a gap. See report.json for the search results and exported fix counts.",
+    "all_parts.stl has 10 separate pieces. Check the slicer preview for loose pieces and supports."
+  ],
+  "print_3mf": {
+    "file": "print_model.3mf",
+    "parts": [
+      "bone",
+      "spine",
+      "cartilage",
+      "calcium"
+    ]
+  },
   "viewer_faces": {
-    "bone": 300000,
-    "cartilage": 92728,
-    "calcium": 776
+    "bone": 220000,
+    "spine": 50388,
+    "cartilage": 87342,
+    "calcium": 444
   }
 }

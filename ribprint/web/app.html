@@ -52,7 +52,27 @@
       <label class="ck"><input type="checkbox" id="c_calc" checked> Possible calcium buildup</label>
       <label class="ck" title="Screws, plates, rods, wires and clips, as their own part. Plastic implants (such as PEEK) look like soft tissue on CT and can't be found."><input type="checkbox" id="c_metal" checked> Metal implants</label>
       <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" id="c_shoulders"> Shoulder blades, collar bones and arms</label>
-      <label class="ck" title="Uncheck to leave short gaps in the cartilage open, for example to look for a rib tip that has come apart. Either way the 3D model marks each spot to check."><input type="checkbox" id="c_join" checked> Join small gaps in cartilage</label>
+      <label class="ck" title="Uncheck to leave short gaps in the cartilage open, for example to look for a rib tip that has come apart. Either way the 3D model marks each spot to check."><input type="checkbox" id="c_join"> Join small gaps in cartilage</label>
+      <p class="hint">Joining adds artificial bridges that can hide a real separation. Open gaps may also be faint tissue.</p>
+      <details id="advanced">
+        <summary>Advanced / Slipping-rib</summary>
+        <p class="hint">The first two settings also control which open gaps are flagged. Zero turns off the corresponding filter or search.</p>
+        <label class="sl">Maximum gap <b id="v_bridge_cart_mm">12</b> mm
+          <input type="range" id="s_bridge_cart_mm" name="bridge_cart_mm" min="0" max="20" step="1" value="12"></label>
+        <label class="sl">Minimum brightness in a gap <b id="v_bridge_cart_hu">65</b> HU
+          <input type="range" id="s_bridge_cart_hu" name="bridge_cart_hu" min="40" max="150" step="5" value="65"></label>
+        <label class="sl">Opening radius <b id="v_cart_break_mm">1</b> mm
+          <input type="range" id="s_cart_break_mm" name="cart_break_mm" min="0" max="3" step="0.25" value="1"></label>
+        <label class="sl">Faint cartilage floor <b id="v_cart_faint_min_hu">65</b> HU
+          <input type="range" id="s_cart_faint_min_hu" name="cart_faint_min_hu" min="0" max="120" step="5" value="65"></label>
+        <label class="sl">Chest wall depth <b id="v_cage_inset_mm">30</b> mm
+          <input type="range" id="s_cage_inset_mm" name="cage_inset_mm" min="0" max="60" step="1" value="30"></label>
+        <label class="ck"><input type="checkbox" id="c_detail"> Experimental cartilage tracing</label>
+        <p class="hint">Checks thin tips and dark lines between ridges. With calcium detection on, it also follows tissue around isolated calcium. It can split or join tissue incorrectly.</p>
+        <button id="resetAdvanced" class="wide">Reset these five settings</button>
+      </details>
+      <p id="advancedWarning" class="hint warnline" role="status" hidden>Settings differ from the defaults. They can hide separations, miss thin tissue or include muscle. Run the search again and check the slices.</p>
+      <label class="ck"><input type="checkbox" id="c_markers"> Look for nonmetal skin markers (experimental, tested on simulated scans only)</label>
       <button id="btnFind" class="primary wide" disabled>Find bone and cartilage</button>
       <p class="hint">This runs by itself when you open a scan, then the 3D model is built. To redo it, change the
         numbers and press the button again. Lower numbers find fainter tissue but may grab extra. Your hand edits are kept.</p>
@@ -67,6 +87,8 @@
           Uncheck “show colors” to check the scan itself at the crosshairs: a gap can be real, or faint tissue.</p>
       </div>
       <div class="sliceOnly">
+      <button id="btnInspect" class="wide" disabled>Inspect at crosshairs</button>
+      <p id="voxelInfo" class="hint" role="status" hidden></p>
       <div class="tools" id="tools">
         <button data-tool="look" class="on" title="Click to move the other views to that spot">Look</button>
         <button data-tool="paint" title="Drag to paint">Paint</button>
@@ -107,7 +129,7 @@
     <section id="secExport">
       <h2>4. Preview and export</h2>
       <div id="modelPick" hidden role="radiogroup" aria-label="Which model to show and export">
-        <label class="ck" title="Bone insides filled, pinholes and rib ends sealed, and short gaps in bone and cartilage joined: best for printing"><input type="radio" name="model" value="fixed" checked> With the automatic fixes (best for printing)</label>
+        <label class="ck" title="Check each repair against the slices before printing"><input type="radio" name="model" value="fixed" checked> With the automatic fixes</label>
         <label class="ck" title="The same search, with everything the automatic fixes added taken back out. Switching needs no new search, and hand edits stay on top of either model."><input type="radio" name="model" value="found"> As found, before the fixes</label>
         <p class="hint" id="fixHint"></p>
         <div id="fixSliders" hidden>
@@ -176,7 +198,7 @@
     <div class="view" data-axis="z"><div class="vt">Top-down <span></span></div><canvas></canvas></div>
     <div class="view" id="v3d"><div class="vt">3D <span id="t3d">the 3D model appears here once a scan is open</span>
       <span class="vbtn"><button id="btnCut3d" class="cut" title="Then click a bone in the 3D model to delete just that bone">Click to delete</button><button id="btnLasso" class="cut" title="Then draw a loop around the bits to remove: everything of the chosen kind inside the loop goes, front to back">Lasso delete</button><select id="lassoWhat" hidden title="What the lasso removes"><option value="2">cartilage</option><option value="1">bone</option><option value="1,2">bone and cartilage</option><option value="5">metal</option><option value="1,2,3,4,5">everything</option></select><button id="btnMarks" hidden title="Show or hide the balls marking spots to check (blue: cartilage joined across a gap, pink: cartilage gap, green: bone gap, joined in the model with the automatic fixes)">Gap marks</button><button id="btnMetal" hidden title="Show or hide the metal (screws, plates, wires) in the 3D model. Only changes what you see: the print files keep it.">Metal</button><button id="btnSkin" hidden title="Show or hide what was found on the skin: metal (purple: skin markers, ECG leads or pads) and possible skin markers that aren't metal (teal: like a vitamin capsule or a plastic marker; check each on the slices). Only changes what you see. Printed only if you check “Print the markers and metal on the skin” before exporting.">Skin markers</button><button id="btnFull" title="Show the 3D model full screen">Full screen</button><button data-v="front">Front</button><button data-v="back">Back</button><button data-v="left">Left</button><button data-v="right">Right</button></span></div>
-      <canvas id="c3d"></canvas><canvas id="c3dLoop"></canvas></div>
+      <canvas id="c3d"></canvas><canvas id="c3dLoop"></canvas><span id="orientation"></span></div>
     <div id="work" hidden>
       <div class="card" role="status" aria-live="polite">
         <div class="wtop"><span class="spin"></span><b id="workTitle">Working…</b></div>
@@ -196,7 +218,7 @@
   <div id="legend"><i style="background:#4FA3FF"></i>bone <i style="background:#F2C94C"></i>cartilage
     <i style="background:#F2994A"></i>disc <i style="background:#E03131"></i>possible calcium <i style="background:#EC4899"></i>metal
     <span id="fixKey" hidden> · added by the fixes: <i style="background:#A855F7"></i>filled <i style="background:#00E5C0"></i>sealed rib end
-      <i style="background:#22C55E"></i>joined across a gap</span>
+      <i style="background:#22C55E"></i>gap joins <i style="background:#F472B6"></i>walls <i style="background:#FFB020"></i>fitted discs <i style="background:#A78BFA"></i>marrow</span>
     <label><input type="checkbox" id="c_overlay" checked> show colors</label>
     <label title="Color what the automatic fixes added: filled insides of bones, sealed rib ends, and bone or cartilage joined across a gap. Only changes what the slices show, never the model."><input type="checkbox" id="c_fixes" disabled> show automatic fixes</label>
     <label><select id="window"><option value="soft">soft tissue view</option><option value="bone">bone view</option></select></label></div>

@@ -122,7 +122,7 @@ def parts_payload(meshes: dict, max_faces: dict | None = None, face_ids=None) ->
 
 
 def build_viewer(meshes: dict, out_path: str, title: str = "3D model from CT scan",
-                 note: str = "", single=None) -> dict:
+                 note: str = "", single=None, repair_info=None) -> dict:
     """meshes: {'bone': trimesh, 'cartilage': trimesh, 'calcium': trimesh, 'metal': trimesh}, already
     placed for printing (mm). Writes out_path, returns a small summary."""
     parts, summary = parts_payload(meshes)
@@ -132,7 +132,9 @@ def build_viewer(meshes: dict, out_path: str, title: str = "3D model from CT sca
         except Exception:
             pass                  # fast_simplification not installed: keep full detail
     # Keep the one-color surface out of the scene. Decode it only on download.
-    payload = json.dumps({"title": title, "note": note, "parts": parts,
+    repairs = repair_info or {}
+    payload = json.dumps({"repairNote": repairs.get("repair_note", ""),
+                          "bridges": repairs.get("bridge_materials", []), "title": title, "note": note, "parts": parts,
                           "single": _pack(single) if single is not None and len(single.faces) else None})
     core = (Path(__file__).parent / "web" / "viewer_core.js").read_text(encoding="utf-8")
     html = (TEMPLATE.replace("__TITLE__", _esc(title))
@@ -195,11 +197,13 @@ TEMPLATE = r"""<!DOCTYPE html>
 </head>
 <body>
 <canvas id="view"></canvas>
+<span id="orientation" style="position:fixed;right:12px;bottom:12px;padding:5px 8px;background:#000b;color:#fff;pointer-events:none"></span>
 <div id="msg">Loading model…</div>
 <div id="panel">
   <button id="toggle" aria-label="Show or hide controls">☰</button>
   <button id="theme" title="Light or dark panel">Dark</button>
   <h1 id="title"></h1>
+  <p id="repairs" role="note"></p>
   <p class="sub">Drag to turn · scroll or pinch to zoom · right-drag or two fingers to move</p>
   <div id="parts"></div>
   <div class="row">Cartilage see-through</div>
@@ -209,7 +213,9 @@ TEMPLATE = r"""<!DOCTYPE html>
     <button data-view="left">Left side</button><button data-view="right">Right side</button>
     <button data-view="top">Top</button>
   </div>
-  <div class="row">3D printing</div>
+  <div class="row">Preview downloads</div>
+  <p>For printing, use the original <b>print_model.3mf</b> in the export folder.
+  These downloads use simplified screen meshes with 16-bit coordinates.</p>
   <div class="btns" id="dl"></div>
   <p class="fine" id="note"></p>
   <p class="fine">Made from a CT scan with ribprint, free and open source. For understanding and
@@ -227,6 +233,7 @@ __VIEWER_CORE__
   const MODEL = JSON.parse(document.getElementById("model").textContent);
   document.getElementById("title").textContent = MODEL.title;
   document.title = MODEL.title;
+  document.getElementById("repairs").textContent = MODEL.repairNote;
   if (MODEL.note) document.getElementById("note").textContent = MODEL.note;
   const msg = document.getElementById("msg"), panel = document.getElementById("panel");
   document.getElementById("toggle").onclick = () => panel.classList.toggle("closed");
@@ -240,7 +247,7 @@ __VIEWER_CORE__
   };
   showTheme();
   try {
-    const viewer = RibViewer.create(document.getElementById("view"));
+    const viewer = RibViewer.create(document.getElementById("view"), { orientation: document.getElementById("orientation") });
     const parts = await viewer.setParts(MODEL.parts);
     const box = document.getElementById("parts"), dl = document.getElementById("dl");
     for (const p of parts) {
@@ -253,7 +260,7 @@ __VIEWER_CORE__
       const b = document.createElement("button");
       b.textContent = p.label + " (.stl)";
       b.title = p.printNote ? "Suggested color: " + p.printNote : "";
-      b.onclick = () => RibViewer.download(RibViewer.stlBlob([p]), p.name + ".stl");
+      b.onclick = () => RibViewer.download(RibViewer.stlBlob([p], MODEL.bridges), "preview_" + p.name + ".stl");
       dl.append(b);
     }
     if (MODEL.single) {
@@ -262,7 +269,7 @@ __VIEWER_CORE__
         all.disabled = true; all.textContent = "Making the STL…";
         try {
           const mesh = await RibViewer.unpack(MODEL.single);
-          RibViewer.download(RibViewer.stlBlob([{mesh}]), "all_parts.stl");
+          RibViewer.download(RibViewer.stlBlob([{mesh}], MODEL.bridges), "preview_all_parts.stl");
           all.textContent = "One color (.stl)";
         } catch (err) { all.textContent = "STL failed. Try again"; console.error(err); }
         finally { all.disabled = false; }
@@ -276,7 +283,7 @@ __VIEWER_CORE__
     mf.onclick = async () => {
       const was = mf.textContent; mf.disabled = true; mf.textContent = "Making the 3MF…";
       let after = was;
-      try { RibViewer.download(await RibViewer.threemfBlob(parts, MODEL.title), "print_model.3mf"); }
+      try { RibViewer.download(await RibViewer.threemfBlob(parts, MODEL.title, MODEL.repairNote), "preview_model.3mf"); }
       catch (err) { console.error(err); after = "Couldn't make the 3MF: " + (err.message || err); }
       mf.disabled = false; mf.textContent = after;
       if (after !== was) setTimeout(() => { mf.textContent = was; }, 6000);

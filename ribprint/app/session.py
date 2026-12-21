@@ -38,7 +38,8 @@ THREEMF_NAME = "print_model.3mf"   # one file, bone / cartilage / calcium / meta
 MODELS = {"fixed": "with the automatic fixes", "found": "as found, before the automatic fixes"}
 # the kinds of automatic fix that can each be turned down (see set_fix_keep), as named in seg.FIX_NAMES
 FIX_WORDS = {"filled": "filled bone insides and pinholes", "bridged": "bone joined across gaps",
-             "joined": "cartilage joined across gaps", "sealed": "sealed rib ends"}
+             "joined": "cartilage joined across gaps", "sealed": "sealed rib ends",
+             "wall": "thin bone walls", "pad": "fitted disc pads", "marrow": "vertebral marrow"}
 TURNED_DOWN_NOTE = ("Some automatic fixes were turned down by hand ({}). Hollow bones, open rib ends and gaps they "
                     "would have closed can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
 AS_FOUND_NOTE = ("This model is as found, before the automatic fixes. Hollow bones, open rib ends and gaps in it "
@@ -157,9 +158,11 @@ class Session:
                 self.job["error"] = f"{type(e).__name__}: {e}"
                 self.job["log"].append(traceback.format_exc())
             finally:
-                self.job["busy"] = False
-                self.job["done_at"] = time.time()
-        threading.Thread(target=work, daemon=True).start()
+                with self.lock:
+                    self.job["done_at"] = time.time()
+                    self.job["busy"] = False
+        # A normal interpreter exit must let file writers finish.
+        threading.Thread(target=work, daemon=can_stop).start()
 
     def usual_seconds(self, task):
         """[shortest, longest] seconds the step usually takes on this scan, or None
@@ -401,6 +404,8 @@ class Session:
                 "spine_notes": [n["text"] for n in m.get("spine_notes", [])],
                 # how much each automatic fix added (ml), whichever model is chosen
                 "fixes_ml": seg.fixes_ml(fixes, scan.spacing),
+                "bone_bridge_over_cartilage_voxels": int(np.count_nonzero(
+                    fixes == (seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE))),
                 "loose_cartilage": m["loose_cartilage"][:20],
                 "left_out": m["left_out"],
                 "warnings": m["warnings"],
@@ -440,18 +445,15 @@ class Session:
         auto_fixed itself), never one changed in place, so a reader never sees half a change."""
         if self.fixes is None:
             return self.auto_fixed
-        if self.model == "found":
-            lab = self.auto_fixed.copy()
-            lab[(self.fixes & seg.FIX_KIND) != 0] = 0
-            lab[(self.fixes & seg.FIX_WAS_CARTILAGE) != 0] = 2
-            return lab
         off = self._fixes_off()
         if off.size == 0:
             return self.auto_fixed
         lab = self.auto_fixed.copy()
         flat = lab.reshape(-1)
+        flags = self.fixes.reshape(-1)[off]
         flat[off] = 0
-        flat[off[(self.fixes.reshape(-1)[off] & seg.FIX_WAS_CARTILAGE) != 0]] = 2
+        for flag, label in ((seg.FIX_WAS_BONE, 1), (seg.FIX_WAS_CARTILAGE, 2), (seg.FIX_WAS_DISC, 3)):
+            flat[off[(flags & flag) != 0]] = label
         return lab
 
     def fix_pieces(self):
@@ -656,6 +658,31 @@ class Session:
             return {"changed": True, "parts": parts}
 
     # ---------- slices ----------
+    def inspect_voxel(self, z, y, x):
+        """Read the original value and labels at the crosshairs without editing.
+        Enclosure is tested on the selected automatic bone mask before paint."""
+        with self.lock:
+            if self.job["busy"] or self.auto is None:
+                raise Busy("Wait for the search to finish")
+            pos = (z, y, x)
+            if any(i < 0 or i >= n for i, n in zip(pos, self.auto.shape)):
+                raise ValueError("Choose a point inside the scan")
+            value = float(self.scan.hu[pos])
+            edit = int(self.edits[pos])
+            code = int(self.fixes[pos]) & seg.FIX_KIND if self.fixes is not None else 0
+            result = {"value": round(value, 1) if np.isfinite(value) else None,
+                      "unit": "HU" if self.scan.modality == "CT" else "intensity",
+                      "automatic": NAMES[int(self.auto[pos])],
+                      "edit": NAMES[edit] if edit != NO_EDIT else None,
+                      "fix": FIX_WORDS[seg.FIX_NAMES[code]] if code else None,
+                      "enclosed": []}
+            if self.auto[pos] == 0:
+                for axis, i in enumerate(pos):
+                    plane = np.take(self.auto, i, axis=axis) == 1
+                    if ndi.binary_fill_holes(plane)[pos[:axis] + pos[axis + 1:]]:
+                        result["enclosed"].append(VIEW_NAMES["zyx"[axis]])
+            return result
+
     def slice_bytes(self, axis: str, i: int, window: str = "soft", fixes: bool = False) -> bytes:
         """Header: uint16 width, uint16 height, float32 mm per row, float32 mm per
         column, then gray pixels, then label pixels (one byte each).
@@ -1248,7 +1275,8 @@ class Session:
                 pass
             self.progress(0.8, "Saving the print files")
             down = self.turned_down()
-            report = {"made_with": "ribprint desktop app", "processing": self.compute.copy(), "scale": float(scale),
+            repair_info = seg.export_fixes(self.fixes, kept, self.auto, self.edits, NO_EDIT, self.model == "found")
+            report = {**repair_info, "made_with": "ribprint desktop app", "processing": self.compute.copy(), "scale": float(scale),
                       "model": MODELS[self.model],
                       **({"model_note": AS_FOUND_NOTE + " The joins listed in cartilage_joins and bone_joins "
                           "are in the model with the fixes only: in this one they are open gaps."}
@@ -1270,7 +1298,8 @@ class Session:
             if threemf.usable(placed):
                 self.progress(0.85, "Saving the 3MF file (separate colored parts)")
                 report["print_3mf"] = {"file": THREEMF_NAME,
-                                       "parts": threemf.save_3mf(placed, os.path.join(out_dir, THREEMF_NAME), title)}
+                                       "parts": threemf.save_3mf(placed, os.path.join(out_dir, THREEMF_NAME),
+                                                                          title, note=report["repair_note"])}
                 self.log(f"Saved {THREEMF_NAME} ({', '.join(report['print_3mf']['parts'])} as separate parts "
                          "for your slicer)")
             note = viewer.colors_note(self.extra.get('discs', 0), self.extra.get('calcium_spots', 0),
@@ -1297,7 +1326,8 @@ class Session:
             elif down:
                 note = TURNED_DOWN_NOTE.format(", ".join(down)) + " " + note
                 self.log("Warning: " + TURNED_DOWN_NOTE.format(", ".join(down)))
-            viewer.build_viewer(placed, os.path.join(out_dir, "viewer.html"), title=title, note=note, single=single)
+            viewer.build_viewer(placed, os.path.join(out_dir, "viewer.html"), title=title, note=note,
+                                single=single, repair_info=repair_info)
             with open(os.path.join(out_dir, "report.json"), "w") as f:
                 json.dump(report, f, indent=2, default=float)
             self.last_report = report
@@ -1339,7 +1369,8 @@ class Session:
                                  + _skipped_words(summary))
             msg = f"Wrote {n} scan slices without patient details to {out_dir}. " + _skipped_words(summary)
             self.log(msg)
-            self.job["result"] = {"folder": out_dir, "copied": n, "message": msg.strip()}
+            self.job["result"] = {"folder": out_dir, "copied": n, "message": msg.strip(),
+                                  "skipped": _skipped_words(summary)}
         self._run("making an anonymous copy", work)
 
 
@@ -1372,6 +1403,7 @@ def _ml(mask, spacing):
 _SKIP_WORDS = {
     "screenshot": "picture(s) of a screen or with text burned into the image (these can show the patient's name)",
     "index": "the CD's index file (it lists the patient's name)",
+    "uncleanable": "file(s) that could not be cleaned safely",
     "no_image": "report(s) and other files without an image",
 }
 

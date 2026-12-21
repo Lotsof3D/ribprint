@@ -23,7 +23,8 @@ async function api(path, body) {
 const COLORS = { 1: [79, 163, 255], 2: [242, 201, 76], 3: [242, 153, 74], 4: [224, 49, 49], 5: [236, 72, 153],
   // what the automatic fixes added, when "show automatic fixes" is checked (10 + the fix's code):
   // filled insides of bones, bone joined across a gap, cartilage joined across a gap, sealed rib ends
-  11: [168, 85, 247], 12: [34, 197, 94], 13: [34, 197, 94], 14: [0, 229, 192] };
+  11: [168, 85, 247], 12: [34, 197, 94], 13: [34, 197, 94], 14: [0, 229, 192],
+  15: [244, 114, 182], 16: [255, 176, 32], 17: [167, 139, 250] };
 const MARK_NAMES = ["joins", "gaps", "bone_joins", "bone_gaps"];
 // found on the skin, never part of the model: metal (purple) and possible markers that aren't metal (teal)
 const SKIN_NAMES = ["skin_metal", "skin_markers"];   // balls in the 3D preview, never printed
@@ -48,8 +49,9 @@ function fixWords() {
   const f = st.info && st.info.extra && st.info.extra.fixes_ml;
   if (!f) return "";
   const parts = [[f.filled, "filling bones"], [f.sealed, "sealing rib ends"], [f.bridged, "joining bone across gaps"],
-    [f.joined, "joining cartilage across gaps"]].filter(([v]) => v >= 0.05);
-  if (!parts.length) return "The automatic fixes added nothing to this model.";
+    [f.joined, "joining cartilage across gaps"], [f.wall, "tracing thin walls"],
+    [f.pad, "fitting disc pads"], [f.marrow, "reclassifying discs as marrow"]].filter(([v]) => v > 0);
+  if (!parts.length) return "Check the fix sliders for changes smaller than 0.01 ml.";
   const total = parts.reduce((a, [v]) => a + v, 0);
   return `The automatic fixes added ${fmtMl(total)}: ${parts.map(([v, w]) => fmtMl(v) + " " + w).join(", ")}. ` +
     "Check “show automatic fixes” under the slices to see where.";
@@ -91,8 +93,11 @@ function enable() {
   updatePrintSize();
   for (const id of ["#btnOpen", "#btnOpenFile", "#btnGo", "#series"]) $(id).disabled = !idle;
   $("#processing").disabled = !idle;
+  for (const r of $$("#advanced input, #resetAdvanced, #c_join, #c_markers")) r.disabled = !idle;
   $("#btnFind").disabled = !open || !idle;
   $("#btnAnon").disabled = !open || !idle;
+  $("#btnInspect").disabled = !lab || !idle;
+  if (!idle || !lab) clearProbe();
   for (const id of ["#btnPreview", "#btnExport", "#btnUndo", "#btnClear", "#btnSpecks"]) $(id).disabled = !lab || !idle;
   // say why a button is gray, and what to press next
   const why = !open ? "Open a scan first" : !lab ? "Turns on once step 1 has found bone and cartilage" : "";
@@ -386,7 +391,9 @@ async function afterJob(s) {
     st.summary = `Found ${x.discs ?? 0} spinal discs, ${x.calcium_spots ?? 0} possible calcium spot(s)${metalText}, and repaired ${gaps} gaps.` + skinText + markerText + marks +
       spineNote + (gone.length ? ` Left out ${gone.join(" and ")}.` : "") + (x.chest_only ? " Kept the chest height." : "");
     setLog(st.summary + " Check the slices and touch up anything that's off.");
-    showNotice(x.warnings || []);
+    const warnings = [...(x.warnings || [])];
+    if (joins) warnings.push("Artificial cartilage bridges may hide a real separation. Check the blue 3D marks against the slices.");
+    showNotice(warnings);
   } else if (s.task === "building the 3D preview") {
     const r = await api("preview");
     // not current: the model changed while this was built (say the height sliders moved), so it is
@@ -396,11 +403,12 @@ async function afterJob(s) {
     setLog((st.summary ? st.summary + " " : "") + (!r.current && rebuild3d
       ? "Updating the 3D model to match the fix sliders…"
       : r.current
-      ? "The 3D model is ready. Check it and the slices, touch up anything that's off, then export the print files."
+      ? "Preview built. Check thin walls and gaps on the original slices before printing."
       : "The model changed while the 3D preview was being built, so it doesn't show your latest changes. Press “Update 3D preview” again."));
     st.summary = "";
   } else if (s.task === "making an anonymous copy") {
     setLog(s.result && s.result.message ? s.result.message : "Made the copy without patient details.");
+    if (s.result && s.result.skipped) showNotice([s.result.skipped]);
   } else if (s.task === "exporting") {
     const res = s.result || {};
     // the size of what was saved, only if the model is still the one saved (no edit or height
@@ -502,6 +510,14 @@ async function openFolder(folder, singleFile = false) {
 }
 // Opening a scan also finds bone and cartilage and builds the 3D model, one after another.
 async function openSeries(folder, uid) {
+  clearProbe();
+  st.info = null;
+  for (const v of views) {
+    v.asked = (v.asked || 0) + 1;
+    v.img = v.meta = v.fit = null;
+    v.title.textContent = "";
+    drawView(v);
+  }
   st.hasLabels = false; st.stale3d = false; st.summary = ""; showNotice([]);
   if (viewer3d && had3d) await viewer3d.setParts([], false);
   had3d = false; setPage("scan"); st.goView = true;
@@ -641,9 +657,37 @@ function drawView(v) {
     ctx.strokeStyle = st.tool === "erase" ? "#fff" : `rgb(${COLORS[st.label].join(",")})`; ctx.lineWidth = 1.5 * dpr;
     ctx.beginPath(); ctx.ellipse(v.cursor[0], v.cursor[1], rmm * s, rmm * s, 0, 0, 7); ctx.stroke();
   }
+  // LPS columns increase toward the patient's left. Sagittal views have no L/R axis.
+  if (v.axis !== "x") {
+    ctx.save();
+    ctx.font = `bold ${15 * dpr}px system-ui`; ctx.textBaseline = "middle"; ctx.textAlign = "center";
+    ctx.strokeStyle = "#000"; ctx.lineWidth = 3 * dpr; ctx.fillStyle = "#fff";
+    for (const [letter, x] of [["R", 13 * dpr], ["L", W - 13 * dpr]]) {
+      ctx.strokeText(letter, x, H / 2); ctx.fillText(letter, x, H / 2);
+    }
+    ctx.restore();
+  }
   v.title.textContent = `slice ${sliceIndex(v) + 1} of ${axisLen(v)}`;
 }
-function refreshAll() { for (const v of views) loadSlice(v).catch(e => setLog(e.message, true)); }
+let probeVersion = 0;
+function clearProbe() { probeVersion++; $("#voxelInfo").hidden = true; }
+$("#btnInspect").onclick = async () => {
+  const version = ++probeVersion, box = $("#voxelInfo");
+  try {
+    const p = await api("inspect", st.pos);
+    if (version !== probeVersion) return;
+    const value = p.value == null ? "Value unavailable" : `${p.value} ${p.unit}`;
+    let text = `Original scan ${value}. Before hand edits the selected model shows ${p.automatic}.`;
+    if (p.edit) text += ` Hand edit shows ${p.edit}.`;
+    if (p.fix) text += ` Fix recorded here — ${p.fix}.`;
+    if (p.automatic === "nothing") text += p.enclosed.length
+      ? ` Bone surrounds this point in the ${p.enclosed.join(" and ")} view. The filling rules also check size and brightness.`
+      : " The blue bone outline is open in all three slice views here. A continuous rim in 3D can still have a hole.";
+    box.textContent = text + " Check adjacent slices with colors off.";
+    box.hidden = false;
+  } catch (err) { setLog(err.message, true); }
+};
+function refreshAll() { clearProbe(); for (const v of views) loadSlice(v).catch(e => setLog(e.message, true)); }
 function redrawAll() { for (const v of views) drawView(v); }
 function toImage(v, e) {
   const r = v.canvas.getBoundingClientRect(), f = v.fit;
@@ -651,6 +695,7 @@ function toImage(v, e) {
   return { col: (px - f.ox) / f.cx - 0.5, row: (py - f.oy) / f.cy - 0.5, px, py };
 }
 function lookAt(v, col, row) {
+  clearProbe();
   const nz = st.info.shape[0], c = Math.round(col), r = Math.round(row);
   const clamp = (a, n) => Math.max(0, Math.min(n - 1, a));
   const [NZ, NY, NX] = st.info.shape;
@@ -664,6 +709,7 @@ for (const v of views) {
   cv.addEventListener("wheel", e => {
     if (!st.info) return; e.preventDefault();
     holdSweep();
+    clearProbe();
     const step = (e.deltaY > 0 ? -1 : 1) * (e.shiftKey ? 5 : 1);
     st.pos[v.axis] = Math.max(0, Math.min(axisLen(v) - 1, st.pos[v.axis] + step));
     loadSlice(v); for (const o of views) if (o !== v) drawView(o);
@@ -737,7 +783,7 @@ function afterDelete(r) {
 }
 async function show3d(r, keepCamera, gen = sizeGen) {
   if (!viewer3d) {
-    viewer3d = RibViewer.create($("#c3d"), { background: [0, 0, 0] });
+    viewer3d = RibViewer.create($("#c3d"), { orientation: $("#orientation"), background: [0, 0, 0] });
     viewer3d.onClick = click3d;
     let hoverQueued = null;
     $("#c3d").addEventListener("pointermove", e => {
@@ -967,6 +1013,19 @@ api("settings").then(s => {
 
 // ---------- controls ----------
 const sliderText = [["#s_bone", "#v_bone"], ["#s_cart", "#v_cart"], ["#s_calc", "#v_calc"], ["#s_brush", "#v_brush"], ["#s_depth", "#v_depth"], ["#s_scale", "#v_scale"]];
+const advanced = $$("#advanced input[type=range]");
+function advancedWarning() {
+  $("#advancedWarning").hidden = !$("#c_join").checked && !$("#c_detail").checked && !advanced.some(r => r.value !== r.defaultValue);
+}
+for (const r of advanced) {
+  sliderText.push(["#" + r.id, "#v_" + r.name]);
+  r.addEventListener("input", advancedWarning);
+}
+$("#c_detail").addEventListener("change", advancedWarning);
+$("#c_join").addEventListener("change", advancedWarning);
+$("#resetAdvanced").onclick = () => {
+  for (const r of advanced) { r.value = r.defaultValue; r.dispatchEvent(new Event("input")); }
+};
 for (const [s, t] of sliderText) { const f = () => $(t).textContent = $(s).value; $(s).addEventListener("input", f); f(); }
 $$("#tools button").forEach(b => b.onclick = () => pickTool(b.dataset.tool));
 $$("#labels button").forEach(b => b.onclick = () => { $$("#labels button").forEach(x => x.classList.remove("on")); b.classList.add("on"); st.label = parseInt(b.dataset.label); });
@@ -1003,7 +1062,8 @@ for (const radio of $$("input[name=model]")) radio.onchange = async () => {
 // out first. The same search: the slices change at once, and the 3D model is rebuilt by itself
 // (shown as out of date until then, never as the model).
 const FIX_ROWS = [["filled", "Filled bone insides and pinholes", 11], ["sealed", "Sealed rib ends", 14],
-  ["bridged", "Bone joined across gaps", 12], ["joined", "Cartilage joined across gaps", 13]];
+  ["bridged", "Bone joined across gaps", 12], ["joined", "Cartilage joined across gaps", 13],
+  ["wall", "Thin bone walls", 15], ["pad", "Fitted disc pads", 16], ["marrow", "Discs reclassified as marrow", 17]];
 let fixSend = null, fixInFlight = false, rebuild3d = false, rebuildTimer = 0;
 function fixText(k, n) {
   const ml = k.ml.slice(0, n).reduce((a, v) => a + v, 0);
@@ -1028,7 +1088,8 @@ function buildFixRows() {
     const show = () => { v.textContent = fixText(k, +r.value); lab.classList.toggle("down", +r.value < k.total); };
     r.addEventListener("input", () => { show(); queueFix(); });
     show();
-    lab.append(sw, document.createTextNode(title), v, r);
+    const overlap = name === "bridged" && st.info.extra.bone_bridge_over_cartilage_voxels;
+    lab.append(sw, document.createTextNode(title + (overlap ? ` (overlap with cartilage in ${overlap} voxels before adjustments)` : "")), v, r);
     box.append(lab);
   }
 }
@@ -1065,6 +1126,8 @@ function plan3d() {
 $("#btnFixAuto").onclick = () => { if (!fixInFlight) sendFix(true); };
 $("#window").onchange = refreshAll;
 const findSettings = () => ({ settings: {
+  ...Object.fromEntries(advanced.map(r => [r.name, +r.value])), find_markers: $("#c_markers").checked,
+  detail_cartilage: $("#c_detail").checked,
   processing: $("#processing").value,
   bone_hu: +$("#s_bone").value, cart_lo_hu: +$("#s_cart").value,
   calc_hu: +$("#s_calc").value, calc_peak_hu: +$("#s_calc").value + 100,
@@ -1217,6 +1280,13 @@ api("settings").then(s => {
     showCompute(s);
     if (s.has_scan) {
       st.hasLabels = s.has_labels; await loadInfo(true);
+      if (st.hasLabels && st.info.settings) {
+        const settings = st.info.settings;
+        $("#c_join").checked = !!settings.join_cart_gaps;
+        $("#c_detail").checked = !!settings.detail_cartilage;
+        $("#c_markers").checked = !!settings.find_markers;
+        for (const r of advanced) { r.value = settings[r.name]; r.dispatchEvent(new Event("input")); }
+      }
       setLog(s.has_labels ? "Scan open. Touch up, then preview or export." : "Scan open. Press “Find bone and cartilage”.");
     }
     const r = await api("preview");

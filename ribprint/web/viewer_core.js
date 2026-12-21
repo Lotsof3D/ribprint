@@ -39,10 +39,11 @@ const RibViewer = (() => {
     return { pos, nrm, idx, nf, lo, hi };
   }
 
-  function stlBlob(list) {
+  function stlBlob(list, bridges = []) {
     let total = 0; for (const p of list) total += p.mesh.nf;
     const buf = new ArrayBuffer(84 + 50 * total), dv = new DataView(buf);
-    const head = "ribprint model - units: millimeters";
+    const head = bridges.length ? "Preview mm. Artificial " + bridges.join("/") + " bridges may hide gaps."
+      : "ribprint preview - reduced detail - units: millimeters";
     for (let i = 0; i < head.length; i++) dv.setUint8(i, head.charCodeAt(i));
     dv.setUint32(80, total, true);
     let o = 84;
@@ -124,7 +125,7 @@ const RibViewer = (() => {
     }
     return { verts, tris };
   }
-  async function threemfBlob(list, title) {
+  async function threemfBlob(list, title, repairNote = "") {
     const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     const num = v => (v + 0).toFixed(4);
     const live = list.filter(p => p.mesh && p.mesh.nf > 0);
@@ -140,7 +141,7 @@ const RibViewer = (() => {
       'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" ' +
       'xmlns:cura="http://software.ultimaker.com/xml/cura/3mf/2015/10">\n' +
       ` <metadata name="Title">${esc(title)}</metadata>\n <metadata name="Application">ribprint viewer</metadata>\n` +
-      ` <metadata name="Description">${esc("Suggested filaments: " + tip)}</metadata>\n <resources>\n  <basematerials id="1">\n`);
+      ` <metadata name="Description">${esc("Reduced detail preview. " + repairNote + " Suggested filaments: " + tip)}</metadata>\n <resources>\n  <basematerials id="1">\n`);
     for (const p of live) x.push(`   <base name="${esc(p.label)}" displaycolor="${p.color}FF"/>\n`);
     x.push("  </basematerials>\n");
     live.forEach((p, i) => {
@@ -284,6 +285,37 @@ void main(){
     function setHidden(ids) { hidden = new Set(ids); refreshPieces(); }
     function highlight(id) { id = id || 0; if (lit === -1 && !id) return;   // a lasso mark stays until cleared
       if (id !== lit) { lit = id; refreshPieces(); } }
+    // Reject blocks of adjacent faces before the triangle tests. Keep the
+    // original order, including ties and per-face IDs after hiding a piece.
+    const blockSize = 256;
+    function faceBoxes({ pos, idx, nf }) {
+      const boxes = [];
+      for (let start = 0; start < nf; start += blockSize) {
+        const end = Math.min(start + blockSize, nf);
+        const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+        for (let i = 3 * start; i < 3 * end; i++) {
+          for (let k = 0; k < 3; k++) {
+            const v = pos[3 * idx[i] + k];
+            lo[k] = Math.min(lo[k], v); hi[k] = Math.max(hi[k], v);
+          }
+        }
+        boxes.push({ start, end, lo, hi });
+      }
+      return boxes;
+    }
+    function intersects({ lo, hi }, e, d, far) {
+      let near = 0;
+      for (let i = 0; i < 3; i++) {
+        if (!d[i]) {
+          if (e[i] < lo[i] || e[i] > hi[i]) return false;
+          continue;
+        }
+        const a = (lo[i] - e[i]) / d[i], b = (hi[i] - e[i]) / d[i];
+        near = Math.max(near, Math.min(a, b)); far = Math.min(far, Math.max(a, b));
+        if (near > far) return false;
+      }
+      return true;
+    }
     // which piece is under a point of the canvas (client pixels): the nearest triangle a ray from the eye hits
     function pick(clientX, clientY) {
       const r = canvas.getBoundingClientRect();
@@ -297,21 +329,25 @@ void main(){
       let best = Infinity, hit = null;
       for (const p of parts) {
         if (!p.visible || !p.ids) continue;
-        const { pos, idx, nf } = p.mesh, ids = p.ids;
-        for (let t = 0; t < nf; t++) {
-          if (hidden.size && hidden.has(ids[t])) continue;
-          const a = idx[3 * t] * 3, b = idx[3 * t + 1] * 3, q = idx[3 * t + 2] * 3;
-          const e1x = pos[b] - pos[a], e1y = pos[b + 1] - pos[a + 1], e1z = pos[b + 2] - pos[a + 2];
-          const e2x = pos[q] - pos[a], e2y = pos[q + 1] - pos[a + 1], e2z = pos[q + 2] - pos[a + 2];
-          const px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
-          const det = e1x * px + e1y * py + e1z * pz;
-          if (det > -1e-9 && det < 1e-9) continue;
-          const inv = 1 / det, tx = e[0] - pos[a], ty = e[1] - pos[a + 1], tz = e[2] - pos[a + 2];
-          const uu = (tx * px + ty * py + tz * pz) * inv; if (uu < 0 || uu > 1) continue;
-          const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
-          const vv = (d[0] * qx + d[1] * qy + d[2] * qz) * inv; if (vv < 0 || uu + vv > 1) continue;
-          const dist = (e2x * qx + e2y * qy + e2z * qz) * inv;
-          if (dist > 0 && dist < best) { best = dist; hit = { part: p.name, id: ids[t] }; }
+        const { pos, idx } = p.mesh, ids = p.ids;
+        if (!p.boxes) p.boxes = faceBoxes(p.mesh);
+        for (const box of p.boxes) {
+          if (!intersects(box, e, d, best)) continue;
+          for (let t = box.start; t < box.end; t++) {
+            if (hidden.size && hidden.has(ids[t])) continue;
+            const a = idx[3 * t] * 3, b = idx[3 * t + 1] * 3, q = idx[3 * t + 2] * 3;
+            const e1x = pos[b] - pos[a], e1y = pos[b + 1] - pos[a + 1], e1z = pos[b + 2] - pos[a + 2];
+            const e2x = pos[q] - pos[a], e2y = pos[q + 1] - pos[a + 1], e2z = pos[q + 2] - pos[a + 2];
+            const px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
+            const det = e1x * px + e1y * py + e1z * pz;
+            if (det > -1e-9 && det < 1e-9) continue;
+            const inv = 1 / det, tx = e[0] - pos[a], ty = e[1] - pos[a + 1], tz = e[2] - pos[a + 2];
+            const uu = (tx * px + ty * py + tz * pz) * inv; if (uu < 0 || uu > 1) continue;
+            const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+            const vv = (d[0] * qx + d[1] * qy + d[2] * qz) * inv; if (vv < 0 || uu + vv > 1) continue;
+            const dist = (e2x * qx + e2y * qy + e2z * qz) * inv;
+            if (dist > 0 && dist < best) { best = dist; hit = { part: p.name, id: ids[t] }; }
+          }
         }
       }
       if (hit) hit.xyz = e.map((origin, i) => origin + best * d[i]);
@@ -329,8 +365,15 @@ void main(){
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
       gl.viewport(0, 0, w, h);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      if (!parts.length) return;
+      if (!parts.length) { if (opts.orientation) opts.orientation.textContent = ""; return; }
       const view = lookAt(eye(), cam.target, [0, 0, 1]);
+      if (opts.orientation) {
+        // First column is the patient's +X (left) axis in camera coordinates.
+        const [x, y, z] = view;
+        opts.orientation.textContent = Math.abs(z) > 0.94 ? (z > 0 ? "L near · R far" : "R near · L far")
+          : Math.abs(y) > Math.abs(x) ? (y > 0 ? "L ↑  R ↓" : "R ↑  L ↓")
+          : x > 0 ? "R ←  → L" : "L ←  → R";
+      }
       const proj = persp(0.7, w / h, cam.radius * 0.05, cam.dist + cam.radius * 4);
       gl.useProgram(prog);
       gl.uniformMatrix4fv(loc.uMVP, false, mul(proj, view));

@@ -196,10 +196,29 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8") + "\nthis.RibViewer = R
   const model = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
   const parts = [];
   for (const p of model.parts) parts.push({ ...p, mesh: await ctx.RibViewer.unpack(p.data) });
-  const blob = await ctx.RibViewer.threemfBlob(parts, model.title);
+  const blob = await ctx.RibViewer.threemfBlob(parts, model.title, model.repairNote);
   fs.writeFileSync(process.argv[4], Buffer.from(await blob.arrayBuffer()));
   const one = await ctx.RibViewer.unpack(model.single);
-  const stl = ctx.RibViewer.stlBlob([{mesh: one}]);
+  // Run the real camera, box culling and triangle math. Only WebGL calls are stubs.
+  const assert = require("node:assert/strict");
+  ctx.window = { addEventListener() {}, devicePixelRatio: 1 };
+  ctx.requestAnimationFrame = fn => fn();
+  const gl = new Proxy({}, {get: () => () => true});
+  const canvas = { getContext: () => gl, addEventListener() {}, clientWidth: 400, clientHeight: 400,
+    getBoundingClientRect: () => ({left:0, top:0, width:400, height:400}) };
+  const orientation = {};
+  const view = ctx.RibViewer.create(canvas, {orientation});
+  const [box] = await view.setParts([{data:model.single, name:"box", color:"#FFFFFF", opacity:1}]);
+  box.ids = new Uint32Array(box.mesh.nf).fill(7);
+  for (const face of ["front", "back", "left", "right", "top"]) {
+    view.setView(face);
+    assert.equal(view.pick(200, 200).id, 7);
+    assert.equal(view.pick(0, 0), null);
+    assert.equal(orientation.textContent[0], ["back", "left"].includes(face) ? "L" : "R");
+  }
+  view.setHidden([7]);
+  assert.equal(view.pick(200, 200), null);
+  const stl = ctx.RibViewer.stlBlob([{mesh: one}], model.bridges);
   fs.writeFileSync(process.argv[4] + ".stl", Buffer.from(await stl.arrayBuffer()));
 })().catch(e => { console.error(e); process.exit(1); });
 """
@@ -218,7 +237,14 @@ def test_viewer_download():
         js, model, out = (os.path.join(tmp, n) for n in ("run.js", "model.json", "v.3mf"))
         open(js, "w").write(NODE_SCRIPT)
         html = os.path.join(tmp, "viewer.html")
-        viewer.build_viewer(placed, html, title="Viewer test", single=single)
+        repair = {"bridge_materials": ["cartilage"], "repair_note": "Artificial cartilage bridges may hide gaps."}
+        viewer.build_viewer(placed, html, title="Viewer test", single=single, repair_info=repair)
+        meshlib.save_stls(placed, single, tmp, {**repair, "parts": {}}, lambda _: None)
+        with open(os.path.join(tmp, "cartilage.stl"), "rb") as f:
+            assert b"Artificial cartilage bridges" in f.read(80)
+        threemf.save_3mf(placed, out, note=repair["repair_note"])
+        with zipfile.ZipFile(out) as z:
+            assert b"Artificial cartilage bridges" in z.read("3D/3dmodel.model")
         with open(html, encoding="utf-8") as f:
             payload = f.read().split('<script id="model" type="application/json">')[1].split("</script>")[0]
         with open(model, "w", encoding="utf-8") as f:
@@ -227,6 +253,10 @@ def test_viewer_download():
         r = subprocess.run([node, js, core, model, out], capture_output=True, text=True, timeout=120)
         assert r.returncode == 0, r.stderr
         got = read_3mf(out)
+        with zipfile.ZipFile(out) as z:
+            assert b"Artificial cartilage bridges" in z.read("3D/3dmodel.model")
+        with open(out + ".stl", "rb") as f:
+            assert b"Artificial cartilage bridges" in f.read(80)
         # the viewer's one-color download is the one-color surface, not the parts stacked
         downloaded = trimesh.load(out + ".stl")
         assert downloaded.is_volume and np.allclose(downloaded.extents, single.extents)

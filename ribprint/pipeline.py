@@ -80,6 +80,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
                         description=scan.description)
     del scan
     masks.pop("body", None)
+    repair_info = seg.export_fixes(masks["fixes"], z_range or (0, n))
     fixes_ml = seg.fixes_ml(masks.pop("fixes"), spacing)    # how much the automatic fixes added
 
     n_discs = int(ndi.label(masks["discs"], np.ones((3, 3, 3), bool))[1])   # a tilted thin disc steps from slice to slice
@@ -97,7 +98,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
 
     os.makedirs(out_dir, exist_ok=True)
     report = {
-        "method": "threshold", "scale": scale,
+        **repair_info, "method": "threshold", "scale": scale,
         "noise_hu": round(noise, 1),
         "spinal_discs_found": n_discs,
         # where one vertebra meets the next ("seen": "disc" found as a gap, or "line": a disc too
@@ -137,7 +138,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
     if threemf.usable(placed):
         report["print_3mf"] = {"file": "print_model.3mf",
                                "parts": threemf.save_3mf(placed, os.path.join(out_dir, "print_model.3mf"),
-                                                         viewer_title)}
+                                                         viewer_title, note=report["repair_note"])}
         log("Saved print_model.3mf with " + ", ".join(placed))
     if make_viewer and placed:
         from . import viewer
@@ -146,7 +147,8 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
             note += " On the spine, worth a look: " + " ".join(report["spine_notes"])
         note += meshlib.filled_viewer_note(filled)
         report["viewer_faces"] = viewer.build_viewer(placed, os.path.join(out_dir, "viewer.html"),
-                                                     title=viewer_title, note=note, single=single)
+                                                     title=viewer_title, note=note, single=single,
+                                                     repair_info=repair_info)
         log("Saved viewer.html: open it in any browser to turn the model around")
     if masks["loose_cartilage"]:
         log(f"{len(masks['loose_cartilage'])} cartilage piece(s) don't touch bone: worth a look "

@@ -82,8 +82,6 @@ jobs:
             os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    permissions:
-      contents: write     # to update the "latest-build" test release
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -177,42 +175,15 @@ jobs:
         shell: bash
         run: ls -l out
 
-      # Every build from main replaces the files on one "latest-build" test release, so
-      # there is always one fixed download page. Release files don't count against the
-      # Actions storage quota, which filled up with run artifacts in December 2026.
-      - name: Update the latest-build test release
-        if: github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -u
-          ver=$(python -c "import ribprint; print(ribprint.__version__)")
-          notes="Test build of ribprint $ver from commit ${GITHUB_SHA:0:7}. Replaced by every new build from main. Not a medical device."
-          for i in 1 2 3; do
-            if gh release view latest-build > /dev/null 2>&1; then break; fi
-            gh release create latest-build --prerelease --target "$GITHUB_SHA" \
-              --title "Latest test build" --notes "$notes" && break
-            sleep $((i * 10))
-          done
-          git push -f origin "$GITHUB_SHA:refs/tags/latest-build" || true
-          gh release edit latest-build --title "Latest test build ($ver)" --notes "$notes"
-          for i in 1 2 3; do
-            gh release upload latest-build out/* --clobber && exit 0
-            sleep $((i * 10))
-          done
-          exit 1
-      # Only a version tag needs this copy (the release job below picks it up). Everyday
-      # builds are already on the latest-build page, and copies fill the Actions storage.
       - uses: actions/upload-artifact@v6
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: ribprint-${{ matrix.name }}
           path: out/*
           if-no-files-found: error
           retention-days: 1
       - uses: actions/upload-artifact@v6
-        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref != 'refs/heads/main'
         with:
           name: ribprint-${{ matrix.name }}
           path: out/*
@@ -228,6 +199,46 @@ jobs:
             windowtest-${{ matrix.name }}.txt
           if-no-files-found: ignore
           retention-days: 5
+
+  latest-build:
+    name: Publish latest test build
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: ribprint-*
+          merge-multiple: true
+          path: out
+      - name: Update the latest-build test release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          files=(out/ribprint-windows.exe out/ribprint-mac.zip out/ribprint-linux.tar.gz)
+          for file in "${files[@]}"; do test -s "$file"; done
+          ver=$(python3 -c "import ribprint; print(ribprint.__version__)")
+          notes="Test build of ribprint $ver from commit ${GITHUB_SHA:0:7}. Replaced by every new build from main. Not a medical device."
+          for i in 1 2 3; do
+            if gh release view latest-build > /dev/null 2>&1; then break; fi
+            gh release create latest-build --prerelease --target "$GITHUB_SHA" \
+              --title "Latest test build" --notes "$notes" && break
+            sleep $((i * 10))
+          done
+          for i in 1 2 3; do
+            if gh release upload latest-build "${files[@]}" --clobber; then
+              git push -f origin "$GITHUB_SHA:refs/tags/latest-build"
+              gh release edit latest-build --title "Latest test build ($ver)" --notes "$notes"
+              exit 0
+            fi
+            sleep $((i * 10))
+          done
+          exit 1
 
   release:
     name: Publish release

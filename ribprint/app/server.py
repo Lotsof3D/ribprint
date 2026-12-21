@@ -88,11 +88,25 @@ def save_settings(new: dict) -> dict:
 class App:
     def __init__(self):
         self.session = Session()
+        self.quitting = threading.Event()
         self.token = secrets.token_urlsafe(24)
         self.preview_parts = None
         self.window = None          # pywebview window, when running as a desktop window
         self._update = None         # newer-version check, done at most once per run
         self._update_lock = threading.Lock()
+
+    def replace_preview(self, start_job, rebuilding=False):
+        """Invalidate geometry and its metadata together before the worker starts."""
+        session = self.session
+        with session.lock:
+            if session.job["busy"]:
+                raise Busy("Wait for the current step to finish")
+            self.preview_parts = None
+            session.preview_info = {}
+            session._screen = None
+            if not rebuilding:
+                session._kept_previews.clear()
+            start_job()
 
     def update_info(self) -> dict:
         """Is a newer ribprint out? Asks GitHub once per run, only if the user
@@ -235,7 +249,7 @@ def make_handler(app: App):
                 return self._send(200, (WEB / "app.html").read_bytes(), "text/html; charset=utf-8")
             if u.path.startswith("/web/"):
                 f = (WEB / u.path[5:]).resolve()
-                if WEB in f.parents and f.is_file():
+                if WEB.resolve() in f.parents and f.is_file():
                     ctype = TYPES.get(f.suffix.lower()) or mimetypes.guess_type(f.name)[0] or "application/octet-stream"
                     return self._send(200, f.read_bytes(), ctype)
                 return self._send(404, b"not found", "text/plain")
@@ -264,8 +278,12 @@ def make_handler(app: App):
                     # current: nothing has changed since it was built but click deletes it hides,
                     # so the page can show it as the model. Otherwise it shows it as out of date.
                     # hidden: bones deleted with a click on it since, which the page hides
-                    return self._json({"parts": app.preview_parts or [], **S.preview_info,
-                                       "current": S.preview_current(), "hidden": S.preview_hidden()})
+                    with S.lock:
+                        parts = app.preview_parts or []
+                        current = bool(parts) and S.preview_current()
+                        result = {"parts": parts, **(S.preview_info if parts else {}),
+                                  "current": current, "hidden": S.preview_hidden() if parts else []}
+                    return self._json(result)
                 if u.path == "/api/last_run":
                     return self._json({"unclean": bool(tlog.last_run_unclean())})
                 if u.path == "/api/report":
@@ -308,21 +326,21 @@ def make_handler(app: App):
                 if p == "/api/list_series":
                     return self._json({"series": S.list_series(data["folder"])})
                 if p == "/api/open":
-                    S.open(data["folder"], data.get("series_uid"))
-                    app.preview_parts = None   # never show the last scan's model with this one
+                    app.replace_preview(lambda: S.open(data["folder"], data.get("series_uid")))
                     return self._json({"ok": True})
                 if p == "/api/stop":
                     return self._json({"stopping": S.stop()})
                 if p == "/api/find":
-                    S.find_tissues(data.get("settings", {}))
-                    app.preview_parts = None   # the old model no longer matches what's found
+                    app.replace_preview(lambda: S.find_tissues(data.get("settings", {})))
                     return self._json({"ok": True})
                 if p == "/api/model":
-                    r = S.set_model(data["model"], shown=app.preview_parts)
-                    if r["changed"]:
-                        # that model's own 3D preview if it was kept and nothing has changed
-                        # since, else none: the page builds a new one
-                        app.preview_parts = r["parts"]
+                    with S.lock:
+                        r = S.set_model(data["model"], shown=app.preview_parts)
+                        if r["changed"]:
+                            app.preview_parts = r["parts"]
+                            if app.preview_parts is None:
+                                S.preview_info = {}
+                                S._screen = None
                     return self._json({"changed": r["changed"], "model": S.model, "kept": r["parts"] is not None})
                 if p == "/api/fix_keep":
                     # how many pieces of each kind of automatic fix to keep; {} = all, as set automatically.
@@ -330,6 +348,8 @@ def make_handler(app: App):
                     keep = data.get("keep") if isinstance(data, dict) else None
                     return self._json({"fix_sliders": S.set_fix_keep(keep if isinstance(keep, dict) else None),
                                        "model": S.model})
+                if p == "/api/inspect":
+                    return self._json(S.inspect_voxel(int(data["z"]), int(data["y"]), int(data["x"])))
                 if p == "/api/paint":
                     n = S.paint(data["axis"], data["i"], data["points"], data["radius_mm"],
                                 data["label"], data.get("depth", 1))
@@ -354,8 +374,10 @@ def make_handler(app: App):
                     S.set_range(data["lo"], data["hi"])
                     return self._json({"z_range": list(S.z_range)})
                 if p == "/api/preview":
-                    app.preview_parts = None
-                    S.preview(lambda parts: setattr(app, "preview_parts", parts))
+                    def display(parts):
+                        with S.lock:
+                            app.preview_parts = parts
+                    app.replace_preview(lambda: S.preview(display), rebuilding=True)
                     return self._json({"ok": True})
                 if p == "/api/export":
                     S.export(data["folder"], data.get("title") or "3D model from CT scan", data.get("scale", 1.0),
@@ -363,9 +385,11 @@ def make_handler(app: App):
                              skin_metal=data.get("skin_metal") is True)
                     return self._json({"ok": True})
                 if p == "/api/quit":
-                    tlog.closed_normally()
                     self._json({"ok": True})
-                    threading.Timer(0.3, lambda: os._exit(0)).start()
+                    S.stop()
+                    app.quitting.set()
+                    if app.window is not None:
+                        app.window.destroy()
                     return
                 if p == "/api/save_report":
                     return self._json({"file": tlog.save_report(data["folder"], str(data["text"]))})

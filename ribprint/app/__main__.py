@@ -136,7 +136,14 @@ def main():
     tlog.setup(console=True)
     app = App()
     httpd, url = start(app, a.port)
-    serve(app, httpd, url, a)       # an error here leaves the log saying the app didn't close normally
+    try:
+        serve(app, httpd, url, a)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        app.session.stop()
+        while app.session.job["busy"]:
+            time.sleep(0.05)
     tlog.closed_normally()
 
 
@@ -145,9 +152,9 @@ def serve(app, httpd, url, a):
         try:
             tlog.logger.info("Opening the app window (pywebview)")
             open_window(app, url)
-            httpd.shutdown()
             return
         except Exception as e:  # no window toolkit available: fall back to the browser
+            app.window = None
             tlog.logger.warning(f"App window not available, using the browser instead: {e}")
             print(f"(App window not available: {e}. Opening in your browser instead.)")
     tlog.logger.info("Running in the web browser")
@@ -156,10 +163,10 @@ def serve(app, httpd, url, a):
     if not a.no_open:
         open_browser(url)
     try:
-        while True:
-            time.sleep(3600)
+        while not app.quitting.wait(0.5):  # periodic wakeup for Ctrl+C on Windows
+            pass
     except KeyboardInterrupt:
-        httpd.shutdown()
+        pass
 
 
 if __name__ == "__main__":
