@@ -16,11 +16,15 @@ read as normal. A nerve block and physical therapy didn't help, and each time I 
 my doctor pointed to the radiology reports that said everything looked fine.
 
 Going back through my own scans with Claude's help, I saw what looked like a slipping rib.
-Then I found a slipping rib community on Reddit and learned that people were 3D printing
-models of their ribs from their CT scans. My CT was done that January. If I'd had a printed
-model from it then, something I could put in my doctor's hands, I think it could have saved
-me a year of pain. In the end it was my doctor's hands-on exam (the "hooking" test) that
-felt the rib move and got me sent to a thoracic surgeon.
+Then I found a slipping rib community on Reddit and learned that people were making 3D
+models of their ribs from their CT scans. Immediately, I thought about 3D printing mine.
+I found out how to turn a scan into a 3D file, but it took several steps: go here, convert
+the scan to NRRD, download this. I figured there needed to be an easier way.
+
+My CT was done that January. If I'd had a printed model from it then, something I could put
+in my doctor's hands, I think it could have saved me a year of pain. In the end it was my
+doctor's hands-on exam (the "hooking" test) that felt the rib move and got me sent to a
+thoracic surgeon.
 
 So I made ribprint, free for anyone, so you can turn your own CT scan into a model you can
 hold and take to your doctor. It doesn't diagnose anything. Only your doctor can do that.
