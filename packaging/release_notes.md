@@ -1,4 +1,14 @@
-### New in this version (since 0.3.28)
+### New in this version (since 0.3.29)
+
+**Fixed: small loose pieces could shrink to slivers.** Smoothing the surfaces took most of the size of small pieces that touch nothing else. A made-up 5 mm piece of loose cartilage kept only 15 to 32% of its volume; it now keeps 91 to 95%. A loose piece that smoothing would change by more than 15% keeps its unsmoothed shape, so it can look a little rougher than the rest of the model. If you are looking for a small detached cartilage tip, open the scan again in this version and make a new model.
+
+**New: ribprint says when very small loose pieces are left out.** Loose bone under 0.1 ml (a ball about 6 mm across) and loose cartilage under 0.03 ml (about 4 mm) are still not in the separate parts. The app, viewer.html and report.json now say how many were left out and how big the largest was. Most are specks, but one could be a small broken-off or detached tip, so check the slices.
+
+**New: a warning when a scan was made with the scanner tilted.** In some DICOM scans each slice sits a little to the side of the last. ribprint stacks the slices straight, so the model comes out slanted, and until now nothing said so. It now warns you when you open the scan, in viewer.html and in report.json. It can't straighten these scans yet: choose another series, or ask for one without tilt. If you made a model from a tilted scan with an older version, don't rely on its shapes, angles or gaps.
+
+As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
+
+### Earlier changes (0.3.29)
 
 **New: a warning when slices seem to be missing.** If a DICOM scan has missing, doubled or unevenly spaced slices, the model's height and shape can be wrong there. ribprint now says so when you open the scan, in viewer.html and in report.json. It can't notice slices missing at the very top or bottom of the scan, or a scan where exactly every other slice is missing.
 
