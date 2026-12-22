@@ -429,6 +429,34 @@ def test_joins_meet_flush(verbose=False):
     assert len(viewer.split_creases(ball).vertices) == len(ball.vertices)
 
 
+def test_small_loose_pieces_keep_their_size(verbose=False):
+    """A detached cartilage tip a few mm across must not shrink to a sliver when the surfaces
+    are smoothed, and a piece too small to keep must be said."""
+    for sp in ((1.0, 0.75, 0.75), (2.0, 0.75, 0.75)):
+        z, y, x = np.ogrid[0:60, 0:90, 0:90]
+        rib = np.zeros((60, 90, 90), bool)
+        rib[5:55, 10:30, 10:30] = True
+        for r in (2.6, 3.0, 4.0, 5.0):
+            tip = ((z - 30) * sp[0]) ** 2 + ((y - 60) * sp[1]) ** 2 + ((x - 60) * sp[2]) ** 2 <= r * r
+            mesh = meshlib.joined_meshes({"cartilage": rib | tip}, sp, 15, {"cartilage": 0.03})["cartilage"]
+            loose = min(mesh.split(only_watertight=False, repair=False), key=lambda p: p.volume)
+            got = loose.volume / (tip.sum() * float(np.prod(sp)))
+            if verbose:
+                print(f"loose tip {2 * r:.0f} mm, {sp[0]:.0f} mm slices: {got:.0%} of its size kept")
+            assert mesh.is_watertight and 0.8 < got < 1.2, (sp, r, got)
+            assert meshlib.shell_counts(mesh) == (2, 0) and not meshlib.left_out_note({"cartilage": mesh})
+        speck = rib.copy()
+        speck[30:32, 60:63, 60:63] = True                  # about 0.01 ml: under the limit
+        mesh = meshlib.joined_meshes({"cartilage": speck}, sp, 15, {"cartilage": 0.03})["cartilage"]
+        placed = meshlib.place_for_printing({"cartilage": mesh})
+        assert meshlib.left_out_pieces(placed["cartilage"])["count"] == 1
+        with tempfile.TemporaryDirectory() as tmp:
+            report = {"parts": {}}
+            meshlib.save_stls(placed, None, tmp, report, lambda m: None)
+        assert report["parts"]["cartilage"]["small_pieces_left_out"]["count"] == 1
+        assert any("detached tip" in w for w in report["print_warnings"]), report["print_warnings"]
+
+
 def test_slipping_rib_gaps(verbose=False):
     """Slipping rib: a rib-9 cartilage that has come apart (muscle in a ~6 mm gap) must
     stay apart, never be joined. Faint cartilage elsewhere is joined on request, and
@@ -936,6 +964,7 @@ if __name__ == "__main__":
     test_slipping_rib_gaps(verbose=True)
     test_contrast_blood_left_out(verbose=True)
     test_joins_meet_flush(verbose=True)
+    test_small_loose_pieces_keep_their_size(verbose=True)
     test_warnings_and_series_choice()
     test_shoulders_and_dye_left_out(verbose=True)
     test_thin_cartilage_and_hollow_rib_ends(verbose=True)

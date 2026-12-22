@@ -2054,6 +2054,36 @@ def test_missing_slices_are_said():
         assert any(line.startswith("Warning: About 7") for line in s.job["log"])
 
 
+def test_tilted_scan_is_said():
+    """Slices that shift sideways (a tilted scanner) make a slanted model: said when the scan
+    opens and in the search's warnings. A straight stack, also one seen at an angle, has none."""
+    import pydicom
+    from ribprint import scan_io
+    with tempfile.TemporaryDirectory() as tmp:
+        z = [2.0 * i for i in range(40)]
+        c, s = np.cos(0.3), np.sin(0.3)
+        for name, across, place, tilted in (
+                ("straight", [1, 0, 0, 0, 1, 0], lambda h: [5, 7, h], False),
+                ("oblique", [1, 0, 0, 0, c, s], lambda h: [0, -s * h, c * h], False),
+                ("tilted", [1, 0, 0, 0, c, s], lambda h: [0, 0, h], True),
+                ("shifted", [1, 0, 0, 0, 1, 0], lambda h: [0, h / 4, h], True)):
+            d = os.path.join(tmp, name)
+            _tiny_series(d, z, "1.2.3.5")
+            for i, h in enumerate(z):
+                f = os.path.join(d, f"{i:04d}.dcm")
+                ds = pydicom.dcmread(f)
+                ds.ImageOrientationPatient, ds.ImagePositionPatient = across, [float(v) for v in place(h)]
+                ds.save_as(f)
+            files = [os.path.join(d, f) for f in sorted(os.listdir(d))]
+            w = scan_io.slice_warnings(files)
+            assert any("slanted" in x for x in w) == tilted and len(w) == int(tilted), (name, w)
+        s = Session()
+        s.open(os.path.join(tmp, "shifted"))
+        wait(s)
+        assert "slanted" in s.info()["scan_warnings"][0]
+        assert any(line.startswith("Warning: This scan was made with the scanner tilted") for line in s.job["log"])
+
+
 def test_series_split_over_folders_is_whole():
     """One series in two folders, some slices in both: listed once and opened whole, in order."""
     import shutil
@@ -2176,6 +2206,7 @@ if __name__ == "__main__":
     t = time.time()
     test_scrub_paths_and_ids()
     test_missing_slices_are_said()
+    test_tilted_scan_is_said()
     test_series_split_over_folders_is_whole()
     test_anonymous_copy_blanks_all_patient_fields()
     test_failed_export_leaves_nothing_behind()

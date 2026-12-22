@@ -977,7 +977,8 @@ class Session:
                                             face_ids=face_ids)
             self._preview_hides = None       # this preview is built without the deleted bones
             info = {"gen": gen, "names": pc.names if pc else [],
-                    "ml": [round(float(v), 2) for v in pc.ml] if pc else [], "model": self.model}
+                    "ml": [round(float(v), 2) for v in pc.ml] if pc else [], "model": self.model,
+                    "left_out": meshlib.left_out_note(placed)}
             self._screen = self._screen_map(raw, placed, kept)
             if self._screen is not None:
                 # where the preview draws the voxels, so a click on the model can show its slices
@@ -1008,6 +1009,8 @@ class Session:
             done(parts)
             self.note("built the 3D preview")
             self.log("3D preview ready.")
+            if info["left_out"]:
+                self.log("Warning: " + info["left_out"])
         self._run("building the 3D preview", work, can_stop=True)
 
     def _gap_marks(self, z_range, radius_mm=5.0):
@@ -1350,6 +1353,8 @@ class Session:
             if report["hand_edited_voxels"]:
                 note += " This model includes hand edits (listed in report.json)."
             note += meshlib.filled_viewer_note(filled)
+            if meshlib.left_out_note(placed):
+                note += " " + meshlib.left_out_note(placed)
             if self.scan.warnings:
                 note = " ".join(self.scan.warnings) + " " + note
             if self.model == "found":

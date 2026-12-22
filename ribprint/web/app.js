@@ -409,7 +409,7 @@ async function afterJob(s) {
     setLog((st.summary ? st.summary + " " : "") + (!r.current && rebuild3d
       ? "Updating the 3D model to match the fix sliders…"
       : r.current
-      ? "Preview built. Check thin walls and gaps on the original slices before printing."
+      ? "Preview built. Check thin walls and gaps on the original slices before printing." + (r.left_out ? " " + r.left_out : "")
       : "The model changed while the 3D preview was being built, so it doesn't show your latest changes. Press “Update 3D preview” again."));
     st.summary = "";
   } else if (s.task === "making an anonymous copy") {

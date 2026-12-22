@@ -101,17 +101,20 @@ def _series_folders(folder: str) -> dict:
 
 
 def _slice_position(path) -> tuple:
-    """(the image's own ID, its height along the scan in mm or None, its number in the series)."""
+    """(the image's own ID, its height along the scan in mm or None, its number in the series,
+    where it sits across the scan: an (x, y, z) in mm that is the same for every slice of a
+    straight stack, or None)."""
     import pydicom
     ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=[
         "SOPInstanceUID", "ImagePositionPatient", "ImageOrientationPatient", "InstanceNumber"])
     try:
         across = np.asarray(ds.ImageOrientationPatient, float)
-        height = float(np.cross(across[:3], across[3:]) @ np.asarray(ds.ImagePositionPatient, float))
-        height = height if np.isfinite(height) else None
+        normal, corner = np.cross(across[:3], across[3:]), np.asarray(ds.ImagePositionPatient, float)
+        height = float(normal @ corner)
+        height, sideways = (height, corner - height * normal) if np.isfinite(height) else (None, None)
     except (AttributeError, TypeError, ValueError):
-        height = None
-    return str(ds.get("SOPInstanceUID", "") or path), height, int(ds.get("InstanceNumber") or 0)
+        height = sideways = None
+    return str(ds.get("SOPInstanceUID", "") or path), height, int(ds.get("InstanceNumber") or 0), sideways
 
 
 def _merged_files(places) -> list:
@@ -122,22 +125,39 @@ def _merged_files(places) -> list:
     unique = {}
     for _root, files in places:
         for f in files:
-            uid, height, number = _slice_position(f)
+            uid, height, number, _sideways = _slice_position(f)
             unique.setdefault(uid, (height, number, f))
     slices = list(unique.values())
     by = 1 if any(s[0] is None for s in slices) else 0
     return [s[2] for s in sorted(slices, key=lambda s: s[by])]
 
 
+TILT_MM = 1.0        # slices that shift sideways by more than this, over the whole scan, are said
+
+
+def _tilt_warnings(sideways) -> list:
+    """Plain words when each slice sits a little to the side of the last (a tilted scanner).
+    The slices are stacked straight, so the model comes out slanted by that much."""
+    if any(s is None for s in sideways):
+        return []
+    shift = float(np.linalg.norm(np.ptp(np.asarray(sideways), axis=0)))
+    if shift <= TILT_MM:
+        return []
+    return [f"This scan was made with the scanner tilted, or its slices shift sideways ({shift:.0f} mm over the whole "
+            "scan). ribprint can't straighten that yet, so the model is slanted by that much: shapes, angles and gaps "
+            "can be wrong. Don't rely on it. Choose another series, or ask for one without tilt."]
+
+
 def slice_warnings(files) -> list:
-    """Plain words when a series has slices missing, doubled or unevenly spaced. The reader
+    """Plain words when a series has slices missing, doubled, unevenly spaced or shifted sideways. The reader
     spreads the slices evenly over the height, so the anatomy then comes out in the wrong place."""
     if len(files) < 3:
         return []
     try:
-        heights = [_slice_position(f)[1] for f in files]
+        spots = [_slice_position(f) for f in files]
+        heights, tilt = [s[1] for s in spots], _tilt_warnings([s[3] for s in spots])
     except Exception:  # noqa: BLE001  (the reader may still manage; say it wasn't checked)
-        heights = [None]
+        heights, tilt = [None], []
     if any(h is None for h in heights):
         return ["ribprint couldn't check that this scan has all its slices, because some don't say where they "
                 "belong. The model's shape and height may be wrong. Compare it with the original scan."]
@@ -145,17 +165,17 @@ def slice_warnings(files) -> list:
     usual = float(np.median(steps))
     doubled = int((steps < 0.01).sum())
     if doubled:
-        return [f"This series has {doubled} slice(s) at the same height as another, so it may be more than one scan "
+        return [*tilt, f"This series has {doubled} slice(s) at the same height as another, so it may be more than one scan "
                 "mixed together. The model's shape and height can be wrong. Don't rely on it: choose another series, "
                 "or ask for a new copy of the scan."]
     # positions are often rounded to 0.1 mm, which is not a gap
     odd = np.abs(steps - usual) > max(0.2 * usual, 0.11)
     if not odd.any():
-        return []
+        return tilt
     missing = int(np.maximum(np.round(steps[odd] / usual) - 1, 0).sum())
     what = f"About {missing} slice(s) seem to be missing from this scan" if missing else \
         "The slices of this scan are not evenly spaced"
-    return [f"{what} (usual step {usual:.2f} mm, largest {steps.max():.2f} mm). The model is stretched or squeezed "
+    return [*tilt, f"{what} (usual step {usual:.2f} mm, largest {steps.max():.2f} mm). The model is stretched or squeezed "
             "there, so ribs and gaps can be in the wrong place. Don't rely on it: copy the whole scan again, or ask "
             "for a new copy."]
 
