@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 from scipy import sparse
+from scipy.sparse.csgraph import connected_components
 from skimage import measure
 
 
@@ -58,7 +59,8 @@ def _surface_in_voxels(mask: np.ndarray, min_piece_vox: float = 0.0):
     """Marching cubes on a 0/1 mask, cut down to the mask's box to save memory.
     Vertices in voxel units of the whole volume (z, y, x); each one sits exactly
     halfway along the voxel edge it crosses. Pieces smaller than min_piece_vox
-    voxels are dropped (they would print as loose crumbs)."""
+    voxels are dropped (they would print as loose crumbs). Returns the vertices, the faces
+    and the volumes (in voxels) of the solid pieces that were dropped, so it can be said."""
     if not mask.any():
         return None
     box = []
@@ -72,9 +74,15 @@ def _surface_in_voxels(mask: np.ndarray, min_piece_vox: float = 0.0):
     mesh = trimesh.Trimesh(verts, faces, process=False)
     parts = mesh.split(only_watertight=False, repair=False)    # keep each shell's winding (see face_outward)
     with np.errstate(invalid="ignore", divide="ignore"):     # flat slivers have no volume
-        keep = [p for p in parts if abs(p.volume) >= min_piece_vox] or parts
+        volumes = [p.volume for p in parts]
+        big = [abs(v) >= min_piece_vox for v in volumes]
+        if not any(big):
+            big = [True] * len(parts)
+        solid = np.sign(np.nansum(volumes))       # the wall of a hollow is wound the other way
+        dropped = [abs(float(v)) for v, b in zip(volumes, big) if not b and v * solid > 0]
+    keep = [p for p, b in zip(parts, big) if b]
     mesh = trimesh.util.concatenate(keep) if len(keep) > 1 else keep[0]
-    return np.asarray(mesh.vertices, float), np.asarray(mesh.faces, np.int64)
+    return np.asarray(mesh.vertices, float), np.asarray(mesh.faces, np.int64), dropped
 
 
 def sinc_weights(n_iter: int, passband: float) -> np.ndarray:
@@ -111,6 +119,9 @@ def _signed_volume(pos, faces) -> float:
     return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6.0
 
 
+MAX_PIECE_CHANGE = 0.15
+
+
 def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
                     keep_volume: bool = True):
     """Smooth several touching surfaces as one.
@@ -122,7 +133,10 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
     smoothed as one surface (so a rib runs straight into its cartilage instead of
     each end rounding off on its own), and the hidden meeting faces are smoothed
     among themselves. Afterwards the outside is pushed out along its normals by
-    the small amount the smoothing took, so the parts keep their size.
+    the small amount the smoothing took, so the parts keep their size. That is done for
+    a part as a whole, so a small loose piece (a detached cartilage tip, say) could still
+    shrink to a sliver: one that lost or gained more than MAX_PIECE_CHANGE of its volume
+    keeps its shape from before the smoothing.
     Returns the moved vertex arrays (voxel units), one per piece, and some stats."""
     shape2 = np.array([2 * s + 6 for s in shape], np.int64)
     keys = []
@@ -202,6 +216,19 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
                 hits[on] += 1
             got = hits > 0
             pos[got] += move[got] / hits[got, None]
+    # each separate solid piece, whatever parts it is made of, must keep its size
+    n_sep, sep = connected_components(sparse.coo_matrix((np.ones(len(a), np.int8), (a, b)), shape=(n, n)),
+                                      directed=False)
+    before, after = np.zeros(n_sep), np.zeros(n_sep)
+    for F in faces:
+        for total, at in ((before, x0), (after, pos - center)):
+            total += np.bincount(sep[F[:, 0]], minlength=n_sep, weights=np.einsum(
+                "ij,ij->i", at[F[:, 0]], np.cross(at[F[:, 1]], at[F[:, 2]])))
+    spoiled = (before > 0) & (np.abs(after - before) > MAX_PIECE_CHANGE * before)
+    if spoiled.any():
+        back = spoiled[sep]
+        pos[back] = x0[back] + center
+    stats["left_unsmoothed"] = int(spoiled.sum())
     vol1 = sum(_signed_volume(pos, F) for F in faces)
     stats["volume_kept"] = round(vol1 / vol0, 4) if vol0 > 0 else None
     return [pos[g] for g in gids], stats
@@ -218,14 +245,15 @@ def joined_meshes(masks: dict, spacing, smooth_iters: int = 15, min_piece_ml: di
     vox_ml = float(np.prod(spacing)) / 1000.0
     min_piece_ml = {} if min_piece_ml is None else min_piece_ml
     out = {name: None for name in masks}
-    names, pieces = [], []
+    names, pieces, dropped = [], [], []
     for name, mask in masks.items():
         if mask is None or not mask.any():
             continue
         piece = _surface_in_voxels(mask, min_piece_ml.get(name, 0.1) / vox_ml)
         if piece is not None:
             names.append(name)
-            pieces.append(piece)
+            pieces.append(piece[:2])
+            dropped.append(piece[2])
     if not pieces:
         return out
     # trimesh meshes hold themselves in loops (through their caches), so the big ones made on
@@ -238,13 +266,32 @@ def joined_meshes(masks: dict, spacing, smooth_iters: int = 15, min_piece_ml: di
         moved, _stats = smooth_together(pieces, shape, 2 * int(smooth_iters), passband)
     else:
         moved = [vertices for vertices, _ in pieces]
-    for name, v, (_v0, f) in zip(names, moved, pieces):
+    for name, v, (_v0, f), small in zip(names, moved, pieces, dropped):
         mm = v * np.array(spacing)
         mm = mm[:, ::-1] + np.array(origin_mm, float)       # (z,y,x) -> (x,y,z)
         mesh = trimesh.Trimesh(mm, f[:, ::-1], process=False)
         face_outward(mesh)
+        if small:        # goes along with the mesh (also through copies), for left_out_note
+            mesh.metadata["left_out_ml"] = [round(s * vox_ml, 4) for s in small]
         out[name] = mesh
     return out
+
+
+def left_out_pieces(mesh) -> dict | None:
+    """The loose pieces too small to keep that were dropped from this mesh, at life size."""
+    small = mesh.metadata.get("left_out_ml")
+    return {"count": len(small), "ml": round(sum(small), 3), "largest_ml": round(max(small), 3)} if small else None
+
+
+def left_out_note(parts: dict) -> str:
+    """Plain words on small loose pieces that aren't in the model, or "". parts: {name: mesh}."""
+    names = {"bone": "bone", "spine": "spine", "cartilage": "cartilage or disc"}
+    said = [f"{info['count']} of {names[k]} (the largest {info['largest_ml']:.2f} ml)" for k in names
+            if parts.get(k) is not None and (info := left_out_pieces(parts[k]))]
+    if not said:
+        return ""
+    return ("Very small loose pieces were left out of the separate parts: " + ", ".join(said) + ". Most are specks, "
+            "but a small broken-off or detached tip could be one of them. Check the slices.")
 
 
 def spine_part(bone, spacing, progress=None):
@@ -571,12 +618,16 @@ def save_stls(placed, single, out_dir, report, log):
             with path.open("r+b") as stream:
                 stream.write(warning.encode("ascii").ljust(80))
         info = {"file": filename, **mesh_report(mesh)}
+        if left_out_pieces(mesh):
+            info["small_pieces_left_out"] = left_out_pieces(mesh)
         if name == "all_parts":
             report["single_colour"] = info
         else:
             report["parts"][name] = info
         log(f"Saved {filename} ({info['triangles']:,} triangles)")
     report["print_warnings"] = print_warnings(report)
+    if left_out_note(placed):
+        report["print_warnings"].append(left_out_note(placed))
     if report.get("bridge_materials"):
         report["print_warnings"].insert(0, report["repair_note"])
     for warning in report["print_warnings"]:

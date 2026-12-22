@@ -50,6 +50,8 @@ syndrome, looking at a model of their own body.
 ## Architecture and things not to break
 - **Coordinates:** `scan_io.py` returns volumes in LPS `(z, y, x)` order (+x patient left,
   +y posterior, +z head). `mesh.py` turns them into `(x, y, z)` mm for export.
+- **Tilted scans (`scan_io._tilt_warnings`):** slices are stacked straight, so a scan made
+  with a tilted scanner comes out slanted. It is said, not corrected.
 - **Segmentation (`segment.py`):** keep `masked_smooth` (no blurring bone into
   cartilage), `ridge_strength`/`thin_walls` (one-voxel cortical walls at the sternum and
   front rib ends), `contrast_blood` (dye-filled heart and vessels left out), and the
@@ -92,7 +94,10 @@ syndrome, looking at a model of their own body.
   mesh part ("spine", same filament as bone), split at mesh time from the bone mask.
 - **Mesh joins (`mesh.py`):** touching parts (bone, cartilage and discs) go through
   `joined_meshes`/`smooth_together` (shared vertices, windowed-sinc smoothing), so
-  multi-color 3MF parts meet flush without shrinking.
+  multi-color 3MF parts meet flush without shrinking. A loose piece the smoothing would
+  shrink (or grow) by more than 15% keeps its unsmoothed shape (`MAX_PIECE_CHANGE`), and
+  loose pieces under the size limit are counted and said (`left_out_note`): either can be
+  a detached cartilage tip.
 - **Quick preview (`app/session.py`):** `_halve` uses a majority vote but keeps thin
   parts and calcium, so ribs aren't fattened and thin walls don't vanish.
 - **One height range per build (`app/session.py`):** the height sliders stay live while a

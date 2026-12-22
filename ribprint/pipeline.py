@@ -186,6 +186,8 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         if report["spine_notes"]:
             note += " On the spine, worth a look: " + " ".join(report["spine_notes"])
         note += meshlib.filled_viewer_note(filled)
+        if meshlib.left_out_note(placed):
+            note += " " + meshlib.left_out_note(placed)
         report["viewer_faces"] = viewer.build_viewer(placed, os.path.join(out_dir, "viewer.html"),
                                                      title=viewer_title, note=note, single=single,
                                                      repair_info=repair_info)
