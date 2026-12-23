@@ -198,7 +198,7 @@ def test_lifelike_scan(verbose=False):
     import make_phantom_real as R
     vol, truth = R.build(return_truth=True, noise_sd=25)
     m = segment.segment(vol, (R.SZ, R.SY, R.SX))
-    tb, tc, td, tk = np.isin(truth, (1, 3)), truth == 2, truth == 4, truth == 5
+    tb, tc, tk = np.isin(truth, (1, 3)), truth == 2, truth == 5
     b, c, d, k = m["bone"], m["cartilage"], m["discs"], m["calcium"]
     tlab, tn = ndi.label(tk)
     klab, kn = ndi.label(k)

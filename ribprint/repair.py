@@ -77,7 +77,7 @@ def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
             continue
         off = np.array([s.start for s in sl])
         pts = _surface_points(piece, off, spacing)
-        pieces.append((i, pts, cKDTree(pts), None))
+        pieces.append((i, pts, cKDTree(pts)))
 
     def radius_at(i, p_mm, reach_mm=12.0):
         """How thick piece i is near point p (mm): the bridge gets the same thickness."""
@@ -96,7 +96,7 @@ def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
             piece = olab[sl] == j
             off = np.array([s.start for s in sl])
             pts = _surface_points(piece, off, spacing)
-            targets.append((-j, pts, cKDTree(pts), None))
+            targets.append((-j, pts, cKDTree(pts)))
 
     # A piece already touching bone only gets joined to other cartilage, never to a
     # second bone (that would tie cartilage to the neighboring rib).
@@ -129,9 +129,9 @@ def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
         _paint_segment(out, p0, p1, r, spacing)
         bridges.append(mark)
 
-    for a_idx, (ia, pa, ta, ra) in enumerate(pieces):
+    for ia, pa, _ in pieces:
         to_bone = None           # a piece joins at most ONE bone (the nearest), or it would tie ribs together
-        for ib, pb, tb, rb in targets:
+        for ib, pb, tb in targets:
             if ib > 0 and ib <= ia:
                 continue
             if ib < 0 and ia in touching:

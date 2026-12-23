@@ -383,13 +383,6 @@ def load_scan(path: str, series_uid: str | None = None, progress=None) -> Scan:
                 modality=modality, description=desc, phi_found=phi, warnings=warnings)
 
 
-def to_sitk(arr: np.ndarray, scan: Scan) -> sitk.Image:
-    img = sitk.GetImageFromArray(arr)
-    img.SetSpacing((scan.spacing[2], scan.spacing[1], scan.spacing[0]))
-    img.SetOrigin(scan.origin)
-    return img
-
-
 def anonymize_volume_file(src: str, dst: str) -> str:
     """Write a copy of a single-file scan (.nrrd, .nii.gz, .mha) to folder `dst` with only
     the image and its size and position kept: every other header field is dropped.

@@ -31,7 +31,6 @@ VERTEBRAE = [(8.0, 34.0), (43.0, 69.0), (77.0, 101.0), (106.0, 126.0), (129.0, 1
              (150.4, 169.0), (170.6, 189.0), (189.0, 207.0), (209.4, 236.0)]
 DISCS = [(9.0, 0.0), (8.0, 0.0), (5.0, 5.0), (3.0, 12.0), (2.4, 18.0), (1.6, 18.0), (0.0, 18.0), (2.4, 20.0)]
 DARK = 3                      # vertebra number (from 1) with the disc-dark spongy middle
-FUSED = 7                     # the joint above this vertebra has no disc
 
 
 def joint_heights():

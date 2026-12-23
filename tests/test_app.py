@@ -1895,7 +1895,6 @@ def test_print_service_link_and_reveal_folder():
     hidden while no plain https address is set."""
     import socket
     import subprocess
-    import urllib.request
     import webbrowser
     from ribprint import links
     from ribprint.app import server as srv
@@ -2251,6 +2250,7 @@ if __name__ == "__main__":
     test_delete_in_the_model_as_found_takes_its_hidden_fixes()
     test_delete_never_takes_found_tissue_through_paint()
     test_app_flow()
+    test_export_folder_names()
     test_open_nrrd_file()
     test_theme_setting_is_remembered()
     test_update_check()

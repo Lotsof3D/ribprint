@@ -1068,7 +1068,7 @@ def thin_walls(hu_raw: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing,
     anterior, an = ndi.label(front[box], structure=s26)
     substantial = np.bincount(anterior.ravel(), minlength=an + 1) * np.prod(spacing) / 1000 >= s.min_bone_ml
     substantial[0] = False
-    wl, wn = ndi.label(wall, structure=s26)
+    wl, _ = ndi.label(wall, structure=s26)
     for j, o in enumerate(ndi.find_objects(wl), start=1):
         o2 = tuple(slice(max(a.start - 2, 0), min(a.stop + 2, m)) for a, m in zip(o, b3.shape))
         w = wl[o2] == j
