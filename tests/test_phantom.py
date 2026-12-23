@@ -605,27 +605,6 @@ def test_dark_section_blocks_cartilage_bridge():
     assert len(joins) == 1 and joins[0]["median_hu"] == 95 and ndi.label(out)[1] == 1
 
 
-def test_local_faint_edges():
-    shape = (20, 40, 65)
-    selected = np.zeros(shape, bool)
-    selected[8:12, 8:12, 5:16] = True
-    selected[8:12, 8:12, 45:56] = True
-    selected[8:12, 27:31, 5:16] = True
-    selected[8:12, 27:31, 17:25] = True
-    light = np.full(shape, 35, np.float32)
-    light[:, :, 35:] = 55
-    light[selected] = 100
-    light[9, 9, 16] = light[9, 9, 56] = light[9, 28, 16] = 70
-    def grow(floor):
-        return segment._local_faint_edges(light, selected, np.ones(shape, bool),
-                                          ndi.binary_dilation(selected, iterations=2),
-                                          (1, 1, 1), 76, segment.Settings(cart_faint_min_hu=floor))
-    out = grow(65)
-    assert out[9, 9, 16] and not out[9, 9, 56] and not out[9, 28, 16]
-    assert ndi.label(out)[1] == ndi.label(selected)[1]
-    assert np.array_equal(grow(0), selected) and np.array_equal(grow(75), selected)
-
-
 def test_vertebrae_and_thin_discs(verbose=False):
     """Joints between vertebrae are found even where the disc is too thin to show as a
     gap (make_phantom_spine.py: thin, squashed and tilted discs), and nothing is made
@@ -821,29 +800,6 @@ def test_possible_skin_markers(verbose=False):
     assert not ((m["bone"] | m["cartilage"] | m["calcium"] | m["metal"]) & lumps).any()
 
 
-def test_optional_cartilage_tracing():
-    assert not segment.Settings().detail_cartilage
-    light = np.full((7, 8, 9), 100, np.float32)
-    light[3] = 72
-    light[:, :, 0] = 72
-    v = segment._cartilage_valleys(light, np.ones_like(light, bool), (1, 1, 1), 77, 85)
-    assert v[3, :, 1:].all() and not v[:, :, 0].any()
-    # A separate bright island counts only during connectivity. The far
-    # portion does not touch a rib and would otherwise be missed.
-    hu = np.zeros((12, 35, 40), np.float32)
-    bone = np.zeros_like(hu, bool)
-    bone[3:8, 3:8, 1:4] = True
-    hu[3:8, 3:8, 4:34] = 110
-    island = np.zeros_like(bone)
-    island[3:8, 3:8, 16:19] = True
-    hu[island] = 400
-    body = np.ones_like(bone)
-    s = segment.Settings(detail_cartilage=True, cart_break_mm=0, bone_edge_mm=0)
-    a, _ = segment.cartilage_mask(hu, body, bone, (1, 1, 1), s)
-    b, _ = segment.cartilage_mask(hu, body, bone, (1, 1, 1), s, scaffold=island)
-    assert not a[5, 5, 28] and b[5, 5, 28] and not (b & island).any()
-
-
 def test_smoothing_and_seed_revert():
     rng = np.random.default_rng(2026)
     hu = rng.normal(75, 35, (50, 36, 70)).astype(np.float32)
@@ -948,7 +904,6 @@ def test_bone_cut_by_the_scan_edge_is_filled():
     assert not fill3.any()
 
 if __name__ == "__main__":
-    test_optional_cartilage_tracing()
     test_smoothing_and_seed_revert()
     test_faint_cartilage_rejection_is_local()
     test_anterior_wall_guard()
@@ -956,7 +911,6 @@ if __name__ == "__main__":
     test_bone_cut_by_the_scan_edge_is_filled()
     test_cartilage_joins_one_bone_only()
     test_dark_section_blocks_cartilage_bridge()
-    test_local_faint_edges()
     test_vertebrae_and_thin_discs(verbose=True)
     test_metal_found_as_its_own_part(verbose=True)
     test_metal_bright_dye_is_not_metal(verbose=True)

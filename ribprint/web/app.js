@@ -556,7 +556,7 @@ function showSearchAdvice() {
   } else if (x.loose_cartilage_count) {
     tip = "Review loose pieces in Touch up. If muscle is included, try raising Cartilage starts at one step.";
   } else if (x.cartilage_gaps_open?.length) {
-    tip = "Check the marked gaps in Touch up before changing Maximum gap or enabling joining.";
+    tip = "Check the marked gaps in Touch up before turning on Join small gaps in cartilage.";
   } else {
     tip = "If tips look incomplete, highlight faint cartilage in Touch up and check the original slices.";
   }
@@ -1053,14 +1053,7 @@ api("settings").then(s => {
 
 // ---------- controls ----------
 const searchInputs = $$("#secFind input[name]");
-const advanced = $$("#advanced input[type=range]");
 const searchValue = r => r.type === "checkbox" ? r.checked : +r.value;
-const offHints = {
-  bridge_cart_mm: "No gaps will be flagged or joined.",
-  cart_break_mm: "Thin connection cleanup is off.",
-  cart_faint_min_hu: "Faint cartilage recovery is off.",
-  cage_inset_mm: "The search has no chest wall depth limit.",
-};
 const searchSliders = searchInputs.filter(r => r.type === "range").map(r => {
   const row = r.parentElement, value = row.querySelector("b"), hint = row.querySelector("span");
   const help = hint.textContent, reset = document.createElement("button");
@@ -1077,32 +1070,20 @@ const searchSliders = searchInputs.filter(r => r.type === "range").map(r => {
 });
 
 function updateSearchControls() {
-  const gaps = +$("#s_bridge_cart_mm").value > 0, join = $("#c_join").checked;
   const applied = st.hasLabels && st.info?.settings;
   for (const r of searchInputs) r.disabled = st.busy;
-  $("#gapMode").textContent = !gaps ? "Gap search is off, even if joining is checked."
-    : join ? "The search flags qualifying gaps and adds artificial bridges."
-    : "The search flags qualifying gaps and leaves them open.";
   for (const { r, value, hint, help, reset } of searchSliders) {
-    const off = +r.value === 0;
-    const inactive = (r.name === "bridge_cart_hu" && !gaps) || (r.name === "calc_hu" && !$("#c_calc").checked);
+    const inactive = r.name === "calc_hu" && !$("#c_calc").checked;
     r.disabled = st.busy || inactive;
-    value.textContent = off ? "Off (0)" : r.value + " " + r.dataset.unit;
+    value.textContent = r.value + " " + r.dataset.unit;
     r.setAttribute("aria-valuetext", value.textContent);
-    hint.textContent = inactive ? (r.name === "calc_hu" ? "Enable possible calcium buildup to use this slider."
-      : "Raise Maximum gap to use this slider.") : off ? offHints[r.name] : help;
+    hint.textContent = inactive ? "Enable possible calcium buildup to use this slider." : help;
     reset.hidden = r.value === r.defaultValue;
     reset.disabled = st.busy;
   }
-  $("#resetAdvanced").disabled = st.busy;
-  $("#advancedWarning").hidden = !join && !$("#c_detail").checked && !advanced.some(r => r.value !== r.defaultValue);
   $("#searchPending").hidden = !applied || !searchInputs.some(r => searchValue(r) !== applied[r.name]);
 }
 $("#secFind").addEventListener("input", updateSearchControls);
-$("#resetAdvanced").onclick = () => {
-  for (const r of advanced) r.value = r.defaultValue;
-  updateSearchControls();
-};
 const sliderText = [["#s_brush", "#v_brush"], ["#s_depth", "#v_depth"], ["#s_scale", "#v_scale"]];
 for (const [s, t] of sliderText) { const f = () => $(t).textContent = $(s).value; $(s).addEventListener("input", f); f(); }
 $$("#tools button").forEach(b => b.onclick = () => pickTool(b.dataset.tool));

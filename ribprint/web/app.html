@@ -69,43 +69,8 @@
       <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" id="c_shoulders" name="keep_shoulders"> Shoulder blades, collar bones and arms</label>
       <label class="ck" title="Uncheck to leave short gaps in the cartilage open, for example to look for a rib tip that has come apart. Either way the 3D model marks each spot to check."><input type="checkbox" id="c_join" name="join_cart_gaps"> Join small gaps in cartilage</label>
       <p class="hint">Joining adds artificial bridges that can hide a real separation. Open gaps may also be faint tissue.</p>
-      <details id="advanced">
-        <summary>Advanced settings</summary>
-        <h3>Cartilage gaps</h3>
-        <p class="hint" id="gapMode">The search flags qualifying gaps and leaves them open.</p>
-        <div class="tune">
-          <label for="s_bridge_cart_mm">Maximum gap</label><b id="v_bridge_cart_mm">12 mm</b>
-          <input type="range" id="s_bridge_cart_mm" name="bridge_cart_mm" min="0" max="20" step="1" value="12" data-unit="mm" aria-describedby="help_bridge_cart_mm">
-          <span id="help_bridge_cart_mm">Raise to check wider gaps. Zero turns off the gap search.</span>
-        </div>
-        <div class="tune">
-          <label for="s_bridge_cart_hu">Minimum gap brightness</label><b id="v_bridge_cart_hu">65 HU</b>
-          <input type="range" id="s_bridge_cart_hu" name="bridge_cart_hu" min="40" max="150" step="5" value="65" data-unit="HU" aria-describedby="help_bridge_cart_hu">
-          <span id="help_bridge_cart_hu">Raise to require brighter tissue between the ends.</span>
-        </div>
-        <h3>Cartilage detection</h3>
-        <label class="ck"><input type="checkbox" id="c_noise" name="auto_cart_noise" checked> Automatic noise compensation</label>
-        <p class="hint">Reduces grain before looking for cartilage on noisy scans. It can soften thin tips or narrow gaps. Your slider values stay the same.</p>
-        <div class="tune">
-          <label for="s_cart_break_mm">Opening radius</label><b id="v_cart_break_mm">1 mm</b>
-          <input type="range" id="s_cart_break_mm" name="cart_break_mm" min="0" max="3" step="0.25" value="1" data-unit="mm" aria-describedby="help_cart_break_mm">
-          <span id="help_cart_break_mm">Raise to remove more thin connections. This can also remove thin tips.</span>
-        </div>
-        <div class="tune">
-          <label for="s_cart_faint_min_hu">Faint cartilage floor</label><b id="v_cart_faint_min_hu">65 HU</b>
-          <input type="range" id="s_cart_faint_min_hu" name="cart_faint_min_hu" min="0" max="120" step="5" value="65" data-unit="HU" aria-describedby="help_cart_faint_min_hu">
-          <span id="help_cart_faint_min_hu">Lower to follow fainter tissue attached to clear cartilage.</span>
-        </div>
-        <div class="tune">
-          <label for="s_cage_inset_mm">Chest wall depth</label><b id="v_cage_inset_mm">30 mm</b>
-          <input type="range" id="s_cage_inset_mm" name="cage_inset_mm" min="0" max="60" step="1" value="30" data-unit="mm" aria-describedby="help_cage_inset_mm">
-          <span id="help_cage_inset_mm">Raise to search farther inside the rib cage. This can include organs.</span>
-        </div>
-        <label class="ck"><input type="checkbox" id="c_detail" name="detail_cartilage"> Experimental cartilage tracing</label>
-        <p class="hint">Checks dark lines between ridges. On cleaner scans, compares faint edges with nearby tissue. With calcium detection on, also checks around isolated calcium. It can split or join tissue incorrectly.</p>
-        <button id="resetAdvanced" class="wide">Reset all five sliders</button>
-      </details>
-      <p id="advancedWarning" class="hint warnline" role="status" hidden>Custom cartilage settings can hide gaps, miss thin tissue or include muscle. Check the original slices.</p>
+      <label class="ck"><input type="checkbox" id="c_noise" name="auto_cart_noise" checked> Automatic noise compensation</label>
+      <p class="hint">Reduces grain before looking for cartilage on noisy scans. It can soften thin tips or narrow gaps. Your slider values stay the same.</p>
       <label class="ck"><input type="checkbox" id="c_markers" name="find_markers"> Look for nonmetal skin markers (experimental, tested on simulated scans only)</label>
       <p class="hint warnline" id="searchPending" role="status" hidden>The model still uses the previous settings. Run the search again to apply your changes.</p>
       <button id="btnFind" class="primary wide" disabled>Find bone and cartilage</button>

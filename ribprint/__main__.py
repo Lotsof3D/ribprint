@@ -31,8 +31,6 @@ def main():
                        help="add synthetic bridges that may hide real cartilage separations")
     joins.add_argument("--leave-cartilage-gaps", action="store_true",
                    help="don't join cartilage pieces across short gaps; just list the gaps in report.json")
-    p.add_argument("--detail-cartilage", action="store_true",
-                   help="experimental tracing of thin tips, valleys and embedded calcium")
     p.add_argument("--no-cartilage-noise-compensation", action="store_true",
                    help="turn off automatic compensation for grainy scans")
     p.add_argument("--no-discs", action="store_true", help="don't add spinal discs to the cartilage file")
@@ -88,7 +86,6 @@ def main():
                          find_discs=not a.no_discs, find_calcium=not a.no_calcium, find_metal=not a.no_metal,
                          calc_hu=a.calcium_hu, calc_peak_hu=a.calcium_hu + 100,
                          keep_shoulders=a.keep_shoulders, join_cart_gaps=a.join_cartilage_gaps,
-                         detail_cartilage=a.detail_cartilage,
                          auto_cart_noise=not a.no_cartilage_noise_compensation)
     def log(msg):
         print(msg, flush=True)

@@ -339,6 +339,8 @@ class Session:
         if self.scan is None:
             raise ValueError("Open a scan first")
         known = {f.name for f in fields(seg.Settings)}
+        # Older pages may still send the retired sliders. Keep the engine defaults.
+        known -= {"bridge_cart_mm", "bridge_cart_hu", "cart_break_mm", "cart_faint_min_hu", "cage_inset_mm"}
         st = seg.Settings(**{k: v for k, v in settings.items() if k in known})
 
         def peek(**masks):

@@ -866,6 +866,21 @@ def test_faint_overlay_is_display_only():
     assert s.slice_bytes("z", 0) == before and s.labels().tobytes() == before[-6:]
 
 
+def test_find_tissues_ignores_removed_controls():
+    """An old page can still send zeroes that would switch off faint cartilage recovery."""
+    from ribprint import scan_io
+
+    s = Session()
+    s.scan = scan_io.Scan(np.zeros((8, 8, 8), np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+    seen = []
+    s._find = lambda scan, st, peek: seen.append(st)
+    s.find_tissues({"bridge_cart_mm": 0, "bridge_cart_hu": 40, "cart_break_mm": 0,
+                    "cart_faint_min_hu": 0, "cage_inset_mm": 0, "detail_cartilage": True,
+                    "cart_lo_hu": 90, "auto_cart_noise": False, "processing": "cpu"})
+    wait(s)
+    assert seen == [seg.Settings(cart_lo_hu=90, auto_cart_noise=False)]
+
+
 def test_cartilage_noise_controls():
     from unittest.mock import patch
     from ribprint.app import selftest
@@ -2220,6 +2235,7 @@ if __name__ == "__main__":
     test_list_series_skips_unreadable_header()
     test_slice_shows_edits_without_copying_the_scan()
     test_faint_overlay_is_display_only()
+    test_find_tissues_ignores_removed_controls()
     test_cartilage_noise_controls()
     test_empty_preview_says_so()
     test_old_model_not_served_after_opening_another_scan()
