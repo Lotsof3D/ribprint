@@ -208,7 +208,7 @@ def find_joints(hu, bone, discs, spacing, log=None):
     # the middle of a vertebra (fatty marrow, thinning bone) to pass for a disc, but has
     # only more spongy bone around it: that is given back to the bone.
     not_disc = np.zeros(b3.shape, bool)
-    dlab, dn = ndi.label(d3, np.ones((3, 3, 3), bool))
+    dlab, _ = ndi.label(d3, np.ones((3, 3, 3), bool))
     for i, sl in enumerate(ndi.find_objects(dlab), start=1):
         if sl is None:
             continue
@@ -261,7 +261,7 @@ def find_joints(hu, bone, discs, spacing, log=None):
     for j in merged:
         zz, yy_, xx_ = j["vox"]
         if j["seen"] == "line":
-            t3 |= _pad(zz, yy_, xx_, j["coef"], body, spacing)
+            t3 |= _pad(yy_, xx_, j["coef"], body, spacing)
         zc = int(np.clip(round(j["z_mm"] / sz), 0, nz - 1))
         c = j["coef"]
         out.append({"z_mm": round(j["z_mm"], 1),
@@ -274,7 +274,7 @@ def find_joints(hu, bone, discs, spacing, log=None):
     thin[box] = t3
     marrow = np.zeros_like(bone)
     marrow[box] = not_disc
-    notes = _check_spacing(out, front, back, line, spacing)
+    notes = _check_spacing(out)
     log(f"Found {len(out)} joints between vertebrae ({sum(j['seen'] == 'line' for j in out)} with discs too thin "
         f"to show as a gap: drawn from their dark line)")
     if not_disc.any():
@@ -319,7 +319,7 @@ def _end_plates(piece, sl, img, body, spacing):
     return float(np.median(con)), float(np.median(pl))
 
 
-def _pad(zz, yy, xx, coef, body, spacing):
+def _pad(yy, xx, coef, body, spacing):
     """A smooth pad where a thin dark line is: its outline (seen from above, with
     small holes and nicks closed) by its own thickness, along its tilted plane."""
     sz, sy, sx = spacing
@@ -347,7 +347,7 @@ def _pad(zz, yy, xx, coef, body, spacing):
     return out & body
 
 
-def _check_spacing(joints, front, back, line, spacing):
+def _check_spacing(joints):
     """Places worth a look: two joints unusually close together, or a long stretch
     of spine with no disc seen (a disc too thin for the scan to show, or vertebrae
     that are joined). Judged against the vertebrae nearby, so it suits any spine."""

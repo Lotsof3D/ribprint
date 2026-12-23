@@ -3,7 +3,6 @@ cartilage and discs, calcium) that stay exactly where they are, with the hints t
 Bambu Studio, OrcaSlicer and Cura read, and the same file from the viewer's download
 button (when Node.js is installed).
 Run:  python tests/test_threemf.py"""
-import json
 import os
 import shutil
 import subprocess
@@ -23,7 +22,6 @@ sys.path.insert(0, ROOT)
 from ribprint import mesh as meshlib, threemf, viewer  # noqa: E402
 
 NS = {"m": threemf.CORE_NS}
-CURA = "{%s}" % threemf.CURA_NS
 
 
 def read_3mf(path):

@@ -137,7 +137,7 @@ def main():
     app = App()
     httpd, url = start(app, a.port)
     try:
-        serve(app, httpd, url, a)
+        serve(app, url, a)
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -147,7 +147,7 @@ def main():
     tlog.closed_normally()
 
 
-def serve(app, httpd, url, a):
+def serve(app, url, a):
     if not a.browser and not a.no_open:
         try:
             tlog.logger.info("Opening the app window (pywebview)")

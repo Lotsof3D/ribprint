@@ -240,15 +240,13 @@ unlabeled point it checks whether bone surrounds it on each slice. A continuous
 rim can leave a window through one connected bone. Gap joining only checks
 separate pieces. Blue on a slice shows a bone label, including paint.
 
-In step 1, **Advanced settings** groups the five sliders by what they change.
-**Cartilage gaps** controls how wide a gap can be and how bright the tissue between
-the ends must be. These limits apply even when joining is off. Set maximum gap to
-zero to stop searching for gaps. **Cartilage detection** controls thin connection
-cleanup, faint cartilage recovery and chest wall depth. Zero turns off the
-corresponding filter. Use **Reset** beside a changed slider to restore its default.
+In step 1, the three sliders set how bright bone, cartilage and calcium must be.
+Use **Reset** beside a changed slider to restore its default. The search flags
+small cartilage gaps for review and leaves them open unless you check
+**Join small gaps in cartilage**. Joining can hide a real separation.
 Run **Find bone and cartilage** again to apply changes, including resets.
 
-**Automatic noise compensation** is on by default. If the noise estimate
+**Automatic noise compensation** in step 1 is on by default. If the noise estimate
 after light smoothing exceeds 10 HU, ribprint applies 0.9 mm of extra smoothing
 within each slice before the cartilage search. It leaves the original CT and the
 slider values alone. If the estimate is unavailable, it uses the standard search.
@@ -256,15 +254,9 @@ slider values alone. If the estimate is unavailable, it uses the standard search
 narrow gaps can change. Compare with compensation off if needed. Both the app
 and command line record the measured noise and the settings used in `report.json`.
 
-Experimental cartilage tracing (`--detail-cartilage`) checks
-for dark valleys across ridges, retains bright tapered edges and lets isolated calcium
-support connectivity before material separation. On cleaner scans, the extra edge
-check compares faint tissue with its surroundings. It can add one layer beside
-clear cartilage, subject to the faint floor, and rejects growth that would connect
-separate pieces. The overall tracing process can split or join tissue
-incorrectly and stays off by default. Check the source slices with colors off. The nonmetal skin marker
-search is experimental and off by default. The R and L indicators follow the scan's
-orientation metadata and refer to the patient's sides.
+The nonmetal skin marker search is experimental and off by default. Check the
+source slices with colors off. The R and L indicators follow the scan's orientation
+metadata and refer to the patient's sides.
 
 Double-click the app you downloaded (see [Download](#download-nothing-else-to-install)
 above). There is nothing to install first. Then:

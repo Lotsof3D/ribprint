@@ -181,8 +181,6 @@ button.linkish:hover:not(:disabled) { background:none; color:var(--accent-hover)
 #searchAdvice { margin:9px 0; padding:8px; font-size:12px; line-height:1.4; background:var(--on); border-radius:7px; }
 #searchFacts { margin-top:2px; font-variant-numeric:tabular-nums; }
 #searchTip { margin:5px 0 0; }
-#advanced summary { cursor:pointer; margin-top:8px; font-weight:600; }
-#advanced h3 { font-size:12px; border-top:1px solid var(--line); margin:12px 0 4px; padding-top:8px; }
 .tune { display:grid; grid-template-columns:1fr auto; align-items:center; column-gap:6px; margin:11px 0; }
 .tune label { font-size:12.5px; font-weight:500; }
 .tune b { justify-self:end; font-size:12px; font-variant-numeric:tabular-nums; background:var(--on);

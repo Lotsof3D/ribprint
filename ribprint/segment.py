@@ -65,7 +65,6 @@ class Settings:
     bridge_bone_hu: float = 120.0   # ...if the gap is brighter than muscle (faint bone, not a joint space)
     # --- cartilage
     auto_cart_noise: bool = True    # compensate for high measured grain, without moving the HU sliders
-    detail_cartilage: bool = False  # experimental, compare the slices before relying on it
     cart_smooth_mm: float = 3.0     # cartilage is faint: find it on a strongly blurred copy...
     cart_edge_smooth_mm: float = 1.0  # ...then trace its true edges on a lightly blurred one
     cart_edge_band_mm: float = 2.5  # how far the edge tracing may move outward
@@ -1069,7 +1068,7 @@ def thin_walls(hu_raw: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing,
     anterior, an = ndi.label(front[box], structure=s26)
     substantial = np.bincount(anterior.ravel(), minlength=an + 1) * np.prod(spacing) / 1000 >= s.min_bone_ml
     substantial[0] = False
-    wl, wn = ndi.label(wall, structure=s26)
+    wl, _ = ndi.label(wall, structure=s26)
     for j, o in enumerate(ndi.find_objects(wl), start=1):
         o2 = tuple(slice(max(a.start - 2, 0), min(a.stop + 2, m)) for a, m in zip(o, b3.shape))
         w = wl[o2] == j
@@ -1223,8 +1222,7 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
                    tissue: np.ndarray | None = None, limits: tuple | None = None,
                    hu_light: np.ndarray | None = None,
                    exclude: np.ndarray | None = None,
-                   inside: np.ndarray | None = None,
-                   scaffold: np.ndarray | None = None) -> tuple[np.ndarray, float]:
+                   inside: np.ndarray | None = None) -> tuple[np.ndarray, float]:
     """Cartilage-range tissue that touches bone in the front half of the body,
     plus any piece containing a hand-placed seed point (z, y, x voxel).
     tissue: voxels that may be cartilage at all (not fat or air). The blurred copy
@@ -1233,7 +1231,6 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
     hu_light: a lightly blurred copy, for cartilage too thin to show on hu_s.
     exclude: bone left out of the model (shoulder blades, say). It is still no
     cartilage, nor is the blurred edge around it, but cartilage touching only it doesn't count.
-    scaffold: embedded calcium islands count only during connectivity and thickness checks.
     inside: places deep inside the rib cage (deep_in_cage), where organs sit: no cartilage
     there. Organs are cut away there only after their thickness is judged, so the thin
     slices of organ left at its edge don't pass for cartilage.
@@ -1254,12 +1251,6 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
     # a fake shell that links all the cartilage into one blob. Leave out a thin band
     # around bone, then add back the part of that band touching real cartilage.
     inside_f = None if inside is None else inside[front]
-    # An isolated, embedded bright spot can carry continuity but is never
-    # evidence of contact with a rib. Only the final calcium pass assigns it.
-    support = None
-    if scaffold is not None:
-        support = scaffold[front] & body_f
-        bone_f = bone_f & ~support
     hard = bone_f if exclude is None else bone_f | exclude[front]
     edge = ndi.binary_dilation(hard, structure=_ball(_mm_to_vox(s.bone_edge_mm, spacing))) & ~hard
     allowed = (hu_f < s.cart_hi_hu) & body_f & ~hard
@@ -1269,16 +1260,9 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
 
     def pieces(lo, img=None):
         cand = allowed & ~edge & (hu_f >= lo) if img is None else allowed & ~edge & (img >= lo) & (img < s.cart_hi_hu)
-        if support is not None:
-            cand |= support & ~edge
         if s.cart_break_mm > 0:
             ball = _ball(_mm_to_vox(s.cart_break_mm, spacing))
-            opened = ndi.binary_opening(cand, structure=ball)
-            if img is not None and s.detail_cartilage:
-                # Keep one layer at tapered tips only where the lightly
-                # smoothed image still clears the cartilage threshold.
-                opened |= cand & ndi.binary_dilation(opened)
-            cand = opened
+            cand = ndi.binary_opening(cand, structure=ball)
         if s.cart_max_thick_mm > 0:
             # Organs can be cartilage-bright too (more so with contrast dye), but
             # cartilage is never thick: cut away whatever is thicker first.
@@ -1364,54 +1348,7 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
     # Re-attach cartilage to the bone across the left-out edge band.
     grow = ndi.binary_dilation(cart, structure=_ball(_mm_to_vox(s.bone_edge_mm + 0.5, spacing)))
     out[front] = cart | (grow & edge & allowed & (hu_f >= level) & (True if inside_f is None else ~inside_f))
-    if scaffold is not None:
-        out &= ~scaffold
     return out, level
-
-
-def _local_faint_edges(light, selected, tissue, band, spacing, level, s):
-    """Experimental recovery of a single faint layer beside clear cartilage.
-    Use nearby soft tissue outside the edge band as background. A lower local
-    cutoff may extend a tip, but must not connect two separate pieces."""
-    if not 0 < s.cart_faint_min_hu < level:
-        return selected
-    clear = selected & (light >= s.cart_lo_hu)
-    possible = (ndi.binary_dilation(clear) & ~selected & tissue & band &
-                (light >= s.cart_faint_min_hu) & (light < min(level, s.cart_lo_hu)))
-    if not possible.any():
-        return selected
-    # A physical neighborhood keeps the comparison local even on thick slices.
-    size = tuple(2 * int(np.ceil(8 / step)) + 1 for step in spacing)
-    background = tissue & ~band & (light > -30) & (light < s.cart_hi_hu)
-    weight = ndi.uniform_filter(background.astype(np.float32), size, mode="constant")[possible]
-    total = ndi.uniform_filter(np.where(background, light, 0.0), size, mode="constant")[possible]
-    possible[possible] = ((weight >= 0.1) &
-                          (light[possible] >= total / np.maximum(weight, 0.1) + s.cart_faint_margin_hu))
-    if not possible.any():
-        return selected
-    # Reject the entire growth where even a chain of new voxels would join
-    # previously separate components. Never remove the original selection.
-    old, count = ndi.label(selected)
-    grown, n = ndi.label(selected | possible)
-    # Each original component lies entirely inside a single grown label.
-    parent = np.zeros(count + 1, dtype=np.int32)
-    parent[old[selected]] = grown[selected]
-    single = np.bincount(parent[1:], minlength=n + 1) == 1
-    return selected | (possible & single[grown])
-
-
-def _cartilage_valleys(light, selected, spacing, level, clear_hu):
-    """Faint valleys flanked by two clear ridges on the same axis.
-    Never cut an isolated tapered end for being faint on just one side."""
-    ridge = selected & (light >= clear_hu)
-    low = selected & (light < level)
-    valleys = np.zeros_like(low)
-    for axis, step in enumerate(spacing):
-        for r in range(1, int(3.0 / step) + 1):
-            mid, left, right = [slice(None)] * 3, [slice(None)] * 3, [slice(None)] * 3
-            mid[axis], left[axis], right[axis] = slice(r, -r), slice(None, -2*r), slice(2*r, None)
-            valleys[tuple(mid)] |= low[tuple(mid)] & ridge[tuple(left)] & ridge[tuple(right)]
-    return valleys
 
 
 def dark_disc_layers(hu: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing,
@@ -2221,20 +2158,10 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     del cart_src
     if not (compensate and s.find_discs):
         del not_bone
-    scaffold = None
-    if s.detail_cartilage and s.find_calcium:
-        evidence = (hu_e >= s.cart_lo_hu) & (hu_e < s.cart_hi_hu) & tissue & body & ~bone & ~dropped
-        evidence[:, _front_limit(body):] = False
-        scaffold = calcium_mask(hu_b, body, evidence, spacing, s, bone | dropped)
-        scaffold &= ~dropped
-        del evidence
     cart, cart_level = cartilage_mask(hu_c, body, bone, spacing, s, seeds_vox, log=log, tissue=tissue,
-                                      limits=limits, hu_light=light, exclude=dropped, inside=inside,
-                                      scaffold=scaffold)
-    del scaffold
+                                      limits=limits, hu_light=light, exclude=dropped, inside=inside)
     show(bone=bone, cartilage=cart)
     step(0.62, "Tracing the edges of the cartilage")
-    local_added = 0
     box = _bbox(cart, int(np.ceil(s.cart_edge_band_mm / min(spacing))) + 3, cart.shape)
     if s.cart_edge_smooth_mm and box is not None:
         # A strong blur finds cartilage reliably in noise but smears its edges. Re-trace
@@ -2251,28 +2178,16 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             edge_level = max(s.cart_faint_min_hu or cart_level,
                              (float(np.median(e3[core])) + float(np.median(e3[ring]))) / 2)
         edge = band & (e3 >= edge_level) & (e3 < s.cart_hi_hu) & t3
-        opened = ndi.binary_opening(edge, structure=_ball(_mm_to_vox(1.0, spacing)))
-        if s.detail_cartilage:
-            opened |= edge & c3 & (e3 >= s.cart_lo_hu) & ndi.binary_dilation(opened)
-        edge = opened
+        edge = ndi.binary_opening(edge, structure=_ball(_mm_to_vox(1.0, spacing)))
         core &= e3 >= edge_level - 10        # the strong blur also fattens the core a little
         c3 = core | edge
-        if s.detail_cartilage:
-            valleys = _cartilage_valleys(e3, c3, spacing, edge_level, s.cart_lo_hu)
-            c3 &= ~valleys
-            core &= c3
-            del valleys
         lab, n = ndi.label(c3)
         if n:
             keep = np.zeros(n + 1, bool)
             keep[np.unique(lab[core | (c3 & ~band)])] = True
             keep[0] = False
             c3 = keep[lab]
-        del lab, core, edge, opened, ring
-        if s.detail_cartilage and light is not None:
-            before_local = np.count_nonzero(c3)
-            c3 = _local_faint_edges(e3, c3, t3 & body[box], band, spacing, edge_level, s)
-            local_added = np.count_nonzero(c3) - before_local
+        del lab, core, edge, ring
         cart = np.zeros_like(cart)
         cart[box] = c3
         del band, c3, e3, t3
@@ -2414,9 +2329,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     warnings = scan_warnings(grain, float(cart.sum() * vox_ml), description)
     if compensate:
         warnings.append("Automatic noise compensation was applied to cartilage. It can change thin tips "
-                        "and gaps. Check the slices or turn it off in Advanced settings and compare.")
-    if s.detail_cartilage:
-        warnings.append("Experimental cartilage tracing was used. Check thin tips, calcium and separations on the slices.")
+                        "and gaps. Check the slices or turn it off and compare.")
     metal_info["pieces"] = int(ndi.label(metal, np.ones((3, 3, 3), bool))[1]) if metal.any() else 0
     metal_info["ml"] = round(float(metal.sum() * vox_ml), 2)
     if metal_info["pieces"]:
@@ -2447,8 +2360,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             "cartilage_search": {"noise_compensated": compensate,
                                  "noise_smoothing_mm": CART_NOISE_SMOOTH_MM if compensate else 0.0,
                                  "faint_cutoff_hu": round(float(cart_level), 1),
-                                 "grainy": bool(np.isfinite(grain) and grain > GRAINY_HU),
-                                 "local_edge_voxels_added": int(local_added)},
+                                 "grainy": bool(np.isfinite(grain) and grain > GRAINY_HU)},
             "chest_range": chest_range(lungs, hu.shape[0], spacing)}
 
 

@@ -421,7 +421,6 @@ def build(seed=0, noise_sd=25.0, scoliosis_mm=0.0, calcium=True, return_truth=Fa
 
 
 def write_dicom(vol, out, name="DOE^JANE"):
-    import pydicom  # noqa: F401
     from pydicom.dataset import FileDataset, FileMetaDataset
     from pydicom.uid import ExplicitVRLittleEndian, generate_uid, CTImageStorage
     out = Path(out)
