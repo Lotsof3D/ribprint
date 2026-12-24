@@ -6,11 +6,13 @@ If you changed any of those five sliders or used experimental tracing, open the 
 
 The default search stays the same. **Automatic noise compensation** is still on by default, now beside the other checkboxes in step 1.
 
+**Fixed: some thin loose pieces came out blocky.** Version 0.3.30 left a loose piece completely unsmoothed if smoothing would change its size by more than 15%. That kept small loose tips from shrinking, but made larger thin pieces, such as a partly hardened voice box (larynx), look torn and jagged. These pieces now get lighter smoothing, which changes their size by at most 15% compared with no smoothing. The very thinnest ones can still look a little rough. Small loose tips can come out slightly smaller than in 0.3.30: a made-up 5 mm piece keeps 87 to 90% of its volume.
+
 As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
 
 ### Earlier changes (0.3.30)
 
-**Fixed: small loose pieces could shrink to slivers.** Smoothing the surfaces took most of the size of small pieces that touch nothing else. A made-up 5 mm piece of loose cartilage kept only 15 to 32% of its volume; it now keeps 91 to 95%. A loose piece that smoothing would change by more than 15% keeps its unsmoothed shape, so it can look a little rougher than the rest of the model. If you are looking for a small detached cartilage tip, open the scan again in this version and make a new model.
+**Fixed: small loose pieces could shrink to slivers.** Smoothing the surfaces took most of the size of small pieces that touch nothing else. A made-up 5 mm piece of loose cartilage kept only 15 to 32% of its volume; in 0.3.30 it kept 91 to 95%. A loose piece that smoothing would change by more than 15% keeps its unsmoothed shape, so it can look a little rougher than the rest of the model. If you are looking for a small detached cartilage tip, open the scan again in this version and make a new model.
 
 **New: ribprint says when very small loose pieces are left out.** Loose bone under 0.1 ml (a ball about 6 mm across) and loose cartilage under 0.03 ml (about 4 mm) are still not in the separate parts. The app, viewer.html and report.json now say how many were left out and how big the largest was. Most are specks, but one could be a small broken-off or detached tip, so check the slices.
 

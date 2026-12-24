@@ -95,7 +95,8 @@ syndrome, looking at a model of their own body.
 - **Mesh joins (`mesh.py`):** touching parts (bone, cartilage and discs) go through
   `joined_meshes`/`smooth_together` (shared vertices, windowed-sinc smoothing), so
   multi-color 3MF parts meet flush without shrinking. A loose piece the smoothing would
-  shrink (or grow) by more than 15% keeps its unsmoothed shape (`MAX_PIECE_CHANGE`), and
+  shrink (or grow) by more than 15% (`MAX_PIECE_CHANGE`) is smoothed more lightly
+  (`LIGHTER_PASSBANDS`), or as a last resort not at all, and
   loose pieces under the size limit are counted and said (`left_out_note`): either can be
   a detached cartilage tip.
 - **Quick preview (`app/session.py`):** `_halve` uses a majority vote but keeps thin
