@@ -120,6 +120,7 @@ def _signed_volume(pos, faces) -> float:
 
 
 MAX_PIECE_CHANGE = 0.15
+LIGHTER_PASSBANDS = (0.03, 0.1, 0.3)     # tried in turn on a loose piece the full smoothing would shrink
 
 
 def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
@@ -136,7 +137,8 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
     the small amount the smoothing took, so the parts keep their size. That is done for
     a part as a whole, so a small loose piece (a detached cartilage tip, say) could still
     shrink to a sliver: one that lost or gained more than MAX_PIECE_CHANGE of its volume
-    keeps its shape from before the smoothing.
+    is smoothed more lightly instead, and keeps its shape from before the smoothing only
+    if even the lightest smoothing changes it too much.
     Returns the moved vertex arrays (voxel units), one per piece, and some stats."""
     shape2 = np.array([2 * s + 6 for s in shape], np.int64)
     keys = []
@@ -178,20 +180,25 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
     deg = np.bincount(i, minlength=n).astype(float)
     lap = sparse.csr_matrix((1.0 / deg[i], (i, j)), shape=(n, n))
     alone = deg == 0
-    c = sinc_weights(n_iter, passband)
     center = pos.mean(0)
     x0 = pos - center
 
-    def umbrella(y):
-        d = lap @ y - y
-        d[alone] = 0.0
-        return d
-    t_prev, t_cur = x0, x0 + 0.5 * umbrella(x0)        # Chebyshev terms T0, T1
-    out = c[0] * t_prev + c[1] * t_cur
-    for k in range(2, n_iter + 1):
-        t_prev, t_cur = t_cur, 2.0 * t_cur - t_prev + umbrella(t_cur)
-        out += c[k] * t_cur
-    pos = out + center
+    def smoothed(band, start, near, still):
+        """The vertices `start`, all of them or those of whole separate pieces, smoothed
+        with this passband."""
+        c = sinc_weights(n_iter, band)
+
+        def umbrella(y):
+            d = near @ y - y
+            d[still] = 0.0
+            return d
+        t_prev, t_cur = start, start + 0.5 * umbrella(start)        # Chebyshev terms T0, T1
+        out = c[0] * t_prev + c[1] * t_cur
+        for k in range(2, n_iter + 1):
+            t_prev, t_cur = t_cur, 2.0 * t_cur - t_prev + umbrella(t_cur)
+            out += c[k] * t_cur
+        return out
+    pos = smoothed(passband, x0, lap, alone) + center
 
     if keep_volume:
         # each part gets back its own volume: its outside moves out along its
@@ -219,16 +226,24 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
     # each separate solid piece, whatever parts it is made of, must keep its size
     n_sep, sep = connected_components(sparse.coo_matrix((np.ones(len(a), np.int8), (a, b)), shape=(n, n)),
                                       directed=False)
-    before, after = np.zeros(n_sep), np.zeros(n_sep)
-    for F in faces:
-        for total, at in ((before, x0), (after, pos - center)):
-            total += np.bincount(sep[F[:, 0]], minlength=n_sep, weights=np.einsum(
-                "ij,ij->i", at[F[:, 0]], np.cross(at[F[:, 1]], at[F[:, 2]])))
-    spoiled = (before > 0) & (np.abs(after - before) > MAX_PIECE_CHANGE * before)
-    if spoiled.any():
-        back = spoiled[sep]
-        pos[back] = x0[back] + center
-    stats["left_unsmoothed"] = int(spoiled.sum())
+
+    def sizes(at):
+        return sum(np.bincount(sep[F[:, 0]], minlength=n_sep, weights=np.einsum(
+            "ij,ij->i", at[F[:, 0]], np.cross(at[F[:, 1]], at[F[:, 2]]))) for F in faces)
+    before = sizes(x0)
+
+    def spoiled():
+        return (before > 0) & (np.abs(sizes(pos - center) - before) > MAX_PIECE_CHANGE * before)
+    bad = spoiled()
+    stats["smoothed_lightly"] = int(bad.sum())
+    for band in LIGHTER_PASSBANDS:
+        if bad.any() and band > passband:
+            on = np.flatnonzero(bad[sep])
+            pos[on] = smoothed(band, x0[on], lap[on][:, on], alone[on]) + center
+            bad = spoiled()
+    pos[bad[sep]] = x0[bad[sep]] + center
+    stats["left_unsmoothed"] = int(bad.sum())
+    stats["smoothed_lightly"] -= stats["left_unsmoothed"]
     vol1 = sum(_signed_volume(pos, F) for F in faces)
     stats["volume_kept"] = round(vol1 / vol0, 4) if vol0 > 0 else None
     return [pos[g] for g in gids], stats

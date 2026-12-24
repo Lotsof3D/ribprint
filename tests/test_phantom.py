@@ -457,6 +457,26 @@ def test_small_loose_pieces_keep_their_size(verbose=False):
         assert any("detached tip" in w for w in report["print_warnings"]), report["print_warnings"]
 
 
+def test_thin_loose_piece_is_not_left_blocky():
+    """A thin loose piece (a partly hardened voice box, say) that the full smoothing would
+    shrink too much is smoothed more lightly, not left as bare voxel steps."""
+    z, y, x = np.ogrid[0:50, 0:90, 0:90]
+    rib = np.zeros((50, 90, 90), bool)
+    rib[5:45, 5:25, 5:25] = True
+    slope = 20 + 0.35 * (x - 58)                             # slanted, so its voxels make steps
+    ring = (np.abs(np.hypot(y - 58, x - 58) - 20) < 0.8) & (np.abs(z - slope) < 3)
+    loose = {}
+    for smooth in (0, 15):
+        mesh = meshlib.joined_meshes({"bone": rib | ring}, (1.6, 1.6, 1.6), smooth, {"bone": 0.1})["bone"]
+        assert mesh.is_watertight and meshlib.shell_counts(mesh) == (2, 0)
+        loose[smooth] = min(mesh.split(only_watertight=False, repair=False), key=lambda p: p.volume)
+    kept = loose[15].volume / loose[0].volume
+    assert abs(kept - 1) <= meshlib.MAX_PIECE_CHANGE + 0.01, kept
+    # the typical angle between neighboring faces says how blocky it is
+    rough, soft = (float(np.degrees(loose[k].face_adjacency_angles).mean()) for k in (0, 15))
+    assert soft < 0.8 * rough, (soft, rough)
+
+
 def test_slipping_rib_gaps(verbose=False):
     """Slipping rib: a rib-9 cartilage that has come apart (muscle in a ~6 mm gap) must
     stay apart, never be joined. Faint cartilage elsewhere is joined on request, and
@@ -919,6 +939,7 @@ if __name__ == "__main__":
     test_contrast_blood_left_out(verbose=True)
     test_joins_meet_flush(verbose=True)
     test_small_loose_pieces_keep_their_size(verbose=True)
+    test_thin_loose_piece_is_not_left_blocky()
     test_warnings_and_series_choice()
     test_shoulders_and_dye_left_out(verbose=True)
     test_thin_cartilage_and_hollow_rib_ends(verbose=True)
