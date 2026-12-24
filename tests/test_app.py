@@ -1003,6 +1003,7 @@ def test_no_big_work_beside_a_stopped_step():
     that a click starts (the lasso, loose specks, the other model, a fix turned down, telling the
     bones apart, a delete in a big model) says to try again, and changes nothing. Small edits go
     on working."""
+    from unittest.mock import patch
     from ribprint.app import session as mod
     from ribprint.app.session import Busy
     s = _slab_session()
@@ -1037,7 +1038,9 @@ def test_no_big_work_beside_a_stopped_step():
     before = (s.labels().tobytes(), s.model, len(s.history), s.model_version, len(s.undo_stack))
     for name, fn in big.items():
         try:
-            fn()
+            # Even sorting the left-out voxels can run out of memory before the refusal.
+            with patch.object(s, "_fixes_off", side_effect=MemoryError("no room for indices")):
+                fn()
         except Busy as e:
             assert "Try again in a moment" in str(e), name
         else:
@@ -1048,6 +1051,26 @@ def test_no_big_work_beside_a_stopped_step():
     assert big["lasso"]()["voxels"] and big["specks"]()["pieces"] == 1 and big["specks, applied"]()["deleted"]
     assert big["fix"]()["kinds"]["bridged"]["kept"] == 0 and s.labels()[10, 8, 20] == 0
     assert big["model"]()["changed"] and big["split"]()["deleted"]
+
+
+def test_failed_model_switch_keeps_the_preview():
+    """If the new labels won't fit, keep the old model and its preview, including click deletes."""
+    from unittest.mock import patch
+    s = _slab_session()
+    piece = s.delete_blob("z", 10, 10, 30, force=True)["piece"]
+    shown = [{"name": "bone"}]
+    assert s.preview_hidden() == [piece]
+    with patch("ribprint.app.session._labels_without", side_effect=MemoryError):
+        try:
+            s.set_model("found", shown)
+        except MemoryError:
+            pass
+        else:
+            raise AssertionError("expected a failed switch")
+    assert s.model == "fixed" and s.labels()[10, 8, 20] == 1
+    assert s.preview_current() and s.preview_hidden() == [piece] and not s._kept_previews
+    assert s.set_model("found", shown)["changed"] and s.labels()[10, 8, 20] == 0
+    assert s.set_model("fixed")["parts"] == shown and s.preview_hidden() == [piece]
 
 
 def test_fix_slider_all_or_nothing():
@@ -2837,6 +2860,7 @@ if __name__ == "__main__":
     test_stop_and_store_never_mix()
     test_steps_wait_for_a_stopped_one()
     test_no_big_work_beside_a_stopped_step()
+    test_failed_model_switch_keeps_the_preview()
     test_fix_slider_all_or_nothing()
     test_height_set_by_hand_beats_the_automatic_one()
     test_last_export_is_of_the_model_shown()

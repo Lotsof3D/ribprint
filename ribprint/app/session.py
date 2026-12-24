@@ -583,7 +583,7 @@ class Session:
             return None
         return np.where(self.edits != NO_EDIT, self.edits, self.auto)
 
-    def _model_labels(self):
+    def _model_labels(self, model=None):
         """The automatic labels of the chosen model: with the automatic fixes (less any
         pieces turned down with set_fix_keep), or as found, with every voxel a fix added
         taken back out. Cartilage a bone bridge was drawn through is given back where
@@ -591,7 +591,7 @@ class Session:
         auto_fixed itself), never one changed in place, so a reader never sees half a change."""
         if self.fixes is None:
             return self.auto_fixed
-        off = self._fixes_off()
+        off = self._fixes_off(model=model)
         return self.auto_fixed if off.size == 0 else _labels_without(self.auto_fixed, self.fixes, off)
 
     def fix_pieces(self):
@@ -601,14 +601,15 @@ class Session:
             self._fix_pieces = seg.fix_pieces(self.fixes, self.scan.spacing)
         return self._fix_pieces
 
-    def _fixes_off(self, keep=None):
+    def _fixes_off(self, keep=None, *, model=None):
         """Flat indices of the voxels the automatic fixes added that the chosen model
         leaves out: all of them in the model as found, the pieces turned down in the
-        model with the fixes. keep: a setting to try instead of self.fix_keep."""
+        model with the fixes. A proposed model or slider setting can be tried before storing it."""
+        model = self.model if model is None else model
         keep = self.fix_keep if keep is None else keep
         if self.fixes is None:
             return np.zeros(0, np.int64)
-        if self.model == "found":
+        if model == "found":
             return np.flatnonzero(self.fixes & seg.FIX_KIND)
         if not keep:
             return np.zeros(0, np.int64)
@@ -700,9 +701,9 @@ class Session:
                 return self.fix_state()
             auto = self.auto
             if self.model != "found":
+                if new:  # at least one piece left out: sorting indices and copying labels both need room
+                    self._room_for_big_work()
                 off = self._fixes_off(new)
-                if off.size:
-                    self._room_for_big_work()      # a copy of all the labels
                 auto = _labels_without(self.auto_fixed, self.fixes, off) if off.size else self.auto_fixed
             # the whole setting each time, so the one history step kept while dragging says it all
             info = {name: f"{n} of {len(fp[name]['length_mm'])} pieces" for name, n in new.items()}
@@ -764,6 +765,7 @@ class Session:
             if model == self.model:
                 return {"changed": False, "parts": None}
             self._room_for_big_work()
+            auto = self._model_labels(model)
             if shown and self.preview_current() and self.preview_info.get("model") == self.model:
                 hides = self._hides()
                 # after click deletes, the split they were numbered by is kept too: worked out
@@ -772,8 +774,7 @@ class Session:
                                                    "info": dict(self.preview_info), "screen": self._screen,
                                                    "hides": hides, "pieces": self.pieces if hides is not None else None}
             self._preview_hides = None   # they were on the preview of the model left behind
-            self.model = model
-            self.auto = self._model_labels()
+            self.model, self.auto = model, auto
             # the split into bones is the new model's (worked out again when needed), and
             # the preview shown so far is the other model's
             self.pieces = None
