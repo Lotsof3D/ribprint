@@ -14,6 +14,8 @@ from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
 
+from .stopping import check
+
 # DICOM tags that identify a person or place, or say when the scan was made. We never
 # copy these into outputs, and `anonymize_dicom_folder` blanks them when making a
 # shareable copy (it also blanks every name, date and free-text field, see _scrub).
@@ -95,6 +97,7 @@ def _series_folders(folder: str) -> dict:
     downloads often spread one series over several folders."""
     found = {}
     for root, _dirs, _files in os.walk(folder):
+        check()
         for uid in sitk.ImageSeriesReader.GetGDCMSeriesIDs(root) or []:
             found.setdefault(uid, []).append((root, list(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(root, uid))))
     return found
@@ -105,6 +108,7 @@ def _slice_position(path) -> tuple:
     where it sits across the scan: an (x, y, z) in mm that is the same for every slice of a
     straight stack, or None)."""
     import pydicom
+    check()
     ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=[
         "SOPInstanceUID", "ImagePositionPatient", "ImageOrientationPatient", "InstanceNumber"])
     try:
@@ -330,7 +334,7 @@ def _read_watched(reader, progress):
             return
         try:
             progress(reader.GetProgress())
-        except Exception as e:  # noqa: BLE001  (an exception can't cross into SimpleITK)
+        except BaseException as e:  # noqa: BLE001  (nothing raised can cross into SimpleITK; Stopped too)
             stop.append(e)
             reader.Abort()
     reader.AddCommand(sitk.sitkProgressEvent, tick)
@@ -376,7 +380,9 @@ def load_scan(path: str, series_uid: str | None = None, progress=None) -> Scan:
         img = _read_watched(r, progress)
         phi = _phi_in_header(img)
         desc = p.name
+    check()
     img = sitk.DICOMOrient(img, "LPS")
+    check()
     arr = sitk.GetArrayFromImage(img).astype(np.float32)  # (z, y, x)
     sx, sy, sz = img.GetSpacing()
     return Scan(hu=arr, spacing=(sz, sy, sx), origin=img.GetOrigin(),

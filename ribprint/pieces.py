@@ -17,7 +17,8 @@ Cartilage, discs and calcium are split into their connected pieces.
 from __future__ import annotations
 
 import numpy as np
-from scipy import ndimage as ndi
+
+from .stopping import check, ndi
 
 SPINE_CORE_MM = 11.0       # bone this close to the spine's center line is always spine
 SPINE_SIDE_MM = 45.0       # the spine's reach to each side (tips of the side processes)
@@ -67,6 +68,7 @@ class Pieces:
         off = off[(off ** 2).sum(1) <= reach * reach + 1]
         todo = np.arange(len(pts))
         for o in off:
+            check()
             if not len(todo):
                 break
             q = np.clip(pts[todo] + o, lo, hi)
@@ -144,6 +146,7 @@ def split_bone(bone: np.ndarray, spacing, progress=None, chest=None) -> tuple[np
     front = np.zeros(bone.shape, bool)
     c0, c1 = (0, 0) if chest is None else (max(0, int(chest[0])), min(nz, int(chest[1])))
     for z in range(nz):          # slice by slice, to keep memory down on big scans
+        check()
         yy = ((np.arange(ny) - line[z, 0]) * sy).astype(np.float32)[:, None]   # + toward the back
         xx = ((np.arange(nx) - line[z, 1]) * sx).astype(np.float32)[None, :]
         near[z] = (np.abs(xx) <= SPINE_SIDE_MM) & (yy >= -SPINE_FRONT_MM) & (yy <= SPINE_BACK_MM)
@@ -189,6 +192,7 @@ def split_bone(bone: np.ndarray, spacing, progress=None, chest=None) -> tuple[np
         from skimage.segmentation import watershed
         dist = ndi.distance_transform_edt(sub, sampling=spacing).astype(np.float32)
         ws = watershed(-dist, markers[z0:z1, y0:y1, x0:x1], mask=sub)
+        check()
         keep = region[z0:z1, y0:y1, x0:x1]
         ids[z0:z1, y0:y1, x0:x1][keep] = ws[keep]
     ids[bone & ~near] = out_lab[bone & ~near]
@@ -233,6 +237,7 @@ def split_vertebrae(spine: np.ndarray, joints: list, spacing, origin=(0, 0, 0)) 
     ys = (np.arange(ny) + origin[1]) * sy
     xs = (np.arange(nx) + origin[2]) * sx
     for z in range(nz):
+        check()
         near = spine[z] & ((((np.arange(ny) - line[z, 0]) * sy)[:, None] ** 2
                             + ((np.arange(nx) - line[z, 1]) * sx)[None, :] ** 2) <= VERTEBRA_SEED_MM ** 2)
         if not near.any():
@@ -248,6 +253,7 @@ def split_vertebrae(spine: np.ndarray, joints: list, spacing, origin=(0, 0, 0)) 
     from skimage.segmentation import watershed
     dist = ndi.distance_transform_edt(sub, sampling=spacing).astype(np.float32)
     ws = watershed(-dist, seeds[z0:z1, y0:y1, x0:x1], mask=sub)
+    check()
     out[z0:z1, y0:y1, x0:x1] = ws
     # bone of the spine no seed reached (cut off by a disc, say) stays one piece of its own each
     rest = spine & (out == 0)

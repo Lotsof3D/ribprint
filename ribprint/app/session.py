@@ -6,10 +6,14 @@ Hand edits live in their own layer (255 = no edit), so re-running the automatic
 step with new settings keeps everything painted by hand.
 
 One search gives two models: with the automatic fixes (filled bone, sealed rib
-ends, bone and cartilage joined across gaps), or as found, with what those fixes
-added taken back out (see set_model). Hand edits go on top of either. In the model
-with the fixes, each kind of fix can be turned down a piece at a time, biggest first
-(see set_fix_keep), with the same search.
+ends, bone joined across gaps), or as found, with what those fixes added taken
+back out (see set_model). Hand edits go on top of either. In the model with the
+fixes, each kind of fix can be turned down a piece at a time, biggest first (see
+set_fix_keep), with the same search.
+
+Long steps run on a thread of their own, one at a time (see _run). Stop frees the app at
+once: the step can't store anything any more (see _commit), and its thread ends by itself
+soon after (see ../stopping.py).
 """
 from __future__ import annotations
 
@@ -21,14 +25,16 @@ import threading
 import time
 import traceback
 import weakref
+from contextlib import contextmanager
 from dataclasses import asdict, fields
+from functools import partial
 
 import numpy as np
-from scipy import ndimage as ndi
 
 from .. import mesh as meshlib
 from .. import accelerate
-from .. import pieces as pieceslib, scan_io, segment as seg, threemf, tlog, viewer
+from .. import pieces as pieceslib, scan_io, segment as seg, stopping, threemf, tlog, viewer
+from ..stopping import Stopped, ndi
 
 NAMES = {0: "nothing", 1: "bone", 2: "cartilage", 3: "disc", 4: "calcium", 5: "metal"}
 VIEW_NAMES = {"z": "top-down", "y": "front", "x": "side"}
@@ -38,8 +44,8 @@ THREEMF_NAME = "print_model.3mf"   # one file, bone / cartilage / calcium / meta
 MODELS = {"fixed": "with the automatic fixes", "found": "as found, before the automatic fixes"}
 # the kinds of automatic fix that can each be turned down (see set_fix_keep), as named in seg.FIX_NAMES
 FIX_WORDS = {"filled": "filled bone insides and pinholes", "bridged": "bone joined across gaps",
-             "joined": "cartilage joined across gaps", "sealed": "sealed rib ends",
-             "wall": "thin bone walls", "pad": "fitted disc pads", "marrow": "vertebral marrow"}
+             "sealed": "sealed rib ends", "wall": "thin bone walls", "pad": "fitted disc pads",
+             "marrow": "vertebral marrow"}
 TURNED_DOWN_NOTE = ("Some automatic fixes were turned down by hand ({}). Hollow bones, open rib ends and gaps they "
                     "would have closed can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
 AS_FOUND_NOTE = ("This model is as found, before the automatic fixes. Hollow bones, open rib ends and gaps in it "
@@ -79,8 +85,21 @@ class ExportFailed(Exception):
     """An export that broke off, with what became of its folder."""
 
 
-class Stopped(Exception):
-    """Raised inside a job when the user presses Stop."""
+class _Job:
+    """One long step: what the page is told about it (record) and whether it was stopped.
+    Each has its own, so a stopped step still ending can't touch the one after it."""
+
+    def __init__(self, record, can_stop):
+        self.record, self.can_stop = record, can_stop
+        self.stop = threading.Event()
+        self.stored = False       # it has begun to store its result: too late to stop it
+        self.put_back = None      # called if it is stopped (see when_stopped)
+        self.thread = None
+
+
+BIG_WORK = 5_000_000      # voxels: sums over more than this don't start beside a stopped step (_room_for_big_work)
+WAITING = ("Waiting for the step you stopped to finish up, so two big steps never fill the computer's memory "
+           "at once. This one starts by itself right after.")
 
 
 class Session:
@@ -123,10 +142,13 @@ class Session:
         self.history = []         # what was done to the model, in order (see note())
         self.last_report = None   # report.json of the last export, for a troubleshooting report
         self.last_export_dir = None   # folder of the last export of this scan ("Reveal export folder")
+        self.last_export_of = None    # ...and the model it holds (see _model_now)
         self.live = None          # while finding tissues: what's been found so far, {label: weakref to mask}
-        self._stop = threading.Event()
-        self.job = self._new_job("", False)
+        self.job = self._new_job("", False)     # what the page is told about the current step
         self.job["busy"] = False
+        self._current = _Job(self.job, False)
+        self._jobs = []           # the steps whose thread may still be running: the current one and stopped ones
+        self._mine = threading.local()    # .job: the step this thread is working on
 
     # ---------- background jobs ----------
     @staticmethod
@@ -134,40 +156,107 @@ class Session:
         # progress: [share done 0..1 or None, what is happening now]
         return {"busy": True, "task": task, "log": [], "error": "", "started": time.time(),
                 "done_at": 0.0, "progress": [None, ""], "can_stop": can_stop,
-                "stopping": False, "stopped": False, "live": 0}
+                "waiting": False, "stopped": False, "live": 0}     # waiting: for a stopped step to end (see _wait_for)
 
     def _run(self, task, fn, can_stop=False):
+        """Do fn on a thread of its own. Only one step is ever at work: after a Stop the
+        app is free at once, but the stopped step's thread can take a moment to end and
+        still holds its memory, so this one waits for it first (and can be stopped while
+        it waits, whatever it is, as it hasn't done anything yet)."""
         with self.lock:
             if self.job["busy"]:
                 raise Busy("Still working on: " + self.job["task"])
-            self._stop.clear()
-            self.job = self._new_job(task, can_stop)
-            self.job["usual"] = self.usual_seconds(task)
+            before = self._jobs = [j for j in self._jobs if j.thread.is_alive()]
+            job = _Job(self._new_job(task, can_stop or any(j.stop.is_set() for j in before)), can_stop)
+            job.record["usual"] = self.usual_seconds(task)
+            facts = {}
+            if self.scan is not None and task != "opening the scan":
+                facts["voxels"] = int(self.scan.hu.size)
+                if task != "finding tissues" and self.z_range:
+                    facts["slices_kept"] = f"{self.z_range[0]}-{self.z_range[1]}"
+            if job.record["usual"]:
+                facts["usual_seconds"] = job.record["usual"]
 
-        facts = {}
-        if self.scan is not None and task != "opening the scan":
-            facts["voxels"] = int(self.scan.hu.size)
-            if task != "finding tissues" and self.z_range:
-                facts["slices_kept"] = f"{self.z_range[0]}-{self.z_range[1]}"
-        if self.job["usual"]:
-            facts["usual_seconds"] = self.job["usual"]
+            def work():
+                self._mine.job = job
+                error, stopped = None, False
+                try:
+                    with stopping.watch(job.stop):
+                        self._wait_for(before)
+                        with tlog.step(task, **facts):
+                            fn()
+                except Stopped:
+                    stopped = True
+                except Exception as e:  # report to the app instead of crashing
+                    error = (f"{type(e).__name__}: {e}", traceback.format_exc())
+                finally:
+                    self._ended(job, error, stopped)
+            # A normal interpreter exit must let file writers finish.
+            job.thread = threading.Thread(target=work, daemon=can_stop)
+            job.thread.start()
+            self._jobs = [*before, job]
+            self.job, self._current = job.record, job
 
-        def work():
-            try:
-                with tlog.step(task, **facts):
-                    fn()
-            except Stopped:
-                self.job["stopped"] = True
-                self.log("Stopped.")
-            except Exception as e:  # report to the app instead of crashing
-                self.job["error"] = f"{type(e).__name__}: {e}"
-                self.job["log"].append(traceback.format_exc())
-            finally:
-                with self.lock:
-                    self.job["done_at"] = time.time()
-                    self.job["busy"] = False
-        # A normal interpreter exit must let file writers finish.
-        threading.Thread(target=work, daemon=can_stop).start()
+    def _wait_for(self, before):
+        """On a new step's thread: wait until the threads of the steps before it have ended."""
+        job, said = self._mine.job, False
+        for old in before:
+            old.thread.join(0.3)
+            while old.thread.is_alive():
+                if not said:
+                    with self.lock:      # both in one step, and never after a Stop
+                        self._own().update(waiting=True, progress=[None, WAITING])
+                    said = True
+                stopping.check()
+                old.thread.join(0.1)
+        with self.lock:
+            stopping.check()
+            job.record["can_stop"] = job.can_stop
+            if said:
+                # the usual time counts from here
+                job.record.update(waiting=False, progress=[None, ""], started=time.time())
+
+    def _ended(self, job, error, stopped):
+        """A step's thread is done. If it was stopped, stop() has already said so."""
+        with self.lock:
+            job.put_back = None
+            if job.stop.is_set():
+                return
+            if stopped:
+                job.record["stopped"] = True
+                job.record["log"].append("Stopped.")
+            if error:
+                job.record["error"] = error[0]
+                job.record["log"].append(error[1])
+            job.record.update(done_at=time.time(), busy=False)
+
+    def _own(self):
+        """The record of the step this thread is working on. A stopped step ends here."""
+        job = getattr(self._mine, "job", None)
+        if job is None:
+            return self.job
+        if job.stop.is_set():
+            raise Stopped()
+        return job.record
+
+    @contextmanager
+    def _commit(self):
+        """The only place where a step that can be stopped stores what it made. Stop comes
+        wholly before this (Stopped is raised and nothing is stored) or wholly after (Stop
+        does nothing and the step finishes), so there is never half a result. Work it all
+        out before: everything else waits while this is held."""
+        with self.lock:
+            record = self._own()
+            job = getattr(self._mine, "job", None)
+            if job is not None:
+                job.stored = True
+                record["can_stop"] = False
+            yield
+
+    def when_stopped(self, put_back):
+        """Call put_back if the step just started is stopped, before the app says so."""
+        with self.lock:
+            self._current.put_back = put_back
 
     def usual_seconds(self, task):
         """[shortest, longest] seconds the step usually takes on this scan, or None
@@ -183,7 +272,8 @@ class Session:
         return [round(rate[0] * mvox), round(rate[1] * mvox)]
 
     def log(self, msg):
-        self.job["log"].append(str(msg))
+        with self.lock:
+            self._own()["log"].append(str(msg))
         if str(msg).startswith("Warning"):
             tlog.logger.warning(str(msg))
         else:
@@ -251,20 +341,42 @@ class Session:
     def progress(self, done, text=None):
         """Report how far the current job is (done: 0..1, or None if unknown). Stops
         the job here if the user pressed Stop."""
-        if self._stop.is_set():
-            raise Stopped()
-        self.job["progress"] = [None if done is None else float(done),
-                                self.job["progress"][1] if text is None else str(text)]
+        with self.lock:      # with Stop wholly before this or wholly after
+            job = self._own()
+            job["progress"] = [None if done is None else float(done),
+                               job["progress"][1] if text is None else str(text)]
 
-    def stop(self):
-        """Ask the running job to stop at its next step. Returns False if there is
-        nothing that can be stopped."""
+    def stop(self, leaving=False):
+        """Stop the running step. The app is free at once, with everything as it was before
+        the step; its thread ends by itself soon after. Returns False if there is nothing
+        that can be stopped, or the step has already begun to store its result.
+        leaving: the app is closing, so an export still waiting for its turn is kept."""
         with self.lock:
-            if not (self.job["busy"] and self.job["can_stop"]):
+            job, now = self._current, self.job
+            if not (now["busy"] and now["can_stop"]) or job.stored or (leaving and not job.can_stop):
                 return False
-            self._stop.set()
-            self.job["stopping"] = True
-            return True
+            job.stop.set()
+            now["log"].append("Stopped.")
+            now.update(busy=False, stopped=True, waiting=False, can_stop=False, progress=[None, ""],
+                       done_at=time.time())
+            self.live = self._compute_live = None    # the slices go back to the last real result
+            if job.put_back:
+                job.put_back()
+                job.put_back = None
+        tlog.logger.info(f"Stop pressed: {now['task']}")
+        return True
+
+    def close(self, patience=15.0):
+        """The app is closing: stop what can be stopped and let an export finish writing.
+        Returns False if a stopped step is still inside one long sum after `patience`
+        seconds: then the program must end without waiting for it (see __main__.main)."""
+        self.stop(leaving=True)
+        while self.job["busy"]:
+            time.sleep(0.05)
+        until = time.time() + patience
+        for job in list(self._jobs):
+            job.thread.join(max(0.0, until - time.time()))
+        return not any(job.thread.is_alive() for job in self._jobs)
 
     def status(self):
         j = dict(self.job)
@@ -288,7 +400,8 @@ class Session:
             self.progress(0.0, "Reading the scan files")
             scan = scan_io.load_scan(folder, series_uid, progress=lambda f: self.progress(0.9 * f))
             self.progress(0.95, "Getting the slices ready")
-            with self.lock:
+            edits = np.full(scan.hu.shape, NO_EDIT, np.uint8)
+            with self._commit():
                 self.scan, self.folder = scan, folder
                 if series_uid and series_uid.startswith(scan_io.FILE_PREFIX):
                     self.source_file = series_uid[len(scan_io.FILE_PREFIX):]
@@ -303,7 +416,7 @@ class Session:
                 self.preview_info = {}
                 self._kept_previews = {}
                 self._preview_hides = None
-                self.edits = np.full(scan.hu.shape, NO_EDIT, np.uint8)
+                self.edits = edits
                 self.undo_stack = []
                 self._pieces_changed()
                 self.z_range = (0, scan.hu.shape[0])
@@ -322,6 +435,11 @@ class Session:
                 self.log(f"Patient details found ({len(scan.phi_found)} fields). They stay out of every file this app writes.")
         self._run("opening the scan", work, can_stop=True)
 
+    def _model_now(self):
+        """Tells one state of the model from another: its height, edits, fixes and which of the two it is."""
+        with self.lock:
+            return self.model_version, self.model, None if self.model == "found" else tuple(sorted(self.fix_keep.items()))
+
     def info(self):
         s = self.scan
         if s is None:
@@ -332,7 +450,9 @@ class Session:
                 "z_range": list(self.z_range), "settings": asdict(self.settings), "model": self.model,
                 "fix_sliders": self.fix_state() if self.auto_fixed is not None else None,
                 "edits": int((self.edits != NO_EDIT).sum()) if self.edits is not None else 0,
-                "extra": self.extra}
+                "extra": self.extra,
+                # the last export's files are of the model as it now is
+                "export_current": self.last_export_dir is not None and self.last_export_of == self._model_now()}
 
     # ---------- automatic step ----------
     def find_tissues(self, settings: dict):
@@ -341,87 +461,103 @@ class Session:
         known = {f.name for f in fields(seg.Settings)}
         # Older pages may still send the retired sliders. Keep the engine defaults.
         known -= {"bridge_cart_mm", "bridge_cart_hu", "cart_break_mm", "cart_faint_min_hu", "cage_inset_mm"}
+        # (join_cart_gaps, the retired checkbox, is no longer a setting at all)
         st = seg.Settings(**{k: v for k, v in settings.items() if k in known})
 
         def peek(**masks):
             # For show only: what's been found so far, drawn on the slices while the
             # search goes on. Weak references, so a mask the search has finished with
             # is freed at once instead of being kept for the view.
-            self.live = {k: weakref.ref(masks[n]) for k, n in
-                         ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium"), (5, "metal")) if n in masks}
-            self.job["live"] += 1
+            found = {k: weakref.ref(masks[n]) for k, n in
+                     ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium"), (5, "metal")) if n in masks}
+            with self.lock:
+                job = self._own()
+                self.live = found
+                job["live"] += 1
 
         def work():
             scan = self.scan
             tlog.logger.info("Settings: " + json.dumps(asdict(st), default=str))
-            lo, hi = self.job.get("usual") or (60, 180)
+            lo, hi = self._own().get("usual") or (60, 180)
             self.log(f"Finding bone, cartilage, discs, calcium and metal… (usually {_minutes(lo, hi)} for this scan, "
                      "longer on older or busy computers)")
-            self.live = {}
-            compute = self._compute_live = {}
+            with self.lock:
+                self._own()
+                self.live = {}
             try:
-                with accelerate.search(settings.get("processing", accelerate.DEFAULT_MODE), self.log, compute):
+                with accelerate.search(compute["mode"], self.log, compute):
                     self._find(scan, st, peek)
                 # kept only now that the model is this search's: a stopped or failed search
                 # leaves the record of the search the model on screen really came from
-                self.compute = dict(compute)
+                with self._commit():
+                    self.compute = dict(compute)
                 if compute["blur"] or compute["grow"]:
                     self.log(f"NVIDIA card used for {compute['blur']} smoothing and {compute['grow']} growing "
                              "steps of this search.")
             finally:
-                self._compute_live = None
-                self.live = None    # stopped or failed: the slices go back to the last real result
-        self._run("finding tissues", work, can_stop=True)
+                with self.lock:
+                    if not self._mine.job.stop.is_set():    # else stop() did this: what is there now is the next step's
+                        self._compute_live = None
+                        self.live = None    # failed: the slices go back to the last real result
+        mode = settings.get("processing")
+        compute = {"mode": mode if mode in accelerate.MODES else accelerate.DEFAULT_MODE}
+        with self.lock:
+            self._run("finding tissues", work, can_stop=True)
+            self._compute_live = compute        # from the start: never the last search's record next to this one
 
     def _find(self, scan, st, peek):
         m = seg.segment(scan.hu, scan.spacing, st, log=self.log, progress=self.progress,
                         description=scan.description, peek=peek)
         self.progress(0.99, "Putting the results together")
         lab = np.zeros(scan.hu.shape, np.uint8)
-        lab[m["bone"]] = 1
-        lab[m["cartilage"]] = 2
-        lab[m["discs"]] = 3
-        lab[m["calcium"]] = 4
-        lab[m["metal"]] = 5
+        for k, name in enumerate(("bone", "cartilage", "discs", "calcium", "metal"), 1):
+            stopping.check()
+            lab[m[name]] = k
         fixes = m["fixes"]
         pieces = seg.fix_pieces(fixes, scan.spacing)     # for the fix sliders
-        with self.lock:
+        stopping.check()
+        # a new search starts with every fix, set automatically. The model can't be switched meanwhile (set_model)
+        auto = _labels_without(lab, fixes, np.flatnonzero(fixes & seg.FIX_KIND)) if self.model == "found" else lab
+        stopping.check()
+        found = {"bone_ml": _ml(auto == 1, scan.spacing), "cartilage_ml": _ml(auto == 2, scan.spacing)}
+        stopping.check()
+        extra = {
+            "discs": int(ndi.label(m["discs"], np.ones((3, 3, 3), bool))[1]),
+            "calcium_spots": int(ndi.label(m["calcium"])[1]),
+            # metal found (screws, plates, wires...) and metal left out (at the skin, dye, shoulders)
+            "metal": m["metal_info"],
+            # possible skin markers that aren't metal (oil capsules, plastic markers): shown in 3D
+            "skin_markers": m.get("markers_info") or {"pieces": 0},
+            "gaps_repaired": {k: len(v) for k, v in m["repairs"].items()},
+            # short gaps in the cartilage, all left open, and where bone was joined across a gap:
+            # counted in the summary after a search, and listed in report.json
+            "cartilage_gaps_open": m.get("cartilage_gaps_open", []),
+            "bone_joins": m["repairs"]["bone"],
+            # where one vertebra meets the next, and places on the spine worth a look
+            "spine_joints": m.get("spine_joints", []),
+            "spine_notes": [n["text"] for n in m.get("spine_notes", [])],
+            # how much each automatic fix added (ml), whichever model is chosen
+            "fixes_ml": seg.fixes_ml(fixes, scan.spacing),
+            "bone_bridge_over_cartilage_voxels": int(np.count_nonzero(
+                fixes == (seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE))),
+            "loose_cartilage": m["loose_cartilage"][:20],
+            "loose_cartilage_count": len(m["loose_cartilage"]),
+            "grain_hu": m.get("grain_hu"),
+            "cartilage_search": m.get("cartilage_search"),
+            "left_out": m["left_out"],
+            "warnings": [*scan.warnings, *m["warnings"]],
+        }
+        with self._commit():
             self.auto_fixed, self.fixes, self.settings = lab, fixes, st
             for name in SKIN_PARTS:
                 sk = m.get(name)
                 setattr(self, name, sk if sk is not None and len(sk) else None)
-            self.fix_keep, self._fix_pieces = {}, pieces   # a new search starts with every fix, set automatically
-            self.auto = self._model_labels()
+            self.fix_keep, self._fix_pieces = {}, pieces
+            self.auto = auto
             self.live = None    # the finished result takes over from the preview in one step
             self._pieces_changed()
             self._kept_previews = {}     # previews of the last search's models are gone for good
-            self.extra = {
-                "discs": int(ndi.label(m["discs"], np.ones((3, 3, 3), bool))[1]),
-                "calcium_spots": int(ndi.label(m["calcium"])[1]),
-                # metal found (screws, plates, wires...) and metal left out (at the skin, dye, shoulders)
-                "metal": m["metal_info"],
-                # possible skin markers that aren't metal (oil capsules, plastic markers): shown in 3D
-                "skin_markers": m.get("markers_info") or {"pieces": 0},
-                "gaps_repaired": {k: len(v) for k, v in m["repairs"].items()},
-                # where cartilage was joined across a gap, or a gap was left open: marked in 3D
-                "cartilage_joins": m["repairs"]["cartilage"],
-                "cartilage_gaps_open": m.get("cartilage_gaps_open", []),
-                # where bone was joined across a gap: marked in 3D too
-                "bone_joins": m["repairs"]["bone"],
-                # where one vertebra meets the next, and places on the spine worth a look
-                "spine_joints": m.get("spine_joints", []),
-                "spine_notes": [n["text"] for n in m.get("spine_notes", [])],
-                # how much each automatic fix added (ml), whichever model is chosen
-                "fixes_ml": seg.fixes_ml(fixes, scan.spacing),
-                "bone_bridge_over_cartilage_voxels": int(np.count_nonzero(
-                    fixes == (seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE))),
-                "loose_cartilage": m["loose_cartilage"][:20],
-                "loose_cartilage_count": len(m["loose_cartilage"]),
-                "grain_hu": m.get("grain_hu"),
-                "cartilage_search": m.get("cartilage_search"),
-                "left_out": m["left_out"],
-                "warnings": [*scan.warnings, *m["warnings"]],
-            }
+            self.extra = extra
             # a whole-body scan starts as just the chest (the height sliders can take in more)
             n = scan.hu.shape[0]
             lo, hi = m["chest_range"]
@@ -432,16 +568,14 @@ class Session:
                 sz = scan.spacing[0]
                 self.log(f"Keeping the chest: {lo * sz:.0f}-{hi * sz:.0f} mm of the scan's {n * sz:.0f} mm. "
                          "Drag 'Keep this height' to take in more.")
-        with self.lock:
-            self.note("found bone and cartilage", bone_ml=_ml(self.auto == 1, scan.spacing),
-                      cartilage_ml=_ml(self.auto == 2, scan.spacing))
-            lists = ("cartilage_joins", "cartilage_gaps_open", "bone_joins", "spine_joints", "spine_notes")
-            ex = {k: v for k, v in self.extra.items() if k not in lists}
-            for k in lists:
-                ex[k] = len(self.extra.get(k) or [])
-            tlog.logger.info("Found: " + json.dumps(ex, default=str))
-            for w in self.extra.get("warnings") or []:
-                tlog.logger.warning("Shown to the user: " + str(w))
+            self.note("found bone and cartilage", **found)
+        lists = ("cartilage_gaps_open", "bone_joins", "spine_joints", "spine_notes")
+        ex = {k: v for k, v in extra.items() if k not in lists}
+        for k in lists:
+            ex[k] = len(extra.get(k) or [])
+        tlog.logger.info("Found: " + json.dumps(ex, default=str))
+        for w in extra.get("warnings") or []:
+            tlog.logger.warning("Shown to the user: " + str(w))
         self.log("Done. Check the slices, touch up anything that's off, then preview in 3D.")
 
     def labels(self):
@@ -458,15 +592,7 @@ class Session:
         if self.fixes is None:
             return self.auto_fixed
         off = self._fixes_off()
-        if off.size == 0:
-            return self.auto_fixed
-        lab = self.auto_fixed.copy()
-        flat = lab.reshape(-1)
-        flags = self.fixes.reshape(-1)[off]
-        flat[off] = 0
-        for flag, label in ((seg.FIX_WAS_BONE, 1), (seg.FIX_WAS_CARTILAGE, 2), (seg.FIX_WAS_DISC, 3)):
-            flat[off[(flags & flag) != 0]] = label
-        return lab
+        return self.auto_fixed if off.size == 0 else _labels_without(self.auto_fixed, self.fixes, off)
 
     def fix_pieces(self):
         """Each kind of automatic fix split into its pieces (see seg.fix_pieces), worked
@@ -475,18 +601,19 @@ class Session:
             self._fix_pieces = seg.fix_pieces(self.fixes, self.scan.spacing)
         return self._fix_pieces
 
-    def _fixes_off(self):
+    def _fixes_off(self, keep=None):
         """Flat indices of the voxels the automatic fixes added that the chosen model
         leaves out: all of them in the model as found, the pieces turned down in the
-        model with the fixes."""
+        model with the fixes. keep: a setting to try instead of self.fix_keep."""
+        keep = self.fix_keep if keep is None else keep
         if self.fixes is None:
             return np.zeros(0, np.int64)
         if self.model == "found":
             return np.flatnonzero(self.fixes & seg.FIX_KIND)
-        if not self.fix_keep:
+        if not keep:
             return np.zeros(0, np.int64)
         fp = self.fix_pieces()
-        off = [fp[k]["idx"][fp[k]["starts"][n]:] for k, n in self.fix_keep.items() if k in fp]
+        off = [fp[k]["idx"][fp[k]["starts"][n]:] for k, n in keep.items() if k in fp]
         return np.sort(np.concatenate(off)) if off else np.zeros(0, np.int64)
 
     def _hidden_fixes(self, box):
@@ -514,8 +641,7 @@ class Session:
     def fix_state(self):
         """For the fix sliders: per kind of fix, how many pieces it made, how many the
         model with the fixes keeps (smallest first), and each piece's length and size,
-        shortest first. joins_off: which of the joins listed in extra (cartilage_joins,
-        bone_joins) that model leaves open."""
+        shortest first."""
         fp = self.fix_pieces()
         if fp is None:
             return None
@@ -526,27 +652,23 @@ class Session:
             kinds[name] = {"words": words, "total": n, "kept": int(self.fix_keep.get(name, n)),
                            "length_mm": [round(float(v), 1) for v in d["length_mm"]],
                            "ml": [round(float(v), 3) for v in d["ml"]]}
-        return {"kinds": kinds, "auto": not self.fix_keep, "joins_off": self.joins_off()}
+        return {"kinds": kinds, "auto": not self.fix_keep, "bone_joins_open": len(self.joins_off()["bone_joins"])}
 
     def joins_off(self):
         """Which joins (as listed in extra) the model with the fixes leaves open because
-        their piece was turned down: {"cartilage_joins": [i, ...], "bone_joins": [...]}."""
-        out = {"cartilage_joins": [], "bone_joins": []}
+        their piece was turned down: {"bone_joins": [i, ...]}. For report.json."""
+        out = {"bone_joins": []}
         fp = self.fix_pieces()
-        if fp is None or not self.fix_keep:
+        if fp is None or "bridged" not in self.fix_keep:
             return out
-        shape = self.scan.hu.shape
-        for key, kind in (("cartilage_joins", "joined"), ("bone_joins", "bridged")):
-            if kind not in self.fix_keep:
-                continue
-            kept = self.fix_keep[kind]
-            for i, g in enumerate(self.extra.get(key) or []):
-                mid = np.round((np.asarray(g["from_voxel"], float) + np.asarray(g["to_voxel"], float)) / 2)
-                r = seg.fix_piece_at(fp[kind], mid, shape)
-                if r < 0 or r >= kept:
-                    # no piece there: what the join added was taken by a later step, so it
-                    # counts as open once this kind is turned down at all
-                    out[key].append(i)
+        kept = self.fix_keep["bridged"]
+        for i, g in enumerate(self.extra.get("bone_joins") or []):
+            mid = np.round((np.asarray(g["from_voxel"], float) + np.asarray(g["to_voxel"], float)) / 2)
+            r = seg.fix_piece_at(fp["bridged"], mid, self.scan.hu.shape)
+            if r < 0 or r >= kept:
+                # no piece there: what the join added was taken by a later step, so it
+                # counts as open once this kind is turned down at all
+                out["bone_joins"].append(i)
         return out
 
     def set_fix_keep(self, keep):
@@ -555,7 +677,9 @@ class Session:
         is unchanged, and None (or {}) puts every kind back to all of its pieces, as set
         automatically. Only the model with the fixes uses this; hand edits stay on top.
         The same search: nothing is looked for again. Allowed while a 3D preview is being
-        built (that preview is then shown as out of date), never during other steps."""
+        built (that preview is then shown as out of date), never during other steps. The new
+        labels are worked out first and everything is stored together: if that fails, or
+        there is no room for it yet, the setting and the model both stay as they were."""
         with self.lock:
             if self.job["busy"] and self.job["task"] != "building the 3D preview":
                 raise Busy("Wait for the current step to finish")
@@ -574,17 +698,22 @@ class Session:
                     new[name] = n
             if new == self.fix_keep:
                 return self.fix_state()
-            self.fix_keep = new
+            auto = self.auto
             if self.model != "found":
-                self.auto = self._model_labels()
+                off = self._fixes_off(new)
+                if off.size:
+                    self._room_for_big_work()      # a copy of all the labels
+                auto = _labels_without(self.auto_fixed, self.fixes, off) if off.size else self.auto_fixed
+            # the whole setting each time, so the one history step kept while dragging says it all
+            info = {name: f"{n} of {len(fp[name]['length_mm'])} pieces" for name, n in new.items()}
+            action = "set the automatic fixes" if new else "put the automatic fixes back as set automatically"
+            self.fix_keep, self.auto = new, auto
+            if self.model != "found":
                 self._pieces_changed()
             else:
                 # the model as found doesn't change, but a 3D preview kept of the model with
                 # the fixes no longer shows it
                 self._kept_previews.pop("fixed", None)
-            # the whole setting each time, so the one history step kept while dragging says it all
-            info = {name: f"{n} of {len(fp[name]['length_mm'])} pieces" for name, n in new.items()}
-            action = "set the automatic fixes" if new else "put the automatic fixes back as set automatically"
             if self.history and self.history[-1]["action"] == action and new:
                 self.history.pop()          # a slider dragged: one step in the history, not one per move
             self.note(action, **(info if new else {}))
@@ -634,6 +763,7 @@ class Session:
                 raise ValueError("Find bone and cartilage first")
             if model == self.model:
                 return {"changed": False, "parts": None}
+            self._room_for_big_work()
             if shown and self.preview_current() and self.preview_info.get("model") == self.model:
                 hides = self._hides()
                 # after click deletes, the split they were numbered by is kept too: worked out
@@ -725,10 +855,8 @@ class Session:
             lb = np.where(e != NO_EDIT, e, lb)
             if faint and live is None and s.modality == "CT":
                 # Compare the original CT value to the applied clear threshold.
-                # Hand paint and artificial bridges are not detected tissue.
+                # Hand paint is not detected tissue.
                 weak = (lb == 2) & (e == NO_EDIT) & (img < self.settings.cart_lo_hu)
-                if fx is not None:
-                    weak &= (_cut(fx, None, axis, i, s.spacing)[0] & seg.FIX_KIND) != seg.FIX_JOINED
                 lb[weak] = FAINT_SHOWN
             if fixes and live is None and fx is not None:
                 f = _cut(fx, None, axis, i, s.spacing)[0] & seg.FIX_KIND
@@ -799,7 +927,13 @@ class Session:
         self.preview_info.pop("size_mm", None)
         self.preview_info.pop("size_with_skin_metal_mm", None)
 
-    def ensure_pieces(self, progress=None):
+    def _room_for_big_work(self):
+        """Before work on the whole scan that a click starts. Such work needs a lot of memory,
+        and so does a stopped step until its thread has ended: never both at once."""
+        if any(j.stop.is_set() and j.thread.is_alive() for j in self._jobs):
+            raise Busy("The step you stopped is still finishing up. Try again in a moment.")
+
+    def ensure_pieces(self):
         """The model split into separate bones (spine, each rib, breastbone...) and
         the connected pieces of cartilage, discs and calcium. Tissue painted in by
         hand makes pieces of its own, so deleting a painted bit never takes the
@@ -808,23 +942,41 @@ class Session:
         is edited or found again."""
         with self.lock:
             if self.pieces is None:
-                lab = self.labels()
-                if lab is None:
-                    raise ValueError("Find tissues first")
-                hand = (self.edits != NO_EDIT) & (self.edits != self.auto)
-                self.pieces = pieceslib.split_all(lab, self.scan.spacing, progress, self.chest, hand,
-                                                  joints=self.extra.get("spine_joints"))
+                self._room_for_big_work()
+                self.pieces = self._split()()
             return self.pieces
+
+    def _split(self, progress=None):
+        """The split of the model as it is now (see ensure_pieces), as a function (to call once)
+        that works it out without touching this session, so it needs no lock. Only the hand
+        edits are copied here, as they are changed in place (self.auto never is): Stop waits
+        while the lock is held."""
+        with self.lock:
+            if self.auto is None:
+                raise ValueError("Find tissues first")
+            auto, edits = self.auto, self.edits.copy()
+            split = partial(pieceslib.split_all, spacing=self.scan.spacing, progress=progress, chest=self.chest,
+                            joints=self.extra.get("spine_joints"))
+
+        def work():
+            nonlocal auto, edits
+            hand = edits != NO_EDIT
+            stopping.check()
+            lab = np.where(hand, edits, auto)
+            stopping.check()
+            hand &= edits != auto
+            del auto, edits           # not needed for the split, which takes a lot of memory
+            return split(lab, hand=hand)
+        return work
 
     def delete_blob(self, axis, i, col, row, force=False):
         """Delete the bone (or piece of cartilage, disc or calcium) under a click
         on a slice: one rib, the breastbone, the spine... not everything joined to it."""
         s = self.scan
-        lab = self.labels()
-        if lab is None:
+        if self.auto is None:
             raise ValueError("Find tissues first")
         z, y, x = _to_voxel(s.hu.shape, axis, int(i), int(col), int(row))
-        if int(lab[z, y, x]) == 0:
+        if not self._effective(np.ravel_multi_index(([z], [y], [x]), s.hu.shape)).any():
             return {"deleted": 0, "message": "Nothing there to delete"}
         pc = self.ensure_pieces()
         pid = pc.at(z, y, x) if pc is not None else 0
@@ -845,6 +997,8 @@ class Session:
         zyx = np.unravel_index(idx, shape)
         pad = 12                       # joins and sealed ends reach a few mm past the piece
         box = tuple(slice(max(0, int(c.min()) - pad), min(n, int(c.max()) + pad + 1)) for c, n in zip(zyx, shape))
+        if np.prod([b.stop - b.start for b in box]) > BIG_WORK:      # the spine, say
+            self._room_for_big_work()
         hidden = self._hidden_fixes(box)
         if hidden is None:
             return idx
@@ -873,6 +1027,8 @@ class Session:
             pc = self.ensure_pieces()
             if pc is None:
                 return {"deleted": 0, "message": "Nothing there to delete"}
+            if pc.ids.size > BIG_WORK:           # the piece is looked for in the whole box holding tissue
+                self._room_for_big_work()
             pid = int(pid)
             if not 0 < pid < len(pc.names):
                 return {"deleted": 0, "message": "Nothing there to delete"}
@@ -881,8 +1037,7 @@ class Session:
                 return {"needs_confirm": True, "ml": round(ml, 1), "label": name, "piece": pid,
                         "gen": self.pieces_gen}
             idx = pc.voxels(pid, self.scan.hu.shape)
-            lab = self.labels().reshape(-1)
-            idx = idx[lab[idx] != 0]
+            idx = idx[self._effective(idx) != 0]
             if idx.size == 0:
                 return {"deleted": 0, "message": "That piece is already deleted"}
             idx = self._with_hidden_fixes(idx)
@@ -933,14 +1088,15 @@ class Session:
             self.note("cleared all hand edits")
 
     def set_range(self, lo, hi):
-        n = self.scan.hu.shape[0]
-        lo, hi = max(0, int(lo)), min(n, int(hi))
-        if hi - lo < 2:
-            raise ValueError("Keep at least two slices")
-        self.z_range = (lo, hi)
-        self._preview_outdated()
-        self.range_by_hand = True
-        self.note("kept a height band", slices=f"{lo}-{hi}")
+        with self.lock:      # all in one step: a search storing its automatic height comes wholly before or after
+            n = self.scan.hu.shape[0]
+            lo, hi = max(0, int(lo)), min(n, int(hi))
+            if hi - lo < 2:
+                raise ValueError("Keep at least two slices")
+            self.z_range = (lo, hi)
+            self.range_by_hand = True
+            self._preview_outdated()
+            self.note("kept a height band", slices=f"{lo}-{hi}")
 
     # ---------- meshes ----------
     def _masks(self, coarse=False, z_range=None):
@@ -955,10 +1111,10 @@ class Session:
         def work():
             self.log("Building the 3D preview…")
             version = self.model_version     # before anything is read: a change from here on is caught
-            # The height range is read once. The surfaces, the map from a click on them to the
-            # slices and the gap marks must all be of the same slices, also when the height
-            # sliders move while this is being built (the page then shows this preview as out
-            # of date, and a click on it must still land on the spot that was clicked).
+            # The height range is read once. The surfaces and the map from a click on them to the
+            # slices must be of the same slices, also when the height sliders move while this is
+            # being built (the page then shows this preview as out of date, and a click on it
+            # must still land on the spot that was clicked).
             kept = self.z_range
             self.progress(0.0, "Making the bone and cartilage surfaces")
             masks, spacing = self._masks(coarse=True, z_range=kept)
@@ -970,27 +1126,26 @@ class Session:
             if not placed:                      # only crumbs too small to draw were left
                 self._no_preview(done)
             self.progress(0.82, "Telling the separate bones apart")
-            pc = self.ensure_pieces(lambda t: self.progress(0.82, t))
-            gen = self.pieces_gen
+            with self.lock:       # only to look: the split itself is slow, and Stop must not wait for it
+                pc, gen = self.pieces, self.pieces_gen
+                split = self._split(lambda t: self.progress(0.82, t)) if pc is None else None
+            if split:
+                pc = split()
+            del split
             self.progress(0.9, "Simplifying the model for the screen")
             face_ids = self._face_pieces(raw, placed, pc, kept)
             parts, _ = viewer.parts_payload(placed, {"bone": 110_000, "spine": 60_000, "cartilage": 60_000,
                                                      "calcium": None, "metal": None},
                                             face_ids=face_ids)
-            self._preview_hides = None       # this preview is built without the deleted bones
             info = {"gen": gen, "names": pc.names if pc else [],
                     "ml": [round(float(v), 2) for v in pc.ml] if pc else [], "model": self.model,
                     "left_out": meshlib.left_out_note(placed)}
-            self._screen = self._screen_map(raw, placed, kept)
-            if self._screen is not None:
+            screen = self._screen_map(raw, placed, kept)
+            if screen is not None:
                 # where the preview draws the voxels, so a click on the model can show its slices
-                off, shift = self._screen
+                off, shift = screen
                 info["slice_map"] = {"offset_zyx": off.tolist(), "shift_xyz": shift.tolist()}
-            marks = self._gap_marks(kept)
-            if marks:       # for show only: never part of the print files
-                for p in viewer.parts_payload(marks, {})[0]:
-                    parts.append(dict(p, onTop=True))       # also seen faintly through bone in front
-            skin = {name: self._skin_metal_mesh(kept, self._screen, name=name) for name in SKIN_PARTS}
+            skin = {name: self._skin_metal_mesh(kept, screen, name=name) for name in SKIN_PARTS}
             skin = {name: m for name, m in skin.items() if m is not None}
             if skin:
                 # for show too: in the print files only when chosen at export
@@ -1000,50 +1155,23 @@ class Session:
             sizes = {"size_mm": meshlib.assembly_size(placed)}
             if skin:
                 sizes["size_with_skin_metal_mm"] = meshlib.assembly_size({**placed, **skin})
-            with self.lock:
+            with self._commit():
                 # Both sizes go up together, and only if the model hasn't changed since this
                 # was started (say the height sliders moved): then the page shows this preview
                 # as out of date, never as the model. A change takes the lock too
                 # (_preview_outdated), so it comes wholly before this or wholly after.
                 if self.model_version == version:
                     info.update(sizes)
-                self.preview_info = info
-            done(parts)
-            self.note("built the 3D preview")
+                self.preview_info, self._screen = info, screen
+                self._preview_hides = None       # this preview is built without the deleted bones
+                if self.pieces is None and self.pieces_gen == gen:
+                    self.pieces = pc             # still the split of the model as it is
+                done(parts)
+                self.note("built the 3D preview")
             self.log("3D preview ready.")
             if info["left_out"]:
                 self.log("Warning: " + info["left_out"])
         self._run("building the 3D preview", work, can_stop=True)
-
-    def _gap_marks(self, z_range, radius_mm=5.0):
-        """Small balls where cartilage was joined across a gap ("joins") or a gap was
-        left open ("gaps"), and where bone was joined across a gap ("bone_joins"),
-        placed where the 3D preview draws that spot. All are places to check against
-        the slices: a join can hide a real separation, and an open gap can be faint
-        cartilage the rules missed. In the model as found nothing was joined, so the
-        joins show as gaps ("gaps", "bone_gaps")."""
-        import trimesh
-        if self._screen is None:
-            return {}
-        off, shift = self._screen
-        lo, hi = z_range
-        fixed = self.model != "found"
-        off_joins = self.joins_off() if fixed else {}
-        found = {}
-        for joined, opened, key in (("joins", "gaps", "cartilage_joins"), ("gaps", "gaps", "cartilage_gaps_open"),
-                                    ("bone_joins", "bone_gaps", "bone_joins")):
-            left_open = set(off_joins.get(key, []))
-            for i, g in enumerate(self.extra.get(key) or []):
-                mid = (np.asarray(g["from_voxel"], float) + np.asarray(g["to_voxel"], float)) / 2
-                if not lo <= mid[0] < hi:
-                    continue
-                # a join turned down with its slider is an open gap in this model, as in the model as found
-                balls = found.setdefault(joined if fixed and i not in left_open else opened, [])
-                mm = ((mid - off) * np.asarray(self.scan.spacing))[::-1] + shift
-                ball = trimesh.creation.icosphere(subdivisions=2, radius=radius_mm)
-                ball.apply_translation(mm)
-                balls.append(ball)
-        return {name: trimesh.util.concatenate(balls) for name, balls in found.items() if balls}
 
     def _skin_metal_voxels(self, z_range, name="skin_metal"):
         """What was found on the skin, in the slices z_range: (N, 3) z/y/x voxels of the
@@ -1081,8 +1209,9 @@ class Session:
     def _no_preview(self, done):
         """Nothing is left to draw: clear any old model and say so plainly, rather
         than show an empty view as if it were a finished model."""
-        self.preview_info, self._screen = {}, None
-        done([])
+        with self._commit():
+            self.preview_info, self._screen = {}, None
+            done([])
         raise ValueError("Nothing left to show in 3D: no bone or cartilage is left in the chosen height "
                          "range. Undo the last delete, widen the height range, or open the scan again.")
 
@@ -1149,6 +1278,7 @@ class Session:
         that the 3D preview shows inside a loop drawn on it, front to back. apply=False
         only says how much that would be. One step to undo."""
         with self.lock:
+            self._room_for_big_work()
             lab = self.labels()
             if lab is None:
                 raise ValueError("Find tissues first")
@@ -1187,6 +1317,7 @@ class Session:
         bone (on grainy scans noise leaves hundreds of them). Real costal cartilage runs
         from a rib, so it is left alone. One step to undo."""
         with self.lock:
+            self._room_for_big_work()
             lab = self.labels()
             if lab is None:
                 raise ValueError("Find tissues first")
@@ -1270,7 +1401,8 @@ class Session:
             self.last_export_dir = None   # until this export is saved in full
             self.log("Building full-detail print files…")
             self.progress(0.0, "Making the bone and cartilage surfaces")
-            version = self.model_version     # before anything is read: a change from here on is caught
+            export_of = self._model_now()
+            version = export_of[0]           # before anything is read: a change from here on is caught
             kept = self.z_range      # read once: the files and report.json must name the same slices
             has_skin = any(self._skin_metal_voxels(kept, name) is not None for name in SKIN_PARTS)
             masks, spacing = self._masks(z_range=kept)
@@ -1313,8 +1445,8 @@ class Session:
             repair_info = seg.export_fixes(self.fixes, kept, self.auto, self.edits, NO_EDIT, self.model == "found")
             report = {**repair_info, "made_with": "ribprint desktop app", "processing": self.compute.copy(), "scale": float(scale),
                       "model": MODELS[self.model],
-                      **({"model_note": AS_FOUND_NOTE + " The joins listed in cartilage_joins and bone_joins "
-                          "are in the model with the fixes only: in this one they are open gaps."}
+                      **({"model_note": AS_FOUND_NOTE + " The joins listed in bone_joins are in the "
+                          "model with the fixes only: in this one they are open gaps."}
                          if self.model == "found" else {}),
                       **({"model_note": TURNED_DOWN_NOTE.format(", ".join(down)) + " The joins listed in "
                           "fix_joins_left_open are open gaps in this model."} if down else {}),
@@ -1371,7 +1503,7 @@ class Session:
                 json.dump(report, f, indent=2, default=float)
             unfinished.clear()       # all of it is saved
             self.last_report = report
-            self.last_export_dir = out_dir
+            self.last_export_dir, self.last_export_of = out_dir, export_of
             tlog.logger.info("Print files: " + json.dumps(
                 {"files": sorted(os.listdir(out_dir)), "parts": report["parts"]}, default=float))
             self.note("exported the print files", scale=float(scale), model=self.model,
@@ -1381,7 +1513,7 @@ class Session:
                 # the size is the model's only if nothing has changed since this was started
                 # (say the height sliders moved): else the page doesn't show it as the model's
                 current = self.model_version == version
-            self.job["result"] = {"folder": out_dir, "files": sorted(os.listdir(out_dir)), "model": self.model,
+            self._own()["result"] = {"folder": out_dir, "files": sorted(os.listdir(out_dir)), "model": self.model,
                                   "hollows_filled": report.get("hollows_filled"), "turned_down": down,
                                   "skin_metal": any(n in placed for n in SKIN_PARTS), "current": current,
                                   # which print the size is of: with no metal at the skin in the
@@ -1409,12 +1541,23 @@ class Session:
                                  + _skipped_words(summary))
             msg = f"Wrote {n} scan slices without patient details to {out_dir}. " + _skipped_words(summary)
             self.log(msg)
-            self.job["result"] = {"folder": out_dir, "copied": n, "message": msg.strip(),
+            self._own()["result"] = {"folder": out_dir, "copied": n, "message": msg.strip(),
                                   "skipped": _skipped_words(summary)}
         self._run("making an anonymous copy", work)
 
 
 # ---------- helpers ----------
+def _labels_without(lab, fixes, off):
+    """A copy of the labels with the fixes at flat indices off taken back out. Tissue a fix
+    was drawn over is given back."""
+    out = lab.copy()
+    flat, flags = out.reshape(-1), fixes.reshape(-1)[off]
+    flat[off] = 0
+    for flag, label in ((seg.FIX_WAS_BONE, 1), (seg.FIX_WAS_CARTILAGE, 2), (seg.FIX_WAS_DISC, 3)):
+        flat[off[(flags & flag) != 0]] = label
+    return out
+
+
 def scan_facts(scan, folder="", series_uid=None):
     """What the troubleshooting log may say about a scan: its size and spacing and
     the kind of series (known scan words only). Never names, dates, IDs or tags."""

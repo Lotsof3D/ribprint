@@ -24,7 +24,8 @@ import sys
 import time
 
 import numpy as np
-from scipy import ndimage as ndi
+
+from .stopping import check, ndi
 
 _active = ContextVar("ribprint_gpu", default=None)
 MIB = 1 << 20
@@ -55,6 +56,7 @@ clock = time.perf_counter                       # under a name of its own, so th
 # The Processing choice of a search when none was made (the page selects the same one,
 # and a test holds the two together). "auto": a card is used when it passes the check.
 DEFAULT_MODE = "auto"
+MODES = ("auto", "gpu", "cpu")
 
 
 class GpuError(RuntimeError):
@@ -191,6 +193,7 @@ class Driver:
                     # shape or a square in the slice (modes 0 and 1), or along a line (mode 2)
                     taps = 2 * radius + 1 if name == "blur" or axis == 2 else (5, 9)[axis]
                     while first.value < part.size:      # the driver reads `first` anew at every launch
+                        check()     # Stop is noticed between launches: each one is waited for
                         first.value += self.launch((name, axis), params, part.size - first.value, taps, most_voxels)
                     a, b = b, a
                 self.call("cuMemcpyDtoH_v2", ptr(result[start:].ctypes.data),
@@ -262,7 +265,7 @@ def _why(error, otherwise):
 def search(mode, log, state):
     """Run a tissue search inside this: its smoothing and growing go to the NVIDIA card
     when there is one that passes the check, and `state` says what was used."""
-    job = Search(mode if mode in ("auto", "gpu", "cpu") else DEFAULT_MODE, log)
+    job = Search(mode if mode in MODES else DEFAULT_MODE, log)
     state.clear()
     state.update(job.state)
     job.state = state

@@ -26,11 +26,6 @@ def main():
                    help="voxel inside cartilage the tool missed (repeatable)")
     p.add_argument("--scale", type=float, default=1.0, help="1.0 = life size")
     p.add_argument("--smooth", type=int, default=15, help="smoothing strength (0 = raw voxel steps)")
-    joins = p.add_mutually_exclusive_group()
-    joins.add_argument("--join-cartilage-gaps", action="store_true",
-                       help="add synthetic bridges that may hide real cartilage separations")
-    joins.add_argument("--leave-cartilage-gaps", action="store_true",
-                   help="don't join cartilage pieces across short gaps; just list the gaps in report.json")
     p.add_argument("--no-cartilage-noise-compensation", action="store_true",
                    help="turn off automatic compensation for grainy scans")
     p.add_argument("--no-discs", action="store_true", help="don't add spinal discs to the cartilage file")
@@ -85,7 +80,7 @@ def main():
     s = segment.Settings(bone_hu=a.bone_hu, cart_lo_hu=a.cart_lo, cart_hi_hu=a.cart_hi,
                          find_discs=not a.no_discs, find_calcium=not a.no_calcium, find_metal=not a.no_metal,
                          calc_hu=a.calcium_hu, calc_peak_hu=a.calcium_hu + 100,
-                         keep_shoulders=a.keep_shoulders, join_cart_gaps=a.join_cartilage_gaps,
+                         keep_shoulders=a.keep_shoulders,
                          auto_cart_noise=not a.no_cartilage_noise_compensation)
     def log(msg):
         print(msg, flush=True)

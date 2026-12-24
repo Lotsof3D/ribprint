@@ -479,28 +479,24 @@ def test_thin_loose_piece_is_not_left_blocky():
 
 def test_slipping_rib_gaps(verbose=False):
     """Slipping rib: a rib-9 cartilage that has come apart (muscle in a ~6 mm gap) must
-    stay apart, never be joined. Faint cartilage elsewhere is joined on request, and
-    every join is listed; with joining off the same spots are listed as gaps left open
-    and the cartilage isn't changed there."""
+    stay apart. Cartilage is never joined: short gaps with faint tissue in them are left
+    open and listed, and no fix is recorded on cartilage."""
     vol, truth = make_phantom.build(return_truth=True, defects=True, slipping_rib=True)
     _cut, end_a, end_b = make_phantom.slipping_rib_cut()
 
     def vox(p):
         return (int(round(p[2] / make_phantom.SZ)), int(round(p[1] / make_phantom.SY + make_phantom.NY / 2)),
                 int(round(p[0] / make_phantom.SX + make_phantom.NX / 2)))
-    on = segment.segment(vol, SP, segment.Settings(join_cart_gaps=True))
-    off = segment.segment(vol, SP)
-    for m in (on, off):
-        lab = ndi.label(m["cartilage"], np.ones((3, 3, 3)))[0]
-        a, b = lab[vox(end_a)], lab[vox(end_b)]
-        assert a > 0 and a != b, (a, b)            # found, and the two ends not joined
-    joins = on["repairs"]["cartilage"]
-    assert joins and off["repairs"]["cartilage"] == []
-    assert [g["from_voxel"] for g in off["cartilage_gaps_open"]] == [g["from_voxel"] for g in joins]
-    extra_off = (off["cartilage"] & ~on["cartilage"]).sum()
-    assert extra_off < 0.01 * on["cartilage"].sum(), extra_off
+    m = segment.segment(vol, SP)
+    lab = ndi.label(m["cartilage"], np.ones((3, 3, 3)))[0]
+    a, b = lab[vox(end_a)], lab[vox(end_b)]
+    assert a > 0 and a != b, (a, b)            # found, and the two ends not joined
+    gaps = m["cartilage_gaps_open"]
+    assert gaps and list(m["repairs"]) == ["bone"]
+    assert all(g["median_hu"] > 65 and g["to"] in ("bone", "cartilage") for g in gaps), gaps
+    assert not (m["fixes"][m["cartilage"]] & segment.FIX_KIND).any()
     if verbose:
-        print(f"slipping rib: ends apart; {len(joins)} faint spot(s) joined, or listed as open when joining is off")
+        print(f"slipping rib: ends apart; {len(gaps)} faint spot(s) left open and listed")
 
 
 def test_metal_found_as_its_own_part(verbose=False):
@@ -593,9 +589,9 @@ def test_metal_bright_dye_is_not_metal(verbose=False):
     assert m["left_out"]["contrast_ml"] > 0
 
 
-def test_cartilage_joins_one_bone_only():
-    """A loose cartilage piece between two ribs joins the nearer one only: joining
-    it to both would tie two ribs together."""
+def test_cartilage_gap_to_the_nearer_bone_only():
+    """A loose cartilage piece between two ribs has one gap listed, to the nearer one:
+    the other is the space to the next rib."""
     from ribprint import repair
     shape, sp = (30, 30, 80), (1.0, 1.0, 1.0)
     hu = np.full(shape, 90.0, np.float32)          # brighter than muscle all along
@@ -604,25 +600,29 @@ def test_cartilage_joins_one_bone_only():
     bone[10:20, 10:20, 60:75] = True               # rib B
     cart = np.zeros(shape, bool)
     cart[12:18, 12:18, 19:52] = True               # 7 mm from A, 8 mm from B
-    out, joins = repair.bridge_gaps(cart, hu, sp, 12.0, 65.0, other=bone)
-    assert len(joins) == 1 and joins[0]["to"] == "bone" and joins[0]["to_voxel"][2] < 15, joins
-    assert out[:, :, 13:18].any() and not out[:, :, 53:59].any()      # joined to A only
+    before = cart.copy()
+    gaps = repair.open_gaps(cart, hu, sp, 12.0, 65.0, bone)
+    assert len(gaps) == 1 and gaps[0]["to"] == "bone" and gaps[0]["to_voxel"][2] < 15, gaps
+    assert np.array_equal(cart, before)
+    # bone is joined, once, and only across the gap
+    out, joins = repair.bridge_gaps(bone | cart, hu, sp, 8.5, 65.0)
+    assert len(joins) == 1 and joins[0]["to"] == "bone" and out[:, :, 13:18].any() and not out[:, :, 53:59].any()
+    assert (out & (bone | cart)).sum() == (bone | cart).sum()
 
 
-def test_dark_section_blocks_cartilage_bridge():
+def test_dark_section_in_a_cartilage_gap_is_said():
+    """A gap with a dark stretch in it (more like a real separation) says how wide that is."""
     from ribprint import repair
     cart = np.zeros((12, 12, 50), bool)
     cart[4:8, 4:8, 2:20] = True
     cart[4:8, 4:8, 29:48] = True
     hu = np.full(cart.shape, 95, np.float32)
     hu[:, :, 23:25] = 30
-    held = []
-    out, joins = repair.bridge_gaps(cart, hu, (1, 1, 1), 12, 65, other=np.zeros_like(cart), held_open=held)
-    assert not joins and np.array_equal(out, cart)
-    assert len(held) == 1 and held[0]["median_hu"] > 65 and held[0]["dark_span_mm"] >= 1
+    gaps = repair.open_gaps(cart, hu, (1, 1, 1), 12, 65, np.zeros_like(cart))
+    assert len(gaps) == 1 and gaps[0]["median_hu"] > 65 and gaps[0]["dark_span_mm"] >= 1
     hu.fill(95)
-    out, joins = repair.bridge_gaps(cart, hu, (1, 1, 1), 12, 65, other=np.zeros_like(cart))
-    assert len(joins) == 1 and joins[0]["median_hu"] == 95 and ndi.label(out)[1] == 1
+    gaps = repair.open_gaps(cart, hu, (1, 1, 1), 12, 65, np.zeros_like(cart))
+    assert len(gaps) == 1 and gaps[0]["median_hu"] == 95 and "dark_span_mm" not in gaps[0]
 
 
 def test_vertebrae_and_thin_discs(verbose=False):
@@ -929,8 +929,8 @@ if __name__ == "__main__":
     test_anterior_wall_guard()
     test_sealed_hollows_filled(verbose=True)
     test_bone_cut_by_the_scan_edge_is_filled()
-    test_cartilage_joins_one_bone_only()
-    test_dark_section_blocks_cartilage_bridge()
+    test_cartilage_gap_to_the_nearer_bone_only()
+    test_dark_section_in_a_cartilage_gap_is_said()
     test_vertebrae_and_thin_discs(verbose=True)
     test_metal_found_as_its_own_part(verbose=True)
     test_metal_bright_dye_is_not_metal(verbose=True)

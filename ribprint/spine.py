@@ -34,9 +34,9 @@ unusually close), so the slices can be checked there.
 from __future__ import annotations
 
 import numpy as np
-from scipy import ndimage as ndi
 
 from . import pieces
+from .stopping import check, ndi
 
 LOOK_MM = 5.0          # bright end plates are looked for this far above and below a spot
 BLUR_MM = 1.5          # in-slice blur before scoring (the scan's own grain would score too)
@@ -157,6 +157,7 @@ def find_joints(hu, bone, discs, spacing, log=None):
     up = np.full(img.shape, -1e4, np.float32)
     down = np.full(img.shape, -1e4, np.float32)
     for i in range(1, h + 1):
+        check()
         np.maximum(up[i:], img[:-i], out=up[i:])
         np.maximum(down[:-i], img[i:], out=down[:-i])
     dark = np.minimum(up, down) - img       # how much darker than the bone above AND below
@@ -305,6 +306,7 @@ def _end_plates(piece, sl, img, body, spacing):
     ys, xs = np.nonzero(inb.any(0))
     con, pl = [], []
     for y, x in zip(ys, xs):
+        check()
         zs = np.flatnonzero(piece[:, y, x]) + z0
         bot, top = int(zs.min()), int(zs.max())
         if bot - reach < 0 or top + reach >= nz:

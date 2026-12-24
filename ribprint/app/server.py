@@ -96,17 +96,28 @@ class App:
         self._update_lock = threading.Lock()
 
     def replace_preview(self, start_job, rebuilding=False):
-        """Invalidate geometry and its metadata together before the worker starts."""
+        """Start a step that makes the 3D model out of date: its geometry and metadata go
+        together, before the step can store anything (that needs the lock held here). If the
+        step is stopped, they come back as they were, so stopping changes nothing. If it
+        fails, they stay gone."""
         session = self.session
         with session.lock:
             if session.job["busy"]:
                 raise Busy("Wait for the current step to finish")
+            old = (self.preview_parts, session.preview_info, session._screen, session._kept_previews)
+            version = session.model_version
+
+            def put_back():
+                self.preview_parts, session.preview_info, session._screen, session._kept_previews = old
+                if session.model_version != version:
+                    session._drop_size()      # edited meanwhile: shown as out of date, as after any edit
+            start_job()
+            session.when_stopped(put_back)
             self.preview_parts = None
             session.preview_info = {}
             session._screen = None
             if not rebuilding:
-                session._kept_previews.clear()
-            start_job()
+                session._kept_previews = {}
 
     def update_info(self) -> dict:
         """Is a newer ribprint out? Asks GitHub once per run, only if the user
@@ -387,7 +398,7 @@ def make_handler(app: App):
                     return self._json({"ok": True})
                 if p == "/api/quit":
                     self._json({"ok": True})
-                    S.stop()
+                    S.stop(leaving=True)
                     app.quitting.set()
                     if app.window is not None:
                         app.window.destroy()

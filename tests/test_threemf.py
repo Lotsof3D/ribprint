@@ -235,14 +235,14 @@ def test_viewer_download():
         js, model, out = (os.path.join(tmp, n) for n in ("run.js", "model.json", "v.3mf"))
         open(js, "w").write(NODE_SCRIPT)
         html = os.path.join(tmp, "viewer.html")
-        repair = {"bridge_materials": ["cartilage"], "repair_note": "Artificial cartilage bridges may hide gaps."}
+        repair = {"bridge_materials": ["bone"], "repair_note": "Artificial bone bridges may hide gaps."}
         viewer.build_viewer(placed, html, title="Viewer test", single=single, repair_info=repair)
         meshlib.save_stls(placed, single, tmp, {**repair, "parts": {}}, lambda _: None)
         with open(os.path.join(tmp, "cartilage.stl"), "rb") as f:
-            assert b"Artificial cartilage bridges" in f.read(80)
+            assert b"Artificial bone bridges" in f.read(80)
         threemf.save_3mf(placed, out, note=repair["repair_note"])
         with zipfile.ZipFile(out) as z:
-            assert b"Artificial cartilage bridges" in z.read("3D/3dmodel.model")
+            assert b"Artificial bone bridges" in z.read("3D/3dmodel.model")
         with open(html, encoding="utf-8") as f:
             payload = f.read().split('<script id="model" type="application/json">')[1].split("</script>")[0]
         with open(model, "w", encoding="utf-8") as f:
@@ -252,9 +252,9 @@ def test_viewer_download():
         assert r.returncode == 0, r.stderr
         got = read_3mf(out)
         with zipfile.ZipFile(out) as z:
-            assert b"Artificial cartilage bridges" in z.read("3D/3dmodel.model")
+            assert b"Artificial bone bridges" in z.read("3D/3dmodel.model")
         with open(out + ".stl", "rb") as f:
-            assert b"Artificial cartilage bridges" in f.read(80)
+            assert b"Artificial bone bridges" in f.read(80)
         # the viewer's one-color download is the one-color surface, not the parts stacked
         downloaded = trimesh.load(out + ".stl")
         assert downloaded.is_volume and np.allclose(downloaded.extents, single.extents)

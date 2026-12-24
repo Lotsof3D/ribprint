@@ -389,17 +389,6 @@ void main(){
         gl.drawElements(gl.TRIANGLES, p.gpu.count, gl.UNSIGNED_INT, 0);
       }
       gl.depthMask(true);
-      // marks to check (onTop) also show faintly through anything in front of them
-      for (const p of order) {
-        if (!p.onTop) continue;
-        gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-        gl.uniform3fv(loc.uColor, p.rgb); gl.uniform1f(loc.uAlpha, 0.4);
-        gl.bindBuffer(gl.ARRAY_BUFFER, p.gpu.vb); gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, 0, 0);
-        gl.bindBuffer(gl.ARRAY_BUFFER, p.gpu.nb); gl.vertexAttribPointer(loc.aNrm, 3, gl.FLOAT, false, 0, 0);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, p.gpu.ib);
-        gl.drawElements(gl.TRIANGLES, p.gpu.count, gl.UNSIGNED_INT, 0);
-        gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
-      }
       // the piece under the mouse, drawn over in red
       for (const p of order) {
         if (!p.gpu.hcount) continue;

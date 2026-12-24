@@ -19,6 +19,7 @@ import ctypes as c
 import hashlib
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -29,7 +30,7 @@ from scipy import ndimage as ndi
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
-from ribprint import accelerate as acc, segment  # noqa: E402
+from ribprint import accelerate as acc, segment, stopping  # noqa: E402
 import ptx_interpreter  # noqa: E402
 from ribprint.app.selftest import SPACING, fake_chest, write_dicom  # noqa: E402
 
@@ -533,6 +534,36 @@ def test_any_failure_ends_on_the_cpu():
     assert len(said) == 2 and said[0] == READY and "cuLaunchKernel (719)" in said[1], said
 
 
+def test_stop_is_not_a_failure_of_the_card():
+    """Stop pressed during a step on the card: it ends between two launches (the last one is
+    waited for), the card is let go (both checked on leaving `with card()`), and the search
+    ends there. It must not be taken for a failing card and carry on with the CPU."""
+    src = sample((80, 128, 128))
+    pressed = threading.Event()
+    for when in ("in a step", "in the check"):
+        pressed.clear()
+        state, said, after = {}, [], []
+        with card() as fake:
+            launch = fake.kernel
+            count = [0]
+
+            def kernel(*a):
+                count[0] += 1
+                if when == "in the check" or said:
+                    pressed.set()                   # while the card is busy with this launch
+                return launch(*a)
+            fake.kernel = kernel
+            try:
+                with stopping.watch(pressed), acc.search("gpu", said.append, state):
+                    acc.gaussian_filter(src, [1.1, 0.9, 0.65])
+                    after.append("carried on")
+                raise AssertionError("Stop was swallowed")
+            except stopping.Stopped:
+                pass
+        assert not after and "reason" not in state, (when, state)
+        assert said == ([READY] if when == "in a step" else []), said
+
+
 def test_launch_sizes_follow_the_time_they_take():
     """How the size of the next launch is chosen, for each kernel and direction on its own:
     double after a quick launch of the full size (up to PACE_MOST), halve after a long one
@@ -745,6 +776,7 @@ if __name__ == "__main__":
     test_check_turns_down_a_card_that_differs()
     test_compiled_kernels_give_the_same_numbers()
     test_any_failure_ends_on_the_cpu()
+    test_stop_is_not_a_failure_of_the_card()
     test_launch_sizes_follow_the_time_they_take()
     test_slow_cards_get_short_launches()
     test_small_steps_stay_on_the_cpu()

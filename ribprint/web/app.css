@@ -32,16 +32,13 @@ aside h2 { font-size:14px; margin:6px 0 8px; }
 .ck { display:block; font-size:12.5px; margin:6px 0; }
 .hint { font-size:11.5px; color:var(--muted); margin:6px 0 0; line-height:1.35; }
 #printMeasure { margin:8px 0; font-size:12px; }
-#printMeasure[hidden], #btnFit[hidden], #gapReview[hidden], #gapPrev[hidden] { display:none; }
+#printMeasure[hidden], #btnFit[hidden] { display:none; }
 #modelSize { font-variant-numeric:tabular-nums; line-height:1.5; }
 #printer summary { cursor:pointer; color:var(--label); padding:5px 0; }
 #printer .axes { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-top:8px; }
 #printer input { width:100%; margin-top:3px; padding:5px; border:1px solid var(--line); border-radius:5px;
   color:var(--ink); background:var(--field); font:inherit; }
 #fitStatus.err { color:var(--err); }
-#gapReview { background:var(--on); padding:9px; border-radius:7px; margin:0 0 8px; }
-#gapLabel { font-size:12.5px; font-weight:600; }
-#gapReview button { font-size:12px; padding:5px; }
 .tools, .labels { display:grid; grid-template-columns: 1fr 1fr; gap:5px; margin-bottom:6px; }
 .tools button.on, .labels button.on { outline:2px solid var(--accent); background:var(--on); }
 .labels i, #legend i { display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
@@ -153,7 +150,6 @@ body.page-view .vbtn button, body.page-view .vbtn select { font-size:12.5px; pad
 #about .box { background:var(--card); color:var(--ink); border-radius:10px; padding:16px; width:min(680px, 92vw); max-height:88vh; overflow:auto; }
 #about h2 { margin:0 0 8px; font-size:16px; }
 #about pre { max-height:36vh; overflow:auto; white-space:pre-wrap; font-size:11px; background:var(--field); border:1px solid var(--line); border-radius:6px; padding:8px; }
-.vbtn button#btnMarks.on { background:#2F9BFF; color:#fff; border-color:#2F9BFF; }
 .vbtn button#btnMetal.on { background:#7D8794; color:#fff; border-color:#7D8794; }
 .vbtn button#btnSkin.on { background:#A855F7; color:#fff; border-color:#A855F7; }
 #updateNote { position:fixed; right:12px; bottom:48px; z-index:9; display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width:min(460px, 92vw);

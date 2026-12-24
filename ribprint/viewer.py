@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .stopping import check
+
 PART_STYLE = {
     # name: (label, color, opacity, print note)
     "bone": ("Bone", "#EDE6D0", 1.0, "ivory"),
@@ -26,11 +28,6 @@ PART_STYLE = {
     "skin_metal": ("Markers and metal on the skin", "#A855F7", 1.0, "gray or silver, with the metal"),
     "skin_markers": ("Possible skin marker, not metal: check the slices", "#14B8A6", 1.0,
                      "gray or silver, with the metal"),
-    # marks shown in the app's 3D preview only, never printed
-    "joins": ("Cartilage joined across a gap: check here", "#2F9BFF", 1.0, ""),
-    "gaps": ("Possible cartilage gap: check here", "#FF3FD2", 1.0, ""),
-    "bone_joins": ("Bone joined across a gap: check here", "#22C55E", 1.0, ""),
-    "bone_gaps": ("Gap in bone (joined in the model with fixes): check here", "#22C55E", 1.0, ""),
 }
 # filament / extruder number for each part in the .3mf files (always the same, so
 # filament 3 is always the red one and 4 the gray one)
@@ -109,8 +106,11 @@ def parts_payload(meshes: dict, max_faces: dict | None = None, face_ids=None) ->
                 m = m.simplify_quadric_decimation(face_count=limit)
             except Exception:
                 pass  # fast_simplification not installed: keep full detail
+        check()
         ids = None if face_ids is None else face_ids(name, m)
+        check()
         m = split_creases(m)          # keeps the triangles in the same order
+        check()
         label, color, opacity, print_note = PART_STYLE.get(name, (name.title(), "#BBBBBB", 1.0, ""))
         parts.append({"name": name, "label": label, "color": color, "opacity": opacity,
                       "printNote": print_note, "slot": SLOTS.get(name, max(SLOTS.values()) + 1), "data": _pack(m)})

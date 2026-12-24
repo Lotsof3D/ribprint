@@ -67,8 +67,6 @@
       <label class="ck"><input type="checkbox" id="c_calc" name="find_calcium" checked> Possible calcium buildup</label>
       <label class="ck" title="Screws, plates, rods, wires and clips, as their own part. Plastic implants (such as PEEK) look like soft tissue on CT and can't be found."><input type="checkbox" id="c_metal" name="find_metal" checked> Metal implants</label>
       <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" id="c_shoulders" name="keep_shoulders"> Shoulder blades, collar bones and arms</label>
-      <label class="ck" title="Uncheck to leave short gaps in the cartilage open, for example to look for a rib tip that has come apart. Either way the 3D model marks each spot to check."><input type="checkbox" id="c_join" name="join_cart_gaps"> Join small gaps in cartilage</label>
-      <p class="hint">Joining adds artificial bridges that can hide a real separation. Open gaps may also be faint tissue.</p>
       <label class="ck"><input type="checkbox" id="c_noise" name="auto_cart_noise" checked> Automatic noise compensation</label>
       <p class="hint">Reduces grain before looking for cartilage on noisy scans. It can soften thin tips or narrow gaps. Your slider values stay the same.</p>
       <label class="ck"><input type="checkbox" id="c_markers" name="find_markers"> Look for nonmetal skin markers (experimental, tested on simulated scans only)</label>
@@ -80,12 +78,6 @@
 
     <section id="secTouch">
       <h2>2. Touch up</h2>
-      <div id="gapReview" class="sliceOnly" hidden>
-        <div id="gapLabel" role="status"></div>
-        <div class="row2"><button id="gapPrev" hidden>Previous</button><button id="gapNext">Show on the slices</button></div>
-        <p class="hint">Places the automatic search joined across a gap, left a gap open, or found loose cartilage.
-          Uncheck “show colors” to check the scan itself at the crosshairs: a gap can be real, or faint tissue.</p>
-      </div>
       <div class="sliceOnly">
       <label class="ck"><input type="checkbox" id="c_faint" disabled> Highlight faint cartilage in cyan</label>
       <p class="hint" id="faintHint" hidden></p>
@@ -199,7 +191,7 @@
     <div class="view" data-axis="x"><div class="vt">Side <span></span></div><canvas></canvas></div>
     <div class="view" data-axis="z"><div class="vt">Top-down <span></span></div><canvas></canvas></div>
     <div class="view" id="v3d"><div class="vt">3D <span id="t3d">the 3D model appears here once a scan is open</span>
-      <span class="vbtn"><button id="btnCut3d" class="cut" title="Then click a bone in the 3D model to delete just that bone">Click to delete</button><button id="btnLasso" class="cut" title="Then draw a loop around the bits to remove: everything of the chosen kind inside the loop goes, front to back">Lasso delete</button><select id="lassoWhat" hidden title="What the lasso removes"><option value="2">cartilage</option><option value="1">bone</option><option value="1,2">bone and cartilage</option><option value="5">metal</option><option value="1,2,3,4,5">everything</option></select><button id="btnMarks" hidden title="Show or hide the balls marking spots to check (blue: cartilage joined across a gap, pink: cartilage gap, green: bone gap, joined in the model with the automatic fixes)">Gap marks</button><button id="btnMetal" hidden title="Show or hide the metal (screws, plates, wires) in the 3D model. Only changes what you see: the print files keep it.">Metal</button><button id="btnSkin" hidden title="Show or hide what was found on the skin: metal (purple: skin markers, ECG leads or pads) and possible skin markers that aren't metal (teal: like a vitamin capsule or a plastic marker; check each on the slices). Only changes what you see. Printed only if you check “Print the markers and metal on the skin” before exporting.">Skin markers</button><button id="btnFull" title="Show the 3D model full screen">Full screen</button><button data-v="front">Front</button><button data-v="back">Back</button><button data-v="left">Left</button><button data-v="right">Right</button></span></div>
+      <span class="vbtn"><button id="btnCut3d" class="cut" title="Then click a bone in the 3D model to delete just that bone">Click to delete</button><button id="btnLasso" class="cut" title="Then draw a loop around the bits to remove: everything of the chosen kind inside the loop goes, front to back">Lasso delete</button><select id="lassoWhat" hidden title="What the lasso removes"><option value="2">cartilage</option><option value="1">bone</option><option value="1,2">bone and cartilage</option><option value="5">metal</option><option value="1,2,3,4,5">everything</option></select><button id="btnMetal" hidden title="Show or hide the metal (screws, plates, wires) in the 3D model. Only changes what you see: the print files keep it.">Metal</button><button id="btnSkin" hidden title="Show or hide what was found on the skin: metal (purple: skin markers, ECG leads or pads) and possible skin markers that aren't metal (teal: like a vitamin capsule or a plastic marker; check each on the slices). Only changes what you see. Printed only if you check “Print the markers and metal on the skin” before exporting.">Skin markers</button><button id="btnFull" title="Show the 3D model full screen">Full screen</button><button data-v="front">Front</button><button data-v="back">Back</button><button data-v="left">Left</button><button data-v="right">Right</button></span></div>
       <canvas id="c3d"></canvas><canvas id="c3dLoop"></canvas><span id="orientation"></span></div>
     <div id="work" hidden>
       <div class="card" role="status" aria-live="polite">
@@ -220,9 +212,9 @@
   <div id="legend"><i style="background:#4FA3FF"></i>bone <i style="background:#F2C94C"></i>cartilage
     <i style="background:#F2994A"></i>disc <i style="background:#E03131"></i>possible calcium <i style="background:#EC4899"></i>metal
     <span id="fixKey" hidden> · added by the fixes: <i style="background:#A855F7"></i>filled <i style="background:#00E5C0"></i>sealed rib end
-      <i style="background:#22C55E"></i>gap joins <i style="background:#F472B6"></i>walls <i style="background:#FFB020"></i>fitted discs <i style="background:#A78BFA"></i>marrow</span>
+      <i style="background:#22C55E"></i>bone joined across a gap <i style="background:#F472B6"></i>walls <i style="background:#FFB020"></i>fitted discs <i style="background:#A78BFA"></i>marrow</span>
     <label><input type="checkbox" id="c_overlay" checked> show colors</label>
-    <label title="Color what the automatic fixes added: filled insides of bones, sealed rib ends, and bone or cartilage joined across a gap. Only changes what the slices show, never the model."><input type="checkbox" id="c_fixes" disabled> show automatic fixes</label>
+    <label title="Color what the automatic fixes added: filled insides of bones, sealed rib ends, and bone joined across a gap. Only changes what the slices show, never the model."><input type="checkbox" id="c_fixes" disabled> show automatic fixes</label>
     <label><select id="window"><option value="soft">soft tissue view</option><option value="bone">bone view</option></select></label></div>
   <div id="log">Open a CT scan (a DICOM folder, or a .nrrd / .nii.gz / .mha file) to begin. ribprint then finds the bone and cartilage and builds the 3D model by itself. Nothing leaves this computer.</div>
   <button id="btnAbout" title="About ribprint, safety and licenses">Not a medical device · About</button>
@@ -259,7 +251,7 @@
     planning treatment. They can miss things or show things that aren't there. Talk to your doctor about what your scan shows.</p>
   <p><b>A CT scan is a still picture.</b> A normal-looking model cannot rule out a problem that only
     appears when you move, breathe or twist. Faint cartilage can look like a gap in the model.
-    Check marked spots against the original slices.</p>
+    Check gaps against the original slices.</p>
   <p>Your scan stays on this computer. Nothing is uploaded.</p>
   <p><label><input type="checkbox" id="c_updates" checked> Check for a newer version when ribprint starts.</label>
     <span class="muted">It only asks GitHub for the list of ribprint versions. Nothing about you, this computer or your scans is sent.</span>

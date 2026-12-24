@@ -1,4 +1,24 @@
-### New in this version (since 0.3.30)
+### New in this version (since 0.3.31)
+
+**Stop now works right away.** Before, Stop waited for the current part of the work to finish, which could take a minute or more on a big scan. Now the app is ready again within about a second, and everything is as it was before the step you stopped, including your 3D model. The stopped work can take a little longer to end in the background. If you start something new before it has, the box says it is waiting for that first. Making the print files still can't be stopped once it has begun.
+
+**Removed: Join small gaps in cartilage.** Joining a gap could hide a real separation, and it was already off unless you turned it on. Gaps in cartilage now always stay open. The command line options `--join-cartilage-gaps` and `--leave-cartilage-gaps` are gone too. If you made a model with joining turned on, open the scan again in this version and make a new one.
+
+**Removed: Spots to check, and the colored balls in 3D.** Gaps are no longer marked in the 3D model: not the short gaps left open in cartilage (pink), and not the gaps joined in bone (green). A model without marks can still have gaps. Here is where to find them now:
+
+* After a search, the message at the bottom and **Last search** in step 1 say how many short cartilage gaps were left open and how many bone gaps were joined.
+* Check **show automatic fixes** under the slices to see joined bone in green. The slider **Bone joined across gaps** in step 4 takes those joins out again.
+* `report.json`, saved with the print files, lists where every gap and every join is.
+
+A gap can be real, or tissue too faint for the scan to show, so compare the model with the slices.
+
+If you never turned joining on, the search finds the same bone and cartilage as in 0.3.31, and the print files keep the same shapes.
+
+**Fixed:** `report.json` said that joined bone was joined to cartilage. It now says bone.
+
+As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
+
+### Earlier changes (0.3.31)
 
 **Simpler tissue search.** The five extra cartilage sliders, experimental tracing and the `--detail-cartilage` command line option are gone. Setting some sliders to zero could make the search miss faint cartilage. Setting **Maximum gap** to zero also turned off the marks for possible cartilage gaps.
 

@@ -13,9 +13,9 @@ from dataclasses import dataclass
 import re
 
 import numpy as np
-from scipy import ndimage as ndi
 
 from . import accelerate
+from .stopping import check, ndi      # ndi: scipy.ndimage, noticing Stop between calls
 
 
 @dataclass
@@ -84,10 +84,9 @@ class Settings:
     cart_touch_mm: float = 4.0      # cartilage must come within this of bone
     bone_edge_mm: float = 1.5       # band around bone left out while finding cartilage
     cart_break_mm: float = 1.0      # opening radius that cuts thin bridges into muscle
-    bridge_cart_mm: float = 12.0    # join cartilage pieces across gaps up to this long...
-    bridge_cart_hu: float = 65.0    # ...if the gap is brighter than muscle
-    join_cart_gaps: bool = False     # False: leave those gaps open and only list them (a gap can be
-                                    #    the very thing a slipping-rib patient needs to see)
+    bridge_cart_mm: float = 12.0    # list the gaps in the cartilage up to this long...
+    bridge_cart_hu: float = 65.0    # ...if the gap is brighter than muscle. They are never joined: a gap can
+                                    #    be the very thing a slipping-rib patient needs to see
     cart_thin_max_ml: float = 8.0   # a cartilage only a few mm thick never reaches cart_lo_hu on the strong
                                     # blur. It still counts if it does on the light one (cart_edge_smooth_mm)
                                     # and touches bone: pieces up to this size (0 = off)...
@@ -161,7 +160,7 @@ class Settings:
 # per voxel). The model "as found" is the model with these taken back out.
 FIX_FILLED = 1        # inside of a bone filled, or a pinhole in its surface sealed (bone)
 FIX_BRIDGED = 2       # bone joined across a gap (bone)
-FIX_JOINED = 3        # cartilage joined across a gap (cartilage)
+# (3 was cartilage joined across a gap, which is no longer done)
 FIX_SEALED = 4        # rib end made solid where it meets its cartilage (bone)
 FIX_WALL = 5          # thin anterior wall traced from intensity ridges
 FIX_PAD = 6           # plane fitted to a thin disc line
@@ -170,8 +169,8 @@ FIX_WAS_BONE = 16
 FIX_WAS_DISC = 32
 FIX_KIND = 7          # the bits above
 FIX_WAS_CARTILAGE = 8  # set with FIX_BRIDGED where the bridge was painted over found cartilage
-FIX_NAMES = {FIX_FILLED: "filled", FIX_BRIDGED: "bridged", FIX_JOINED: "joined", FIX_SEALED: "sealed",
-             FIX_WALL: "wall", FIX_PAD: "pad", FIX_MARROW: "marrow"}
+FIX_NAMES = {FIX_FILLED: "filled", FIX_BRIDGED: "bridged", FIX_SEALED: "sealed", FIX_WALL: "wall",
+             FIX_PAD: "pad", FIX_MARROW: "marrow"}
 
 
 def fixes_ml(fixes: np.ndarray, spacing) -> dict:
@@ -194,14 +193,14 @@ def export_fixes(fixes, z_range, auto=None, edits=None, no_edit=None, found=Fals
             if auto is not None:
                 # A disabled fix restores a different tissue or background.
                 kind = selected & FIX_KIND
-                expected = np.where(kind == FIX_JOINED, 2, np.where(kind == FIX_PAD, 3, 1))
+                expected = np.where(kind == FIX_PAD, 3, 1)
                 selected = selected[(auto[sl] == expected) & (edits[sl] == no_edit)]
             counts += np.bincount((selected & FIX_KIND).ravel(), minlength=len(counts))
             overlap += int(np.count_nonzero(selected == (FIX_BRIDGED | FIX_WAS_CARTILAGE)))
-    bridges = [name for k, name in ((FIX_BRIDGED, "bone"), (FIX_JOINED, "cartilage")) if counts[k]]
+    bridges = ["bone"] if counts[FIX_BRIDGED] else []
     note = ""
     if bridges:
-        note = ("Artificial " + " and ".join(bridges) + " bridges may hide real separations. "
+        note = ("Artificial bone bridges may hide real separations. "
                 "Check the source slices before printing. ")
     if counts[1:].any():
         note += "Includes automatic corrections. "
@@ -237,6 +236,7 @@ def fix_pieces(fixes: np.ndarray, spacing) -> dict:
                if (dz, dy, dx) > (0, 0, 0)]                 # half of the 26 neighbors: each pair once
     out = {}
     for code, name in FIX_NAMES.items():
+        check()
         idx = nz[kinds == code]                           # sorted, as flatnonzero gives them
         n = idx.size
         if n == 0:
@@ -246,6 +246,7 @@ def fix_pieces(fixes: np.ndarray, spacing) -> dict:
         zyx = np.stack(np.unravel_index(idx, shape), 1)
         rows, cols = [], []
         for off in offsets:
+            check()
             nb = zyx + off
             ok = np.all((nb >= 0) & (nb < shape), axis=1)
             j = np.ravel_multi_index(nb[ok].T, shape)
@@ -263,6 +264,7 @@ def fix_pieces(fixes: np.ndarray, spacing) -> dict:
         mm = zyx[order] * sp
         length = np.empty(m)
         for c in range(m):
+            check()
             p = mm[bounds[c]:bounds[c + 1]]
             if len(p) < 3:
                 length[c] = float(np.ptp(p, axis=0).max()) + float(sp.min())
@@ -702,7 +704,10 @@ def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing, img: np.ndarray | 
     if soft.sum() < 1000:
         return float("nan")
     resid = ((hu if img is None else img) - sm)[soft]
-    mad = np.median(np.abs(resid - np.median(resid)))
+    check()
+    middle = np.median(resid)
+    check()
+    mad = np.median(np.abs(resid - middle))
     # CT noise is grainy, so this residual misses part of it; 1.6 calibrates it
     # back on test scans with known noise.
     return float(1.6 * 1.4826 * mad)
@@ -989,8 +994,10 @@ def ridge_strength(img: np.ndarray, spacing, dists_mm=(1.6, 2.4)) -> np.ndarray:
         return p[tuple(slice(pad[a] + k * d[a], pad[a] + k * d[a] + shape[a]) for a in range(3))]
     best = np.full(shape, -np.inf, np.float32)
     for d, ks in dirs:
+        check()
         peak = img >= np.maximum(at(d, 1), at(d, -1))
         for k in ks:
+            check()
             side = np.maximum(at(d, k), at(d, -k))
             np.maximum(best, np.where(peak, img - side, -np.inf), out=best)
     return best
@@ -1093,6 +1100,7 @@ def _slice_hulls(mask: np.ndarray, spacing, max_mm: float, each: bool = False) -
         for j, o2 in enumerate(ndi.find_objects(bl), start=1):
             if o2 is None:
                 continue
+            check()
             blob = bl[o2] == j
             if blob.sum() >= 3 and max((o2[0].stop - o2[0].start - 1) * spacing[1],
                                        (o2[1].stop - o2[1].start - 1) * spacing[2]) <= max_mm:
@@ -1656,6 +1664,7 @@ def shoulder_bones(bone: np.ndarray, lungs: tuple | None, spacing, s: Settings) 
     del dist, seed
     thick = ndi.distance_transform_edt(b, sampling=sps)
     ws = watershed(-thick, markers, mask=b)
+    check()
     del thick
     drop = ws == 2
     lab, n = ndi.label(drop, structure=np.ones((3, 3, 3), bool))
@@ -1735,6 +1744,7 @@ def _basin_neighbors(ws: np.ndarray, n: int) -> list[set]:
     pairs = set()
     for sh in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, -1, 0), (1, 0, 1), (1, 0, -1), (0, 1, 1),
                (0, 1, -1), (1, 1, 1), (1, 1, -1), (1, -1, 1), (1, -1, -1)]:
+        check()
         a = ws[tuple(slice(max(0, -k), ws.shape[i] - max(0, k)) for i, k in enumerate(sh))]
         b = ws[tuple(slice(max(0, k), ws.shape[i] - max(0, -k)) for i, k in enumerate(sh))]
         hit = (a != b) & (a > 0) & (b > 0)
@@ -1792,10 +1802,13 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
     r_min = s.contrast_min_mm / 2.0
     if d.max() < r_min:
         return out
-    markers, n = ndi.label(h_maxima(d, CONTRAST_SPLIT_MM) & (d >= 2.0), structure=np.ones((3, 3, 3), bool))
+    peaks = h_maxima(d, CONTRAST_SPLIT_MM)
+    markers, n = ndi.label(peaks & (d >= 2.0), structure=np.ones((3, 3, 3), bool))
     if n == 0:
         return out
+    del peaks
     ws = watershed(-d, markers, mask=b)
+    check()
     del markers
     ids = np.arange(1, n + 1)
     peak = np.asarray(ndi.maximum(d, ws, ids))
@@ -1947,6 +1960,7 @@ def deep_in_cage(bone: np.ndarray, limits: tuple | None, spacing, inset_mm: floa
         sl = b[max(0, k - half):k + half + 1].any(0)
         if sl.sum() < 10:
             continue
+        check()
         hull = convex_hull_image(sl)
         deep[k] = ndi.distance_transform_edt(hull, sampling=sps[1:]) > inset_mm
     return _block_full(deep, f, bone.shape)
@@ -1995,8 +2009,9 @@ def lower_ribs_range(hu: np.ndarray, body: np.ndarray, spacing,
 def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             z_range: tuple[int, int] | None = None, seeds_vox: list | None = None,
             log=None, progress=None, description: str = "", peek=None) -> dict:
-    """Run the full CT pipeline. Returns masks for 'bone' and 'cartilage', and a
-    list of the gap repairs made under 'repairs'.
+    """Run the full CT pipeline. Returns masks for 'bone' and 'cartilage', a
+    list of the gaps in bone that were joined under 'repairs', and the short gaps in the
+    cartilage, all left open, under 'cartilage_gaps_open'.
 
     progress(done, text), if given, is called as each step starts: done is the
     rough share of the work finished (0 to 1), text names the step. It may raise
@@ -2017,7 +2032,11 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     s = s or Settings()
     log = log or (lambda *a: None)
     step = progress or (lambda *a: None)
-    show = peek or (lambda **k: None)
+    peeked = peek or (lambda **k: None)
+
+    def show(**masks):
+        check()
+        peeked(**masks)
     step(0.0, "Smoothing out scan noise")
     body = body_mask(hu)
     vox_ml = np.prod(spacing) / 1000.0
@@ -2192,8 +2211,8 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         cart[box] = c3
         del band, c3, e3, t3
     show(bone=bone, cartilage=cart)
-    repairs = {"bone": [], "cartilage": []}
-    step(0.7, "Repairing gaps in bone and cartilage")
+    repairs = {"bone": []}
+    step(0.7, "Joining short gaps in bone and checking the cartilage for gaps")
     if s.bridge_bone_mm > 0:
         before = bone
         bone, repairs["bone"] = repair.bridge_gaps(bone, hu_b, spacing, s.bridge_bone_mm, s.bridge_bone_hu)
@@ -2202,22 +2221,10 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         fixes[new & cart] |= FIX_WAS_CARTILAGE   # a bridge can run through found cartilage
         del before, new
         show(bone=bone, cartilage=cart)
-    gaps_open = []      # gaps that could have been joined but were left open, as asked
+    gaps_open = []      # short gaps in the cartilage: listed and counted, never joined
     if s.bridge_cart_mm > 0:
-        joined, found = repair.bridge_gaps(cart, hu_e, spacing, s.bridge_cart_mm, s.bridge_cart_hu,
-                                           other=bone, held_open=gaps_open)
-        if gaps_open:
-            log(f"Left {len(gaps_open)} cartilage gap(s) open because part of the gap was dark.")
-        if s.join_cart_gaps:
-            before = cart
-            cart, repairs["cartilage"] = joined & ~bone, found
-            fixes[cart & ~before] = FIX_JOINED
-            del before
-            show(bone=bone, cartilage=cart)
-        else:
-            gaps_open.extend(found)
-            log(f"Left {len(found)} short gap(s) in the cartilage open, as asked")
-        del joined
+        gaps_open = repair.open_gaps(cart, hu_e, spacing, s.bridge_cart_mm, s.bridge_cart_hu, bone)
+        log(f"Left {len(gaps_open)} short gap(s) in the cartilage open")
     before = bone
     bone = seal_rib_ends(bone, cart, med, body, spacing, s)
     fixes[bone & ~before] = FIX_SEALED          # never into cartilage (see seal_rib_ends)
@@ -2237,7 +2244,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
                 f"the body, away from the skeleton ({left_out['dye_ml']:.1f} ml): probably contrast dye in the bowel")
         del dye
     show(bone=bone, cartilage=cart)
-    log(f"Repaired {len(repairs['bone'])} gaps in bone and {len(repairs['cartilage'])} in cartilage")
+    log(f"Joined {len(repairs['bone'])} gap(s) in bone")
     if s.find_discs:
         step(0.8, "Finding spinal discs")
         if compensate:
@@ -2344,8 +2351,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     # calcium, the height kept) may have taken the voxel, and then the fix is no part
     # of the model.
     kind = fixes & FIX_KIND
-    fixes[((kind == FIX_JOINED) & ~cart) | ((kind == FIX_PAD) & ~discs)
-          | ((kind != FIX_JOINED) & (kind != FIX_PAD) & ~bone)] = 0
+    fixes[((kind == FIX_PAD) & ~discs) | ((kind != FIX_PAD) & ~bone)] = 0
     del kind
     return {"bone": bone, "cartilage": cart, "discs": discs, "calcium": calc, "metal": metal, "metal_info": metal_info,
             # metal at the skin or outside the body (skin markers, ECG leads): (N, 3) z/y/x voxels

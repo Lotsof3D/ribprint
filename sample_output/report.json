@@ -2,7 +2,6 @@
   "exported_fix_voxels": {
     "filled": 17860,
     "bridged": 176,
-    "joined": 0,
     "sealed": 1036,
     "wall": 17,
     "pad": 0,
@@ -170,10 +169,8 @@
     "ml": 0.0
   },
   "gaps_repaired": {
-    "bone": 2,
-    "cartilage": 0
+    "bone": 2
   },
-  "cartilage_joins": [],
   "cartilage_gaps_open": [
     {
       "gap_mm": 5.7,
@@ -279,7 +276,6 @@
   "fixes_ml": {
     "filled": 64.3,
     "bridged": 0.63,
-    "joined": 0.0,
     "sealed": 3.73,
     "wall": 0.06,
     "pad": 0.0,
@@ -336,7 +332,6 @@
     "cart_break_mm": 1.0,
     "bridge_cart_mm": 12.0,
     "bridge_cart_hu": 65.0,
-    "join_cart_gaps": false,
     "cart_thin_max_ml": 8.0,
     "cart_thin_max_mm": 12.0,
     "cart_thin_join_ml": 20.0,

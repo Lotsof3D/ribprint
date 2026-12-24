@@ -37,7 +37,7 @@ syndrome, looking at a model of their own body.
 ## Commands
 - Converter and segmentation tests: `python tests/test_phantom.py`
 - 3MF and browser-export tests (use Node.js when available): `python tests/test_threemf.py`
-- Desktop engine tests: `python tests/test_app.py`
+- Desktop engine tests (and the page's code after a Stop, with Node.js): `python tests/test_app.py`
 - NVIDIA graphics card option, with a stand-in for the card and the compiled kernels run
   instruction by instruction: `python tests/test_acceleration.py`
   (add `--require-gpu` on a computer with an NVIDIA card to run it on the real one)
@@ -105,6 +105,24 @@ syndrome, looking at a model of their own body.
   preview or an export is built, so `preview()` and `export()` read `z_range` once and pass
   it down. A click on an out-of-date 3D model still has to land on the slice clicked, and
   `slices_kept` has to name the slices the files hold.
+- **Stop (`stopping.py`, `Session._run`, `_commit` and `stop`):** Stop frees the app at once
+  and the step's thread ends by itself soon after, its work thrown away. Each step has its
+  own record and stop flag, so an old thread can't touch a newer step. A step that can be
+  stopped stores its result only inside `_commit` (Stop comes wholly before or wholly
+  after), with all of it worked out first. Log and report progress through `Session.log`
+  and `Session.progress`, never `self.job`, from a step. A new step waits for every older
+  thread, so two never fill the memory, and work on the whole scan that a click starts asks
+  `Session._room_for_big_work` first. Hold the lock only for a snapshot (`_split`), never for
+  sums over the whole scan: Stop waits for it. `App.replace_preview` puts the old 3D model back
+  after a Stop. `Stopped` is a `BaseException` so `except Exception` can't swallow it.
+  Slow code calls `stopping.check()` often and uses `stopping.ndi`, which is
+  scipy.ndimage with a check around each call. Never kill a thread, and never check
+  between a graphics card launch and its wait. Exports can't be stopped once begun.
+- **The page after a Stop (`web/app.js`):** `showAsBefore` puts back what `start` and
+  `openSeries` put away, and names the scan it shows. A height or fix slider moved a moment ago
+  is sent first (`sendChanges`), and a 3D model is only shown as up to date through `load3d`,
+  which notices a change made while it was fetched. `tests/page_stop.js` runs the real page
+  code against a stand-in server (part of `tests/test_app.py`, when Node.js is installed).
 - **Sealed hollows in the print files (`mesh.fill_sealed_hollows`):** the hollows still in
   the surfaces, after the search's own recorded fixes, are what the scan showed. Filling
   them is only ever a choice (off by default), only in the one-color file, and only by
@@ -115,6 +133,10 @@ syndrome, looking at a model of their own body.
 ## Slipping-rib domain notes
 - The key area is the front lower costal cartilage (ribs 8 to 10): overlaps, detached
   tips, subluxations.
-- Gaps work both ways. Joining cartilage across a gap (`repair.bridge_gaps`) can hide a
+- Gaps work both ways. Joining tissue across a gap (`repair.bridge_gaps`) can hide a
   real separation, and faint, thin cartilage the rules miss can make a healthy rib look
-  detached. Don't add silent repairs. Record where they're made (`repairs`) and show them.
+  detached. So only bone is joined. Cartilage never is: `repair.open_gaps` lists its gaps.
+- Don't add silent repairs. Joins are recorded in `repairs` and `report.json`
+  (`bone_joins`, next to `cartilage_gaps_open` and `loose_cartilage`), counted in the
+  summary after a search, and colored on the slices by **show automatic fixes**. Nothing
+  marks them in the 3D view (the user asked for the marker balls to go), so keep all three.

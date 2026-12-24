@@ -5,13 +5,16 @@ or cartilage that fades for a few millimeters. Thresholds then leave a break, an
 the printed rib or cartilage comes out in pieces. Here we look for two pieces whose
 ends are close together, check that the tissue between them is brighter than
 muscle (so it is probably faint bone or cartilage, not a real space between
-ribs), and bridge the gap with a tube of matching thickness.
+ribs), and bridge the gap with a tube of matching thickness. Only bone is ever bridged:
+the same gaps in cartilage are listed and left open, as a gap there can be the very
+thing a slipping-rib patient needs to see.
 """
 from __future__ import annotations
 
 import numpy as np
-from scipy import ndimage as ndi
 from scipy.spatial import cKDTree
+
+from .stopping import check, ndi
 
 
 def _surface_points(mask_piece: np.ndarray, offset, spacing) -> np.ndarray:
@@ -57,27 +60,13 @@ def _faces_gap(pts_mm: np.ndarray, p_end: np.ndarray, toward: np.ndarray,
     return float(((near - p_end) @ toward).mean()) < 0   # the piece is behind its end
 
 
-def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
-                min_gap_hu: float, other: np.ndarray | None = None,
-                min_piece_ml: float = 0.02, held_open: list | None = None) -> tuple[np.ndarray, list]:
-    """Join pieces of `mask` across short gaps of brighter-than-muscle tissue.
-    If `other` is given (bone, when fixing cartilage), cartilage pieces are also
-    joined to it. A sustained dark section vetoes a cartilage bridge even when
-    the median passes. Append those candidates to held_open for visual review.
+def bridge_gaps(bone: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
+                min_gap_hu: float) -> tuple[np.ndarray, list]:
+    """Join pieces of bone across short gaps of brighter-than-muscle tissue.
     Returns (new_mask, list of bridges made)."""
-    lab, n = ndi.label(mask)
-    if n == 0:
-        return mask, []
-    vox_ml = np.prod(spacing) / 1000.0
-    objs = ndi.find_objects(lab)
-    pieces = []
-    for i, sl in enumerate(objs, start=1):
-        piece = lab[sl] == i
-        if piece.sum() * vox_ml < min_piece_ml:
-            continue
-        off = np.array([s.start for s in sl])
-        pts = _surface_points(piece, off, spacing)
-        pieces.append((i, pts, cKDTree(pts)))
+    lab, gaps = _find_gaps(bone, hu_s, spacing, max_gap_mm, min_gap_hu)
+    if not gaps:
+        return bone.copy(), []
 
     def radius_at(i, p_mm, reach_mm=12.0):
         """How thick piece i is near point p (mm): the bridge gets the same thickness."""
@@ -89,6 +78,42 @@ def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
             return 1.0
         d = ndi.distance_transform_edt(local, sampling=spacing)
         return float(np.clip(np.percentile(d[local], 90), 1.0, 6.0))
+    out = bone.copy()
+    for _mark, ia, ib, p0, p1 in gaps:
+        _paint_segment(out, p0, p1, min(radius_at(ia, p0), radius_at(ib, p1)), spacing)
+    return out, [g[0] for g in gaps]
+
+
+def open_gaps(cart: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
+              min_gap_hu: float, bone: np.ndarray) -> list:
+    """The short gaps in the cartilage, and between cartilage and bone, with
+    brighter-than-muscle tissue in them: places to check on the slices. Each can be a
+    real separation, or cartilage too faint to be found. Those with a dark stretch in
+    them ("dark_span_mm"), more like a real separation, come first."""
+    _lab, gaps = _find_gaps(cart, hu_s, spacing, max_gap_mm, min_gap_hu, other=bone)
+    return sorted((g[0] for g in gaps), key=lambda mark: "dark_span_mm" not in mark)
+
+
+def _find_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
+               min_gap_hu: float, other: np.ndarray | None = None,
+               min_piece_ml: float = 0.02) -> tuple[np.ndarray, list]:
+    """Short gaps between two pieces of `mask`, end to end. If `other` is given (bone, when
+    looking at cartilage), gaps between a piece and that count too.
+    Returns (the numbered pieces, [(facts about the gap, piece, other piece, from, to)]),
+    the two points in mm. Pieces of `other` have negative numbers."""
+    lab, n = ndi.label(mask)
+    if n == 0:
+        return lab, []
+    vox_ml = np.prod(spacing) / 1000.0
+    objs = ndi.find_objects(lab)
+    pieces = []
+    for i, sl in enumerate(objs, start=1):
+        piece = lab[sl] == i
+        if piece.sum() * vox_ml < min_piece_ml:
+            continue
+        off = np.array([s.start for s in sl])
+        pts = _surface_points(piece, off, spacing)
+        pieces.append((i, pts, cKDTree(pts)))
     targets = list(pieces)
     if other is not None and other.any():
         olab, on = ndi.label(other)
@@ -98,40 +123,33 @@ def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
             pts = _surface_points(piece, off, spacing)
             targets.append((-j, pts, cKDTree(pts)))
 
-    # A piece already touching bone only gets joined to other cartilage, never to a
-    # second bone (that would tie cartilage to the neighboring rib).
+    # A piece already touching bone only has gaps to other cartilage, never to a
+    # second bone (that is the space to the neighboring rib).
     touching = set()
     if other is not None and other.any():
         near_other = ndi.binary_dilation(other)
         touching = set(np.unique(lab[near_other & mask]).tolist()) - {0}
-    out = mask.copy()
-    bridges = []
+    gaps = []
 
-    def paint(ia, ib, p0, p1, profile, gap):
-        mark = {"gap_mm": round(gap, 1), "to": "bone" if ib < 0 else "cartilage",
+    def add(ia, ib, p0, p1, profile, gap):
+        mark = {"gap_mm": round(gap, 1), "to": "bone" if ib < 0 or other is None else "cartilage",
                 "from_voxel": [int(round(v)) for v in (p0 / np.array(spacing))],
                 "to_voxel": [int(round(v)) for v in (p1 / np.array(spacing))]}
         if other is not None:
             mark["median_hu"] = round(float(np.median(profile)), 1)
             # The sampled middle 60% can have bright shoulders on both sides
-            # of a dark notch. Require a continuous millimeter, not one low sample.
+            # of a dark notch. Count a continuous millimeter, not one low sample.
             dark = np.r_[False, profile < min_gap_hu - 10, False]
             starts, ends = np.flatnonzero(dark[1:] != dark[:-1]).reshape(-1, 2).T
             width = max(ends - starts - 1, default=0) * (0.6 * gap / (len(profile) - 1))
             if width >= 1.0:
                 mark["dark_span_mm"] = round(float(width), 1)
-                if held_open is not None:
-                    held_open.append(mark)
-                return
-        r = radius_at(ia, p0)
-        if ib > 0:
-            r = min(r, radius_at(ib, p1))
-        _paint_segment(out, p0, p1, r, spacing)
-        bridges.append(mark)
+        gaps.append((mark, ia, ib, p0, p1))
 
     for ia, pa, _ in pieces:
-        to_bone = None           # a piece joins at most ONE bone (the nearest), or it would tie ribs together
+        to_bone = None           # only the gap to the nearest bone counts, not the one to the rib beside it
         for ib, pb, tb in targets:
+            check()
             if ib > 0 and ib <= ia:
                 continue
             if ib < 0 and ia in touching:
@@ -155,10 +173,10 @@ def bridge_gaps(mask: np.ndarray, hu_s: np.ndarray, spacing, max_gap_mm: float,
                 if to_bone is None or gap < to_bone[-1]:
                     to_bone = (ib, p0, p1, profile, gap)
                 continue
-            paint(ia, ib, p0, p1, profile, gap)
+            add(ia, ib, p0, p1, profile, gap)
         if to_bone is not None:
-            paint(ia, *to_bone)
-    return out, bridges
+            add(ia, *to_bone)
+    return lab, gaps
 
 
 def loose_pieces(cart: np.ndarray, bone: np.ndarray, spacing, touch_mm: float = 2.0) -> list:

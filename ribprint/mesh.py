@@ -10,6 +10,8 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from skimage import measure
 
+from .stopping import check
+
 
 def _padded_float(mask):
     """Cast directly into the padded output to avoid a second float volume."""
@@ -28,11 +30,14 @@ def mask_to_mesh(mask: np.ndarray, spacing, smooth_iters: int = 15,
         return None
     verts, faces, _n, _v = measure.marching_cubes(_padded_float(mask), level=0.5, spacing=tuple(spacing))
     del _n, _v
+    check()
     verts -= np.array(spacing)            # undo the padding offset
     verts = verts[:, ::-1] + np.array(origin_mm)   # (z,y,x) -> (x,y,z)
     mesh = trimesh.Trimesh(verts, faces[:, ::-1], process=True)
+    check()
     # Drop crumbs (separate tiny pieces print as loose bits).
     parts = mesh.split(only_watertight=False, repair=False)    # keep each shell's winding (see face_outward)
+    check()
     with np.errstate(invalid="ignore", divide="ignore"):     # flat slivers have no volume
         parts = [p for p in parts if abs(p.volume) / 1000.0 >= min_piece_ml] or parts
     mesh = trimesh.util.concatenate(parts)
@@ -40,6 +45,7 @@ def mask_to_mesh(mask: np.ndarray, spacing, smooth_iters: int = 15,
         # trimesh's nu is the size of the growing step (positive). A negative nu
         # makes every pass shrink, which rounds off and thins every free end.
         trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=0.53, iterations=smooth_iters)
+    check()
     face_outward(mesh)
     return mesh
 
@@ -70,9 +76,11 @@ def _surface_in_voxels(mask: np.ndarray, min_piece_vox: float = 0.0):
     sub = mask[box[0][0]:box[0][1], box[1][0]:box[1][1], box[2][0]:box[2][1]]
     verts, faces, _n, _v = measure.marching_cubes(_padded_float(sub), level=0.5)
     del _n, _v
+    check()
     verts += np.array([b[0] for b in box], float) - 1.0
     mesh = trimesh.Trimesh(verts, faces, process=False)
     parts = mesh.split(only_watertight=False, repair=False)    # keep each shell's winding (see face_outward)
+    check()
     with np.errstate(invalid="ignore", divide="ignore"):     # flat slivers have no volume
         volumes = [p.volume for p in parts]
         big = [abs(v) >= min_piece_vox for v in volumes]
@@ -146,6 +154,7 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
         k = np.rint((v + 1.0) * 2).astype(np.int64)        # halfway points become whole numbers
         keys.append((k[:, 0] * shape2[1] + k[:, 1]) * shape2[2] + k[:, 2])
     uniq, inv = np.unique(np.concatenate(keys), return_inverse=True)
+    check()
     n = len(uniq)
     gids = np.split(inv.ravel(), np.cumsum([len(k) for k in keys])[:-1])
     pos = np.zeros((n, 3))
@@ -162,7 +171,9 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
     vols0 = [_signed_volume(pos, F) for F in faces]      # each part's volume before smoothing
     vol0 = sum(vols0)
     e = np.sort(np.concatenate([F[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2) for F in faces]), axis=1)
+    check()
     e = np.unique(e[:, 0] * np.int64(n) + e[:, 1])
+    check()
     a, b = e // n, e % n
     outer = ~shared
     rim = np.zeros(n, bool)                  # shared vertices that touch the outside
@@ -189,6 +200,7 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
         c = sinc_weights(n_iter, band)
 
         def umbrella(y):
+            check()
             d = near @ y - y
             d[still] = 0.0
             return d
@@ -215,6 +227,7 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
                     continue
                 vn = np.zeros((n, 3))
                 for k in range(3):
+                    check()
                     np.add.at(vn, vis[:, k], fn)
                 ln = np.linalg.norm(vn, axis=1)
                 on = sheet & (ln > 0)
@@ -262,6 +275,7 @@ def joined_meshes(masks: dict, spacing, smooth_iters: int = 15, min_piece_ml: di
     out = {name: None for name in masks}
     names, pieces, dropped = [], [], []
     for name, mask in masks.items():
+        check()
         if mask is None or not mask.any():
             continue
         piece = _surface_in_voxels(mask, min_piece_ml.get(name, 0.1) / vox_ml)
@@ -284,6 +298,7 @@ def joined_meshes(masks: dict, spacing, smooth_iters: int = 15, min_piece_ml: di
     for name, v, (_v0, f), small in zip(names, moved, pieces, dropped):
         mm = v * np.array(spacing)
         mm = mm[:, ::-1] + np.array(origin_mm, float)       # (z,y,x) -> (x,y,z)
+        check()
         mesh = trimesh.Trimesh(mm, f[:, ::-1], process=False)
         face_outward(mesh)
         if small:        # goes along with the mesh (also through copies), for left_out_note

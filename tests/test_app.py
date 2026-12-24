@@ -4,8 +4,11 @@ undo, keep a height band, preview and export.
 Run:  python tests/test_app.py"""
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import weakref
 
@@ -191,20 +194,11 @@ def test_app_flow():
         assert s.range_by_hand
         got = {}
         s.preview(lambda parts: got.update(parts={p["name"]: p for p in parts})); wait(s)
-        marks = {"joins", "gaps", "bone_joins"}           # balls where cartilage or bone was joined across a gap
-        assert set(got["parts"]) - marks == {"bone", "spine", "cartilage", "calcium"}, set(got["parts"])
-
-        def any_in_range(joins):
-            return any(20 <= (g["from_voxel"][0] + g["to_voxel"][0]) / 2 < 120 for g in joins)
-        assert ("joins" in got["parts"]) == any_in_range(s.extra["cartilage_joins"])
-        assert ("bone_joins" in got["parts"]) == any_in_range(s.extra["bone_joins"])
+        assert set(got["parts"]) == {"bone", "spine", "cartilage", "calcium"}, set(got["parts"])
         # every triangle of the 3D preview knows which bone it belongs to, so a click can delete it
         import base64, gzip
         names = s.preview_info["names"]
         for name, part in got["parts"].items():
-            if name in marks:
-                assert "ids" not in part           # a mark, not a bone: can't be clicked away
-                continue
             ids = np.frombuffer(gzip.decompress(base64.b64decode(part["ids"])), np.uint32)
             assert (ids > 0).mean() > 0.99, name
             kinds = {names[i] for i in set(ids.tolist()) if i}
@@ -725,6 +719,629 @@ def test_search_record_is_of_the_search_behind_the_model():
     assert s.compute == {} and s.status()["compute"] == {}
 
 
+class hold:
+    """`with hold(module, name) as h:` the next call of that function, if any, sits still, as
+    if inside one long sum, until h.release(). h.entered says it is there; h.calls counts."""
+    def __init__(self, where, name):
+        self.where, self.name, self.real = where, name, getattr(where, name)
+        self.entered, self.go, self.calls = threading.Event(), threading.Event(), 0
+
+    def __enter__(self):
+        def held(*a, **k):
+            self.calls += 1
+            if self.calls == 1:
+                self.entered.set()
+                assert self.go.wait(60)
+            return self.real(*a, **k)
+        setattr(self.where, self.name, held)
+        return self
+
+    def release(self):
+        self.go.set()
+
+    def __exit__(self, *_):
+        self.go.set()
+        setattr(self.where, self.name, self.real)
+
+
+def threads_ended(s):
+    for j in s._jobs:
+        j.thread.join(60)
+        assert not j.thread.is_alive()
+
+
+def test_stop_frees_the_app_at_once():
+    """Stop, pressed while the step is deep inside one long call: the app is free at once and
+    everything (the model, the 3D preview, the record of the search, the history) is as it was
+    before the step, and stays so when the stopped thread comes back with its result. A step
+    started meanwhile waits for it, can be stopped while it waits, and gives the right result
+    with nothing of the stopped step in it."""
+    from ribprint import scan_io
+    from ribprint.app import selftest, session as mod
+    from ribprint.app.server import App, start
+    app = App()
+    s = app.session
+    httpd, url = start(app, 0)
+    base, key = url.split("/?")[0], app.token
+    names = ("scan", "folder", "source_file", "auto", "auto_fixed", "fixes", "edits", "settings", "z_range", "extra",
+             "skin_metal", "skin_markers", "pieces", "pieces_gen", "preview_info", "_screen", "compute", "live",
+             "_compute_live", "model", "model_version", "fix_keep", "_fix_pieces", "_kept_previews", "_preview_hides",
+             "chest", "last_report", "last_export_dir")
+
+    def now():
+        return {**{n: getattr(s, n) for n in names}, "parts": app.preview_parts, "steps": len(s.history),
+                "labels": s.labels().tobytes(), "info": json.dumps(s.info(), default=str),
+                "shown": json.dumps(s.preview_info, default=str)}
+
+    def same(a, b):
+        for k in a:
+            assert a[k] is b[k] or (isinstance(a[k], (str, bytes, int, tuple, dict, list)) and a[k] == b[k]), k
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = os.path.join(tmp, "a"), os.path.join(tmp, "b")
+            selftest.write_dicom(selftest.fake_chest(), first)
+            selftest.write_dicom(selftest.fake_chest(seed=9)[:-4], second)
+            for step, body in (("open", {"folder": first}), ("find", {"settings": {}}), ("preview", {})):
+                _api(base, key, step, body)
+                _wait_http(base, key)
+            before = now()
+            assert _api(base, key, "preview")["current"] and len(before["parts"]) >= 2
+            want = seg.segment(s.scan.hu, s.scan.spacing, seg.Settings(cart_lo_hu=100))
+            for step, body, where, name in (("find", {"settings": {"cart_lo_hu": 60}}, seg, "estimate_noise"),
+                                            ("preview", {}, mod.meshlib, "tissue_meshes"),
+                                            ("open", {"folder": second}, scan_io, "load_scan")):
+                with hold(where, name) as h:
+                    _api(base, key, step, body)
+                    assert h.entered.wait(60) and _api(base, key, "preview")["parts"] == []
+                    old = s.job
+                    t = time.time()
+                    assert _api(base, key, "stop", {}) == {"stopping": True}
+                    st = _api(base, key, "status")
+                    assert time.time() - t < 1.0 and not st["busy"] and st["stopped"] and not st["error"], (step, st)
+                    same(before, now())
+                    shown = _api(base, key, "preview")
+                    assert shown["current"] and shown["parts"] == before["parts"], step
+                    assert _api(base, key, "stop", {}) == {"stopping": False}
+                    # a new search waits for the stopped thread, says so, and can be stopped too
+                    kept = json.dumps(old)
+                    for go_on in (False, True):
+                        _api(base, key, "find", {"settings": {"cart_lo_hu": 100}})
+                        while s.job["progress"][1] != mod.WAITING:
+                            assert s.job["busy"]
+                            time.sleep(0.02)
+                        st = _api(base, key, "status")
+                        assert st["busy"] and st["waiting"] and st["can_stop"] and st["log"] == []
+                        if not go_on:
+                            assert _api(base, key, "stop", {}) == {"stopping": True}
+                            same(before, now())
+                    h.release()
+                    assert not _wait_http(base, key)["waiting"]
+                threads_ended(s)
+                assert s.job is not old and json.dumps(old) == kept       # nothing more from the stopped step
+                assert (s.job["log"][0].startswith("Finding bone") and s.job["log"][-1].startswith("Done.")
+                        and not any("Stopped" in line or "Reading scan" in line or "3D preview" in line
+                                    for line in s.job["log"])), s.job["log"]
+                lab = s.labels()
+                assert s.settings.cart_lo_hu == 100 and s.scan is before["scan"]
+                for k, n in ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium"), (5, "metal")):
+                    assert np.array_equal(lab == k, want[n]), (step, n)
+                assert np.array_equal(s.fixes, want["fixes"]) and app.preview_parts is None
+                # the same starting point for the next kind of step
+                for again, body in (("find", {"settings": {}}), ("preview", {})):
+                    _api(base, key, again, body)
+                    _wait_http(base, key)
+                before = now()
+
+            # hand edits made while the stopped step is still ending are safe, and the 3D model
+            # that came back is then shown as out of date
+            with hold(seg, "estimate_noise") as h:
+                _api(base, key, "find", {"settings": {}})
+                assert h.entered.wait(60)
+                n = s.scan.hu.shape
+                spot = {"axis": "z", "i": n[0] // 2, "points": [[n[2] // 2, n[1] // 2]], "radius_mm": 5, "label": 2}
+                _api(base, key, "stop", {})
+                assert _api(base, key, "paint", spot)["changed"] > 0
+                painted = s.labels()
+                r = _api(base, key, "preview")
+                assert r["parts"] == before["parts"] and not r["current"] and "size_mm" not in r
+                # telling the bones apart needs a lot of memory: not next to the stopped step
+                z, y, x = (int(v[0]) for v in (painted == 1).nonzero())
+                r = _api(base, key, "delete_blob", {"axis": "z", "i": z, "col": x, "row": y})
+                assert r.get("busy") and "finishing up" in r["error"], r
+                h.release()
+                threads_ended(s)
+                assert np.array_equal(s.labels(), painted)
+                assert _api(base, key, "delete_blob", {"axis": "z", "i": z, "col": x, "row": y, "force": True})["deleted"]
+            # painted while a search runs, then stopped: the 3D model that comes back is out of date too
+            with hold(seg, "estimate_noise") as h:
+                _api(base, key, "undo", {}), _api(base, key, "preview", {})
+                _wait_http(base, key)
+                assert _api(base, key, "preview")["current"]
+                _api(base, key, "find", {"settings": {}})
+                assert h.entered.wait(60) and _api(base, key, "paint", spot)["changed"] > 0
+                _api(base, key, "stop", {})
+                r = _api(base, key, "preview")
+                assert r["parts"] and not r["current"] and "size_mm" not in r
+            threads_ended(s)
+    finally:
+        httpd.shutdown()
+
+
+def test_stop_and_store_never_mix():
+    """Stop racing with a step that stores its result: either Stop comes first and nothing is
+    stored, or the storing has begun, Stop says no and the step finishes. Never half."""
+    from ribprint import scan_io
+    s = Session()
+    s.scan = scan_io.Scan(np.zeros((4, 4, 4), np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+
+    def step(fn):
+        s._find = lambda scan, st, peek: fn()
+        s.find_tissues({"processing": "cpu"})
+    # Stop first
+    at, go = threading.Event(), threading.Event()
+
+    def stopped_before():
+        at.set()
+        assert go.wait(20)
+        with s._commit():
+            s.extra = {"stored": True}
+    step(stopped_before)
+    assert at.wait(20) and s.stop() and not s.job["busy"]
+    go.set()
+    threads_ended(s)
+    assert s.extra == {} and s.compute == {} and s.job["stopped"] and s.job["log"][-1] == "Stopped."
+    # storing first
+    at, go, said = threading.Event(), threading.Event(), []
+
+    def storing():
+        with s._commit():
+            s.extra = {"a": 1}
+            at.set()
+            assert go.wait(20)
+            s.extra["b"] = 2
+    step(storing)
+    assert at.wait(20)
+    asker = threading.Thread(target=lambda: said.append(s.stop()))
+    asker.start()
+    time.sleep(0.1)
+    assert not said and s.job["busy"]          # Stop has to wait until all of it is stored
+    go.set()
+    asker.join(20)
+    wait(s)
+    assert said == [False] and s.extra == {"a": 1, "b": 2} and not s.job["stopped"] and s.compute["mode"] == "cpu"
+    # and many times over, wherever it falls
+    rng, outcomes = np.random.default_rng(4), set()
+    for i in range(150):
+        def quick():
+            time.sleep(0.002)
+            with s._commit():
+                s.extra = {"a": i}
+                time.sleep(0.0005)
+                s.extra["b"] = i
+        old = s.extra
+        step(quick)
+        time.sleep(float(rng.uniform(0, 0.008)))
+        stopped = s.stop()
+        threads_ended(s)
+        outcomes.add(stopped)
+        assert not s.job["busy"] and s.job["stopped"] == stopped and not s.job["error"]
+        assert s.extra == (old if stopped else {"a": i, "b": i}), (i, stopped, s.extra)
+    assert outcomes == {True, False}, outcomes
+
+
+def test_steps_wait_for_a_stopped_one():
+    """Never two heavy steps at once, however often Stop is pressed: each new one waits for
+    every thread before it. An export waits its turn too, isn't lost when the app closes, and
+    can't be stopped once it has begun. Closing never hangs on a step that won't end."""
+    from ribprint import scan_io
+    from ribprint.app import session as mod
+    s = Session()
+    shape = (20, 40, 40)
+    s.scan = scan_io.Scan(np.zeros(shape, np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+    s.auto = s.auto_fixed = np.zeros(shape, np.uint8)
+    s.auto[4:16, 8:20, 8:20] = 1
+    s.fixes, s.edits, s.z_range = np.zeros(shape, np.uint8), np.full(shape, 255, np.uint8), (0, 20)
+    at_work, most, go = [], [], threading.Event()
+
+    def find(scan, st, peek):
+        at_work.append(1)
+        most.append(len(at_work))
+        try:
+            assert go.wait(30)
+            peek(bone=np.ones(shape, bool))         # a stopped step gets no further than this
+            raise AssertionError("a stopped step carried on")
+        finally:
+            at_work.pop()
+    s._find = find
+    for i in range(4):
+        s.find_tissues({"processing": "cpu"})
+        while i == 0 and not at_work:               # a busy computer can take a while to get there
+            time.sleep(0.01)
+        time.sleep(0.35)
+        assert s.job["busy"] and s.stop() and not s.job["busy"] and s.live is None
+    assert most == [1]                              # only the first ever began
+    assert not s.close(patience=0.1)                # it is still inside its long sum
+    with tempfile.TemporaryDirectory() as tmp, hold(mod.meshlib, "print_meshes") as h:
+        s.export(tmp)
+        while not s.job["waiting"]:
+            time.sleep(0.01)
+        assert s.job["progress"][1] == mod.WAITING and s.job["can_stop"] and os.listdir(tmp) == []
+        assert not s.stop(leaving=True)             # closing the app keeps it...
+        assert s.stop() and os.listdir(tmp) == []   # ...but Stop, before it has begun, does not
+        s.export(tmp)
+        go.set()
+        assert h.entered.wait(30)
+        assert not s.job["can_stop"] and not s.stop() and s.job["busy"]
+        h.release()
+        assert s.close() and not s.job["busy"] and not s.job["error"], s.job
+        assert "report.json" in os.listdir(s.last_export_dir)
+    assert most == [1] and s.live is None and s.compute == {}
+
+
+def _slab_session():
+    """A session with a made-up result, no search needed: two bones, a loose speck of cartilage and
+    a bone join, with the split into bones and the 3D preview built."""
+    from ribprint import scan_io
+    s = Session()
+    shape = (20, 40, 40)
+    s.scan = scan_io.Scan(np.zeros(shape, np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+    lab, fixes = np.zeros(shape, np.uint8), np.zeros(shape, np.uint8)
+    lab[4:16, 5:12, 5:35] = 1
+    lab[4:16, 25:35, 5:35] = 1
+    lab[8:11, 17:20, 17:20] = 2
+    fixes[4:16, 5:12, 18:22] = seg.FIX_BRIDGED
+    s.auto = s.auto_fixed = lab
+    s.fixes, s.edits, s.z_range = fixes, np.full(shape, 255, np.uint8), (0, 20)
+    s.extra = {"bone_joins": [{"gap_mm": 4.0, "to": "bone", "from_voxel": [10, 8, 17], "to_voxel": [10, 8, 22]}]}
+    s.preview(lambda parts: None)
+    wait(s)
+    return s
+
+
+def test_no_big_work_beside_a_stopped_step():
+    """A stopped step's thread still holds its memory: until it has ended, work on the whole scan
+    that a click starts (the lasso, loose specks, the other model, a fix turned down, telling the
+    bones apart, a delete in a big model) says to try again, and changes nothing. Small edits go
+    on working."""
+    from ribprint.app import session as mod
+    from ribprint.app.session import Busy
+    s = _slab_session()
+    go, at = threading.Event(), threading.Event()
+
+    def find(scan, st, peek):
+        at.set()
+        assert go.wait(30)
+    s._find = find
+    s.find_tissues({})
+    assert at.wait(20) and s.stop()
+    loop = [[-1, -1], [1, -1], [1, 1], [-1, 1]]
+    eye = [.01, 0, 0, 0, 0, .01, 0, 0, 0, 0, .01, 0, 0, 0, 0, 1]
+    big = {"lasso": lambda: s.lasso(eye, loop, [2]), "lasso, applied": lambda: s.lasso(eye, loop, [2], apply=True),
+           "specks": lambda: s.remove_specks(), "specks, applied": lambda: s.remove_specks(apply=True),
+           "model": lambda: s.set_model("found"), "fix": lambda: s.set_fix_keep({"bridged": 0}), "split": lambda: s.delete_blob("z", 10, 20, 30, force=True)}
+
+    def small():
+        return s.paint("z", 10, [[20, 22]], 2, 2), s.undo(), s.set_range(1, 19), s.set_fix_keep(None)
+    r = s.delete_blob("z", 10, 10, 30, force=True)                  # the split is there already: just looking it up
+    assert r["deleted"] and s.undo()
+    limit, mod.BIG_WORK = mod.BIG_WORK, 1000            # ...unless the model is big
+    try:
+        s.delete_piece(r["piece"], r["gen"], force=True)
+    except Busy:
+        assert not s.undo_stack
+    else:
+        raise AssertionError("a delete in a big model ran beside a stopped step")
+    finally:
+        mod.BIG_WORK = limit
+    assert small()[0] > 0 and s.pieces is None
+    before = (s.labels().tobytes(), s.model, len(s.history), s.model_version, len(s.undo_stack))
+    for name, fn in big.items():
+        try:
+            fn()
+        except Busy as e:
+            assert "Try again in a moment" in str(e), name
+        else:
+            raise AssertionError(name + " ran beside a stopped step")
+    assert before == (s.labels().tobytes(), s.model, len(s.history), s.model_version, len(s.undo_stack))
+    go.set()
+    threads_ended(s)
+    assert big["lasso"]()["voxels"] and big["specks"]()["pieces"] == 1 and big["specks, applied"]()["deleted"]
+    assert big["fix"]()["kinds"]["bridged"]["kept"] == 0 and s.labels()[10, 8, 20] == 0
+    assert big["model"]()["changed"] and big["split"]()["deleted"]
+
+
+def test_fix_slider_all_or_nothing():
+    """A fix turned down when there is no memory for the new labels: the setting, the labels, the
+    preview and the history stay as they were (report.json must never tell of a join taken out
+    that is still in the print), and trying again does it."""
+    from ribprint.app import session as mod
+    s = _slab_session()
+    real = mod._labels_without
+
+    def full(*a):
+        raise MemoryError("no room")
+    before = (s.labels().tobytes(), dict(s.fix_keep), s.fix_state(), s.fix_summary(), s.joins_off(), s.model_version,
+              len(s.history), s.preview_current())
+    mod._labels_without = full
+    try:
+        s.set_fix_keep({"bridged": 0})
+    except MemoryError:
+        pass
+    else:
+        raise AssertionError("no failure")
+    finally:
+        mod._labels_without = real
+    assert before == (s.labels().tobytes(), dict(s.fix_keep), s.fix_state(), s.fix_summary(), s.joins_off(),
+                      s.model_version, len(s.history), s.preview_current())
+    assert s.set_fix_keep({"bridged": 0})["bone_joins_open"] == 1
+    assert not (s.labels()[4:16, 5:12, 18:22]).any() and not s.preview_current()
+    assert s.set_fix_keep(None)["bone_joins_open"] == 0 and s.labels()[10, 8, 20] == 1
+
+
+def test_height_set_by_hand_beats_the_automatic_one():
+    """The height sliders stay live during a search, which stores a starting height of its own (just
+    the chest). Whichever comes first, the height the user set is the one that stays."""
+    from ribprint import scan_io
+    shape = (40, 10, 10)
+    none = np.zeros(shape, bool)
+    m = {**{k: none for k in ("bone", "cartilage", "discs", "calcium", "metal")}, "fixes": np.zeros(shape, np.uint8),
+         "metal_info": {}, "repairs": {"bone": []}, "loose_cartilage": [], "left_out": {}, "warnings": [], "chest_range": (5, 35)}
+    real, real_pieces = seg.segment, seg.fix_pieces
+    seg.fix_pieces = lambda *a, **k: {}
+    try:
+        for first in ("search", "user", None):
+            s = Session()
+            s.scan = scan_io.Scan(np.zeros(shape, np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+            s.edits, s.z_range = np.full(shape, 255, np.uint8), (0, 40)
+            go = threading.Event()
+            user = threading.Thread(target=lambda: s.set_range(12, 20))
+
+            def segment(*a, **k):
+                assert go.wait(20)
+                return m
+            seg.segment = segment
+            s.find_tissues({"processing": "cpu"})
+            if first == "search":           # the user's height arrives while the search is storing its result
+                inner = s._pieces_changed
+
+                def storing():
+                    user.start()
+                    user.join(0.3)
+                    inner()
+                s._pieces_changed = storing
+                go.set()
+            elif first == "user":           # the search wants to store its result while the user's height is being set
+                inner_outdated = s._preview_outdated
+
+                def setting():
+                    if threading.current_thread() is user:
+                        go.set()
+                        s._jobs[-1].thread.join(0.3)
+                    inner_outdated()
+                s._preview_outdated = setting
+                user.start()
+            else:
+                go.set()
+            wait(s)
+            if first:
+                user.join(20)
+            assert s.z_range == ((12, 20) if first else (5, 35)) and s.range_by_hand == bool(first), (first, s.z_range)
+    finally:
+        seg.segment, seg.fix_pieces = real, real_pieces
+
+
+def test_last_export_is_of_the_model_shown():
+    """The page only offers the last export's folder again after a Stop while its files are of the
+    model as it now is: the same height, edits, fixes and choice of model."""
+    s = _slab_session()
+    current = lambda: s.info()["export_current"]  # noqa: E731
+    changes = {"height": lambda: s.set_range(1, 19), "paint": lambda: s.paint("z", 10, [[20, 22]], 2, 2), "undo": s.undo,
+               "fix": lambda: s.set_fix_keep({"bridged": 0}), "clear": s.clear_edits}
+    assert not current()
+    with tempfile.TemporaryDirectory() as tmp:
+        s.export(tmp)
+        wait(s)
+        assert current()
+        s.set_model("found")
+        assert not current()
+        s.set_model("fixed")
+        assert current()
+        for name, change in changes.items():
+            change()
+            assert not current(), name
+            s.last_export_of = s._model_now()      # as if saved again
+            assert current(), name
+
+
+def test_stop_never_waits_for_whole_volume_work():
+    """While the 3D preview puts the labels together to tell the bones apart, the lock that Stop
+    needs is free. The split is of one moment: an edit made meanwhile is wholly out of it."""
+    s = _slab_session()
+    held = []
+
+    class Watched(np.ndarray):          # notes each sum over the hand edits done with the lock held
+        def __array_ufunc__(self, ufunc, method, *args, out=None, **kw):
+            if self.size == s.scan.hu.size and s.lock._is_owned():
+                held.append(ufunc.__name__)
+            out = {} if out is None else {"out": tuple(np.asarray(v) for v in out)}
+            return getattr(ufunc, method)(*(np.asarray(a) if isinstance(a, Watched) else a for a in args), **out, **kw)
+    s.edits = s.edits.view(Watched)
+    s._pieces_changed()
+    s.preview(lambda parts: None)
+    wait(s)
+    assert s.pieces is not None and held == [], held
+    # changed between the moment it is of and the split itself
+    s._pieces_changed()
+    split = s._split()
+    s.edits[10, 8, 8] = 0
+    assert split().at(10, 8, 8) and not s._split()().at(10, 8, 8)
+    from ribprint.app import session as mod
+    with hold(mod.pieceslib, "split_all") as h:
+        s.preview(lambda parts: None)
+        assert h.entered.wait(30)
+        s.paint("z", 10, [[20, 22]], 2, 2)
+        h.release()
+        wait(s)
+    assert s.pieces is None and "size_mm" not in s.preview_info       # not kept: it is of the model before
+
+
+def test_stop_between_counting_discs_and_calcium():
+    """The passes over the whole scan after the search itself notice Stop as well."""
+    from ribprint import scan_io
+    from scipy import ndimage
+    shape = (12, 20, 20)
+    s = Session()
+    s.scan = scan_io.Scan(np.zeros(shape, np.float32), (1.0, 1.0, 1.0), (0, 0, 0))
+    s.edits, s.z_range = np.full(shape, 255, np.uint8), (0, 12)
+    none = np.zeros(shape, bool)
+    m = {**{k: none for k in ("bone", "cartilage", "discs", "calcium", "metal")}, "fixes": np.zeros(shape, np.uint8),
+         "metal_info": {}, "repairs": {"bone": []}, "loose_cartilage": [], "left_out": {}, "warnings": [], "chest_range": (0, 12)}
+    real, s_real = seg.segment, seg.fix_pieces
+    seg.segment, seg.fix_pieces = (lambda *a, **k: m), (lambda *a, **k: {})
+    try:
+        with hold(ndimage, "label") as h:
+            s.find_tissues({"processing": "cpu"})
+            assert h.entered.wait(20) and s.stop()
+            h.release()
+            threads_ended(s)
+            assert h.calls == 1, h.calls            # the discs' count, and no further
+        assert s.auto is None and s.extra == {}
+    finally:
+        seg.segment, seg.fix_pieces = real, s_real
+
+
+def test_a_stopped_steps_record_is_closed():
+    """Once Stop is pressed the step's record says nothing of work to come (no "waiting", no "this
+    one starts by itself"), and progress reported at that very moment can't be written after it."""
+    from ribprint.app import session as mod
+    s = _slab_session()
+    closed = {"busy": False, "stopped": True, "waiting": False, "can_stop": False, "progress": [None, ""]}
+
+    def is_closed(record):
+        assert {k: record[k] for k in closed} == closed, record
+    said, own = [], s._own
+
+    def find(scan, st, peek):
+        def own_then_stop():
+            s._own = own
+            record = own()
+            presser = threading.Thread(target=lambda: said.append(s.stop()))      # just as progress() is about to write
+            presser.start()
+            presser.join(0.3)
+            return record
+        s._own = own_then_stop
+        try:
+            s.progress(0.5, "halfway")
+        finally:
+            s._own = own
+    s._find = find
+    s.find_tissues({})
+    first = s.job
+    threads_ended(s)
+    assert said == [True]
+    is_closed(first)
+    # stopped while it waits for the one before
+    go, at = threading.Event(), threading.Event()
+    s._find = lambda scan, st, peek: (at.set(), go.wait(30))
+    s.find_tissues({})
+    assert at.wait(20) and s.stop()
+    s.find_tissues({})
+    while not s.job["waiting"]:
+        time.sleep(0.01)
+    assert s.job["progress"][1] == mod.WAITING and s.stop()
+    is_closed(s.job)
+    # ...and at the very moment it starts to say so
+    class Told(dict):
+        def press(self, now):
+            if now:
+                presser = threading.Thread(target=lambda: said.append(s.stop()))
+                presser.start()
+                presser.join(0.3)
+
+        def __setitem__(self, k, v):
+            self.press(k == "waiting" and v)
+            super().__setitem__(k, v)
+
+        def update(self, **kw):
+            self.press(kw.get("waiting"))
+            super().update(**kw)
+    said.clear()
+    s.find_tissues({})
+    s.job = s._current.record = Told(s.job)
+    while not said:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    assert said == [True]
+    is_closed(s.job)
+    go.set()
+    threads_ended(s)
+    is_closed(s.job)
+
+
+def test_page_after_stop():
+    """The page's own code after a Stop, run with Node.js against a stand-in for this server: it
+    names the scan it shows, agrees with the app on height, fixes, size and what is out of date,
+    and starts nothing by itself. See page_stop.js."""
+    node = shutil.which("node")
+    if not node:
+        print("  (Node.js not installed: page checks after Stop skipped)")
+        return
+    here = os.path.dirname(os.path.abspath(__file__))
+    r = subprocess.run([node, os.path.join(here, "page_stop.js"), os.path.join(here, "..", "ribprint", "web", "app.js")],
+                       capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert r.returncode == 0 and "page checks passed" in r.stdout, r.stdout + r.stderr
+    print(" ", r.stdout.strip())
+
+
+def test_stop_while_reading_files():
+    """Stop is noticed inside the file reader and between the slices whose headers are
+    checked, and "except Exception" (carry on without this) never swallows it. The search's
+    stand-in for scipy.ndimage changes nothing but notices Stop before each call."""
+    import SimpleITK as sitk
+    from ribprint import scan_io, stopping
+    assert not issubclass(stopping.Stopped, Exception)
+
+    class AfterChecks:          # a stop flag that goes up at its n-th look
+        def __init__(self, n):
+            self.left = n
+
+        def is_set(self):
+            self.left -= 1
+            return self.left < 0
+
+    def stops(flag, fn):
+        try:
+            with stopping.watch(flag):
+                fn()
+        except stopping.Stopped:
+            stopping.check()            # outside the step nothing is stopped
+            return True
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        _tiny_series(tmp, list(range(0, 40, 2)), "1.2.3.4")
+        many = AfterChecks(10 ** 9)
+        assert not stops(many, lambda: scan_io.load_scan(tmp))
+        looks = 10 ** 9 - many.left
+        assert looks > 20                           # at every slice's header
+        for n in range(looks):
+            assert stops(AfterChecks(n), lambda: scan_io.load_scan(tmp)), n
+        f = os.path.join(tmp, "a.nrrd")
+        sitk.WriteImage(sitk.GetImageFromArray(np.zeros((40, 64, 64), np.int16)), f, useCompression=True)
+
+        def pressed(done):
+            raise stopping.Stopped()
+        assert stops(threading.Event(), lambda: scan_io.load_scan(f, progress=pressed))
+    vol = np.random.default_rng(3).normal(0, 100, (12, 14, 16)).astype(np.float32)
+    up = threading.Event()
+    up.set()
+    for name, args in (("gaussian_filter", (vol, 1.2)), ("label", (vol > 90,)), ("binary_erosion", (vol < 90,)),
+                       ("distance_transform_edt", (vol < 90,)), ("find_objects", (ndi.label(vol > 90)[0],))):
+        a, b = getattr(ndi, name)(*args), getattr(stopping.ndi, name)(*args)
+        for p, q in zip(*((v if isinstance(v, (tuple, list)) else (v,)) for v in (a, b))):
+            assert np.array_equal(p, q) and type(p) is type(q), name
+        assert stops(up, lambda: getattr(stopping.ndi, name)(*args)), name
+
+
 def test_slab_masks_match_whole_volume():
     from ribprint.app.session import _material_masks, NO_EDIT
     from ribprint.mesh import _padded_float
@@ -855,14 +1472,14 @@ def test_faint_overlay_is_display_only():
     hu = np.array([[[70, 75, 80, 50, 60, 40]]], np.float32)
     s.scan = scan_io.Scan(hu, (1, 1, 1), (0, 0, 0))
     s.settings = seg.Settings(cart_lo_hu=75)
-    s.auto = np.array([[[2, 2, 2, 2, 2, 1]]], np.uint8)
+    s.auto = np.array([[[2, 2, 2, 2, 1, 1]]], np.uint8)
     s.edits = np.full(hu.shape, NO_EDIT, np.uint8)
     s.edits[0, 0, 3] = 2
     s.fixes = np.zeros_like(s.auto)
-    s.fixes[0, 0, 4] = seg.FIX_JOINED
+    s.fixes[0, 0, 5] = seg.FIX_BRIDGED
     before = s.slice_bytes("z", 0)
-    assert list(s.slice_bytes("z", 0, faint=True)[-6:]) == [FAINT_SHOWN, 2, 2, 2, 2, 1]
-    assert s.slice_bytes("z", 0, faint=True, fixes=True)[-2] == FIX_SHOWN + seg.FIX_JOINED
+    assert list(s.slice_bytes("z", 0, faint=True)[-6:]) == [FAINT_SHOWN, 2, 2, 2, 1, 1]
+    assert s.slice_bytes("z", 0, faint=True, fixes=True)[-1] == FIX_SHOWN + seg.FIX_BRIDGED
     assert s.slice_bytes("z", 0) == before and s.labels().tobytes() == before[-6:]
 
 
@@ -875,7 +1492,7 @@ def test_find_tissues_ignores_removed_controls():
     seen = []
     s._find = lambda scan, st, peek: seen.append(st)
     s.find_tissues({"bridge_cart_mm": 0, "bridge_cart_hu": 40, "cart_break_mm": 0,
-                    "cart_faint_min_hu": 0, "cage_inset_mm": 0, "detail_cartilage": True,
+                    "cart_faint_min_hu": 0, "cage_inset_mm": 0, "detail_cartilage": True, "join_cart_gaps": True,
                     "cart_lo_hu": 90, "auto_cart_noise": False, "processing": "cpu"})
     wait(s)
     assert seen == [seg.Settings(cart_lo_hu=90, auto_cart_noise=False)]
@@ -943,9 +1560,10 @@ def test_old_model_not_served_after_opening_another_scan():
         httpd.shutdown()
 
 
-def test_gap_marks_show_but_never_print():
-    """Where cartilage was joined across a gap, or a gap was left open, the 3D preview
-    shows a mark at that spot, but the marks never go into the print files."""
+def test_gaps_are_listed_and_never_drawn():
+    """Gaps are never drawn into the 3D preview or the print files, in either model, but
+    no repair is silent: report.json lists every gap left open and every bone join. The
+    preview's print size is the export's, and it knows when the model has changed."""
     import json
     import zipfile
     from ribprint import scan_io
@@ -957,31 +1575,16 @@ def test_gap_marks_show_but_never_print():
     s.auto[15:25, 15:25, 26:50] = 2                    # cartilage, 6 voxels away
     s.edits = np.full(s.auto.shape, NO_EDIT, np.uint8)
     s.z_range, s.settings = (0, 40), seg.Settings()
-    join = {"gap_mm": 6.0, "to": "bone", "from_voxel": [20, 20, 26], "to_voxel": [20, 20, 20]}
+    gap = {"gap_mm": 6.0, "to": "bone", "from_voxel": [20, 20, 26], "to_voxel": [20, 20, 20]}
     bone_join = {"gap_mm": 4.0, "to": "bone", "from_voxel": [20, 20, 5], "to_voxel": [20, 26, 5]}
-    s.extra = {"cartilage_joins": [join], "cartilage_gaps_open": [dict(join, from_voxel=[20, 20, 49])],
-               "bone_joins": [bone_join]}
-    got = []
-    s.preview(got.append)
-    wait(s)
-    parts = {p["name"]: p for p in got[0]}
-    assert set(parts) == {"bone", "cartilage", "joins", "gaps", "bone_joins"}, set(parts)
-    assert "ids" not in parts["joins"] and "ids" not in parts["bone_joins"]   # marks can't be clicked away
-    # in the model as found nothing was joined: the same spots show as gaps
-    s.model = "found"
-    got = []
-    s.preview(got.append)
-    wait(s)
-    assert {p["name"] for p in got[0]} == {"bone", "cartilage", "gaps", "bone_gaps"}
-    s.model = "fixed"
-    s.preview(got.append)
-    wait(s)
-    off, shift = s._screen
-    mid = ((np.array([20, 20, 23.0]) - off) * 1.0)[::-1] + shift
-    marks = s._gap_marks(s.z_range)
-    assert np.abs(marks["joins"].bounds.mean(0) - mid).max() < 0.5      # drawn at the gap
+    s.extra = {"cartilage_gaps_open": [gap], "bone_joins": [bone_join]}
+    for s.model in ("found", "fixed"):
+        got = []
+        s.preview(got.append)
+        wait(s)
+        assert {p["name"] for p in got[0]} == {"bone", "cartilage"}
     with tempfile.TemporaryDirectory() as tmp:
-        s.export(tmp, "marks test", scale=0.5)
+        s.export(tmp, "gaps test", scale=0.5)
         wait(s)
         out = s.job["result"]["folder"]
         files = os.listdir(out)
@@ -990,7 +1593,7 @@ def test_gap_marks_show_but_never_print():
             model = b"".join(z.read(n) for n in z.namelist())
         assert b"check here" not in model and b"joined across" not in model.lower()
         rep = json.load(open(os.path.join(out, "report.json")))
-        assert rep["cartilage_joins"] == [join] and len(rep["cartilage_gaps_open"]) == 1
+        assert rep["cartilage_gaps_open"] == [gap] and rep["bone_joins"] == [bone_join]
         # the print size, at the scale chosen, as the preview showed it at life size
         size = np.array(rep["assembly_size_mm"])
         assert np.allclose(size * 2, s.preview_info["size_mm"])
@@ -1410,22 +2013,21 @@ def test_one_search_two_models():
     import trimesh
     from ribprint import scan_io
     from ribprint.app.session import NO_EDIT, FIX_SHOWN, MODELS, Busy
-    vol = R.build(seed=1, noise_sd=18, shoulders=True, fatty_marrow=True)     # has all four kinds of fix
+    vol = R.build(seed=1, noise_sd=18, shoulders=True, fatty_marrow=True)     # has several kinds of fix
     s = Session()
     s.scan = scan_io.Scan(hu=vol, spacing=(R.SZ, R.SY, R.SX), origin=(0, 0, 0))
     s.edits = np.full(vol.shape, NO_EDIT, np.uint8)
     s.z_range = (0, vol.shape[0])
-    s.find_tissues({"join_cart_gaps": True}); wait(s)
+    s.find_tissues({}); wait(s)
     assert s.model == "fixed" and s.auto is s.auto_fixed and s.info()["model"] == "fixed"
     fixed = s.labels().copy()
     kind = s.fixes & seg.FIX_KIND
     was_cart = (s.fixes & seg.FIX_WAS_CARTILAGE) != 0
     # every mark sits on the tissue its fix added, in the model with the fixes
     assert (fixed[np.isin(kind, (seg.FIX_FILLED, seg.FIX_BRIDGED, seg.FIX_SEALED))] == 1).all()
-    assert (fixed[kind == seg.FIX_JOINED] == 2).all()
     assert (kind[was_cart] == seg.FIX_BRIDGED).all()
     ml = s.extra["fixes_ml"]
-    assert ml["filled"] > 5 and ml["sealed"] > 1 and ml["bridged"] > 0 and ml["joined"] > 0, ml
+    assert ml["filled"] > 5 and ml["sealed"] > 1 and ml["bridged"] > 0 and "joined" not in ml, ml
     assert len(s.extra["bone_joins"]) == s.extra["gaps_repaired"]["bone"] > 0
 
     # paint cartilage by hand where a fix filled bone: it stays on top of either model
@@ -1715,7 +2317,7 @@ def test_fix_pieces_shortest_first():
     assert set(b["idx"][:2].tolist()) == {np.ravel_multi_index((10, 10, 50), shape),
                                           np.ravel_multi_index((11, 11, 51), shape)}
     assert sorted(b["idx"].tolist()) == np.flatnonzero((fixes & seg.FIX_KIND) == seg.FIX_BRIDGED).tolist()
-    assert len(fp["filled"]["length_mm"]) == 1 and len(fp["joined"]["length_mm"]) == 0
+    assert len(fp["filled"]["length_mm"]) == 1 and len(fp["sealed"]["length_mm"]) == 0
     assert seg.fix_piece_at(b, (6, 6, 10), shape) == 2 and seg.fix_piece_at(b, (20, 21, 41), shape) == 1
     assert seg.fix_piece_at(b, (0, 0, 0), shape) == -1
 
@@ -1728,16 +2330,16 @@ def test_fix_sliders():
     import trimesh
     from ribprint import scan_io
     from ribprint.app.session import NO_EDIT, Busy, TURNED_DOWN_NOTE
-    vol = R.build(seed=1, noise_sd=18, shoulders=True, fatty_marrow=True)     # has all four kinds of fix
+    vol = R.build(seed=1, noise_sd=18, shoulders=True, fatty_marrow=True)     # has several kinds of fix
     s = Session()
     s.scan = scan_io.Scan(hu=vol, spacing=(R.SZ, R.SY, R.SX), origin=(0, 0, 0))
     s.edits = np.full(vol.shape, NO_EDIT, np.uint8)
     s.z_range = (0, vol.shape[0])
-    s.find_tissues({"join_cart_gaps": True}); wait(s)
+    s.find_tissues({}); wait(s)
     st = s.info()["fix_sliders"]
-    assert st["auto"] and st["joins_off"] == {"cartilage_joins": [], "bone_joins": []}
+    assert st["auto"] and s.joins_off() == {"bone_joins": []}
     kinds = st["kinds"]
-    assert all(kinds[n]["total"] > 0 for n in ("filled", "bridged", "joined", "sealed"))
+    assert all(kinds[n]["total"] > 0 for n in ("filled", "bridged", "sealed")) and "joined" not in kinds
     assert all(k["kept"] == k["total"] for k in kinds.values()), kinds
     for name, k in kinds.items():
         assert abs(sum(k["ml"]) - s.extra["fixes_ml"][name]) < 0.05 + 0.01 * s.extra["fixes_ml"][name]
@@ -1752,7 +2354,6 @@ def test_fix_sliders():
     s.set_fix_keep({k: 0 for k in kinds})
     assert (s.labels() == found).all() and s.model_version > v0
     assert len(s.joins_off()["bone_joins"]) == len(s.extra["bone_joins"])
-    assert len(s.joins_off()["cartilage_joins"]) == len(s.extra["cartilage_joins"])
     # back up: exactly the model with the fixes, and the history keeps one step for it
     s.set_fix_keep(None)
     assert (s.labels() == fixed).all() and s.auto is s.auto_fixed and s.info()["fix_sliders"]["auto"]
@@ -1786,14 +2387,7 @@ def test_fix_sliders():
     assert s.preview_current()
     s.set_fix_keep({"sealed": 1})
     assert not s.preview_current() and "size_mm" not in s.preview_info
-    # gap marks: bone joins turned down show as gaps, as in the model as found
-    s.preview(lambda parts: None); wait(s)
-    s.set_fix_keep({"bridged": 0})
-    marks = s._gap_marks(s.z_range)
-    assert "bone_gaps" in marks and "bone_joins" not in marks, marks.keys()
     s.set_fix_keep(None)
-    marks = s._gap_marks(s.z_range)
-    assert "bone_joins" in marks and "bone_gaps" not in marks, marks.keys()
 
     # allowed while the 3D preview is built (it then shows as out of date), never during other steps
     s.job.update(busy=True, task="exporting")
@@ -1811,7 +2405,7 @@ def test_fix_sliders():
     s.preview(lambda parts: None); wait(s)
     assert s.set_model("found", shown=[{"name": "bone"}])["changed"]
     assert "fixed" in s._kept_previews
-    s.set_fix_keep({"joined": 0})
+    s.set_fix_keep({"sealed": 0})
     assert (s.labels() == found).all()                 # the model as found doesn't change
     assert s.set_model("fixed")["parts"] is None       # the kept one no longer shows this model
     s.set_fix_keep(None)
@@ -1998,21 +2592,21 @@ def test_fix_provenance_and_export_selection():
     s.edits = np.full(shape, NO_EDIT, np.uint8)
     s.auto_fixed = np.zeros(shape, np.uint8)
     s.fixes = np.zeros_like(s.auto_fixed)
-    s.auto_fixed[0, 0] = [1, 3, 3, 1, 1, 2]
+    s.auto_fixed[0, 0] = [1, 3, 3, 1, 1, 1]
     s.fixes[0, 0] = [seg.FIX_WALL, seg.FIX_PAD | seg.FIX_WAS_BONE, seg.FIX_PAD,
-                     seg.FIX_MARROW | seg.FIX_WAS_DISC, seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE, seg.FIX_JOINED]
+                     seg.FIX_MARROW | seg.FIX_WAS_DISC, seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE, seg.FIX_BRIDGED]
     s.auto = s._model_labels()
 
     def exported(z=(0, 2)):
         return seg.export_fixes(s.fixes, z, s.auto, s.edits, NO_EDIT, s.model == "found")
 
-    assert exported()["bridge_materials"] == ["bone", "cartilage"]
+    assert exported()["bridge_materials"] == ["bone"]
     assert s.inspect_voxel(0, 0, 0)["automatic"] == "bone"
     assert exported()["exported_bone_bridge_over_cartilage_voxels"] == 1
     assert not exported((1, 2))["bridge_materials"]
-    s.set_fix_keep({"joined": 0})
-    assert exported()["bridge_materials"] == ["bone"]
     s.edits[0, 0, 4] = 0
+    assert exported()["bridge_materials"] == ["bone"]
+    s.edits[0, 0, 5] = 0
     assert not exported()["bridge_materials"]
     s.set_model("found")
     assert not any(exported()["exported_fix_voxels"].values())
@@ -2238,7 +2832,19 @@ if __name__ == "__main__":
     test_cartilage_noise_controls()
     test_empty_preview_says_so()
     test_old_model_not_served_after_opening_another_scan()
-    test_gap_marks_show_but_never_print()
+    test_gaps_are_listed_and_never_drawn()
+    test_stop_frees_the_app_at_once()
+    test_stop_and_store_never_mix()
+    test_steps_wait_for_a_stopped_one()
+    test_no_big_work_beside_a_stopped_step()
+    test_fix_slider_all_or_nothing()
+    test_height_set_by_hand_beats_the_automatic_one()
+    test_last_export_is_of_the_model_shown()
+    test_stop_never_waits_for_whole_volume_work()
+    test_stop_between_counting_discs_and_calcium()
+    test_a_stopped_steps_record_is_closed()
+    test_page_after_stop()
+    test_stop_while_reading_files()
     test_metal_is_its_own_part()
     test_skin_metal_shows_and_prints_only_if_chosen()
     test_possible_skin_markers_show_and_print_only_if_chosen()

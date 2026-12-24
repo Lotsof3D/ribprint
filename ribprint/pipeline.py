@@ -152,10 +152,9 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         "gaps_repaired": {k: len(v) for k, v in masks["repairs"].items()},
         # places to check against the slices: a join can hide a real separation, and an
         # open gap can be faint cartilage the rules missed (voxel numbers are z, y, x)
-        "cartilage_joins": masks["repairs"]["cartilage"],
         "cartilage_gaps_open": masks.get("cartilage_gaps_open", []),
         "bone_joins": masks["repairs"]["bone"],
-        # what the automatic fixes added (filled bone, bone and cartilage joined across gaps,
+        # what the automatic fixes added (filled bone, bone joined across gaps,
         # sealed rib ends), in ml; the desktop app can show where, or leave them out
         "fixes_ml": fixes_ml,
         "loose_cartilage_to_check": masks["loose_cartilage"],

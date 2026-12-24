@@ -6,6 +6,7 @@ WebView2; Mac uses Safari's engine; Linux needs GTK or Qt). Without it, or with
 --browser, the app opens in your normal web browser instead. Everything runs on
 this computer; nothing is uploaded."""
 import argparse
+import logging
 from pathlib import Path
 import os
 import sys
@@ -141,10 +142,14 @@ def main():
     finally:
         httpd.shutdown()
         httpd.server_close()
-        app.session.stop()
-        while app.session.job["busy"]:
-            time.sleep(0.05)
+        ended = app.session.close()       # an export finishes writing first
     tlog.closed_normally()
+    if not ended:
+        # A stopped step is still inside one long sum. It has nothing left to save, and closing
+        # Python down around it could crash, so end the program here.
+        logging.shutdown()
+        sys.stdout and sys.stdout.flush()
+        os._exit(0)
 
 
 def serve(app, url, a):
