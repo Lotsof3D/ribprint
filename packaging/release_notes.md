@@ -1,4 +1,4 @@
-### Next version
+### New in this version (since 0.3.30)
 
 **Simpler tissue search.** The five extra cartilage sliders, experimental tracing and the `--detail-cartilage` command line option are gone. Setting some sliders to zero could make the search miss faint cartilage. Setting **Maximum gap** to zero also turned off the marks for possible cartilage gaps.
 
@@ -6,7 +6,9 @@ If you changed any of those five sliders or used experimental tracing, open the 
 
 The default search stays the same. **Automatic noise compensation** is still on by default, now beside the other checkboxes in step 1.
 
-### New in this version (since 0.3.29)
+As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
+
+### Earlier changes (0.3.30)
 
 **Fixed: small loose pieces could shrink to slivers.** Smoothing the surfaces took most of the size of small pieces that touch nothing else. A made-up 5 mm piece of loose cartilage kept only 15 to 32% of its volume; it now keeps 91 to 95%. A loose piece that smoothing would change by more than 15% keeps its unsmoothed shape, so it can look a little rougher than the rest of the model. If you are looking for a small detached cartilage tip, open the scan again in this version and make a new model.
 
