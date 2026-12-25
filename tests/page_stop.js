@@ -32,31 +32,34 @@ const inputsIn = el => [...(el.tag === "input" ? [el] : []), ...(el.children || 
 function newPage(code) {
   const elements = {}, $ = q => elements[q] = elements[q] || new El();
   for (const q of ["#exportDone", "#dialog", "#work", "#series"]) $(q).hidden = true;
-  const models = ["fixed", "found"].map(value => Object.assign(new El("input"), { value }));
+  const models = ["found", "fixed"].map(value => Object.assign(new El("input"), { value }));
   const SERIES = { "C:/first": ["1a", "1b", "1c"], "C:/second": ["2a", "2b"] };
 
   // ---------- the stand-in server ----------
   const srv = { folder: "", range: null, version: 0, kept: 2, sealed: 3, model: null, job: { busy: false, task: "", log: [] },
-    delay: {}, refuse: {}, asked: [], now: null, exported: null };
+    delay: {}, refuse: {}, asked: [], now: null, exported: null, pick: "found" };
   srv.current = () => !!srv.model && srv.model.version === srv.version;
   const finish = {
-    open(b) { Object.assign(srv, { folder: b.folder, uid: b.series_uid, range: [0, 40], labels: false, model: null, exported: null }); srv.version++; },
+    open(b) { Object.assign(srv, { folder: b.folder, uid: b.series_uid, range: [0, 40], labels: false, model: null, exported: null, pick: "found" }); srv.version++; },
     find() { srv.labels = true; srv.kept = 2; srv.sealed = 3; srv.version++; },
     preview() { srv.model = { version: srv.now.version }; },
+    export(b) { srv.model = srv.now.old; srv.exported = srv.version; srv.job.result = { folder: b.folder + "/x", files: ["print_model.3mf"], model: srv.pick, turned_down: [] }; },
   };
-  const TASK = { open: "opening the scan", find: "finding tissues", preview: "building the 3D preview" };
+  const TASK = { open: "opening the scan", find: "finding tissues", preview: "building the 3D preview", export: "exporting" };
   srv.finish = () => { const { path, body } = srv.now; finish[path](body); srv.now = null; srv.job.busy = false; };
   const answer = {
     status: () => ({ ...srv.job, compute: {}, progress: [null, ""], elapsed: 1, can_stop: srv.job.busy, has_scan: !!srv.folder, has_labels: !!srv.labels }),
     info: () => srv.folder ? { open: true, shape: [40, 30, 30], spacing: [1, 1, 1], modality: "CT", z_range: [...srv.range], settings: { auto_cart_noise: true },
-      model: "fixed", scan_warnings: [], phi_fields: 0, export_current: srv.exported === srv.version, fix_sliders: srv.labels ? answer.sliders() : null,
+      model: srv.pick, scan_warnings: [], phi_fields: 0, export_current: srv.exported === srv.version, fix_sliders: srv.labels ? answer.sliders() : null,
       extra: srv.labels ? { cartilage_search: {}, loose_cartilage_count: 0, bone_joins: [{}, {}], cartilage_gaps_open: [{}], metal: { skin_pieces: 1 } } : {} } : { open: false },
     sliders: () => ({ auto: srv.kept === 2 && srv.sealed === 3, bone_joins_open: 2 - srv.kept,
       kinds: { sealed: { words: "sealed rib ends", total: 3, kept: srv.sealed, length_mm: [2, 3, 4], ml: [.1, .1, .1] },
         bridged: { words: "bone joined across gaps", total: 2, kept: srv.kept, length_mm: [4, 6], ml: [.1, .2] } } }),
-    shown: () => srv.model ? { parts: [{ name: "bone" }], current: srv.current(), model: "fixed", gen: 1, names: ["", "bone"], ml: [0, 1], ...(srv.current() ? { size_mm: [10, 10, 10] } : {}) } : { parts: [], current: false },
+    shown: () => srv.model ? { parts: [{ name: "bone" }], current: srv.current(), model: srv.pick, gen: 1, names: ["", "bone"], ml: [0, 1], ...(srv.current() ? { size_mm: [10, 10, 10] } : {}) } : { parts: [], current: false },
     range(b) { srv.range = [b.lo, b.hi]; srv.version++; return { z_range: srv.range }; },
-    fix_keep(b) { srv.kept = b.keep.bridged ?? 2; srv.sealed = b.keep.sealed ?? 3; srv.version++; return { fix_sliders: answer.sliders(), model: "fixed" }; },
+    fix_keep(b) { srv.kept = b.keep.bridged ?? 2; srv.sealed = b.keep.sealed ?? 3; srv.version++; return { fix_sliders: answer.sliders(), model: srv.pick }; },
+    model(b) { const changed = b.model !== srv.pick; srv.pick = b.model; if (changed) srv.model = null; return { changed, model: srv.pick, kept: false }; },
+    pick_folder: () => ({ available: true, folder: "C:/out" }),
     list_series: b => ({ series: (SERIES[b.folder] || []).map(uid => ({ uid, slices: 40, modality: "CT", description: uid })) }),
     stop() {
       if (!srv.job.busy) return { stopping: false };
@@ -81,8 +84,8 @@ function newPage(code) {
       arrayBuffer: async () => new ArrayBuffer(12) };
   };
 
-  const viewer = { parts: [], hidden: new Set(), draw() {}, highlight() {}, clearMark() {}, setHidden() {},
-    markLoop() {}, mvp: () => Array(16).fill(0), toScreen: (x, y) => [x, y], pick: () => ({ id: 1, xyz: [0, 0, 0] }),
+  const viewer = { parts: [], hidden: new Set(), draw() {}, highlight() {}, setHidden() {},
+    pick: () => ({ id: 1, xyz: [0, 0, 0] }),
     async setParts(parts) { await sleep(srv.delay.draw || 1); this.parts = parts; } };
   const document = { querySelector: $, querySelectorAll: q => q === "#fixRows input" ? inputsIn($("#fixRows")) : q === "input[name=model]" ? models : [],
     createElement: t => new El(t), createTextNode: t => t, addEventListener() {}, body: new El(), documentElement: new El(), activeElement: new El(), hidden: false };
@@ -103,6 +106,8 @@ function newPage(code) {
     slider(kept, kind = "bridged") { const r = this.row(kind); r.value = kept; r.fire("input"); },
     exported() { srv.exported = srv.version; $("#exportDone").hidden = false; },
     async open(folder) { $("#folderPath").value = folder; $("#btnGo").onclick(); await this.step("open"); await this.step("find"); await this.step("preview"); await this.idle(); },
+    models,
+    async choose(model) { models.find(r => r.value === model).onchange(); await this.step("preview"); await this.idle(); },
     // the page and the server agree on the height, the fixes, the print size and whether the 3D model is up to date
     agrees(current) {
       assert.equal(srv.current(), current, "the server's answer");
@@ -115,6 +120,30 @@ function newPage(code) {
 }
 
 const tests = {
+  async "every scan starts as found, and the page says which model is shown and saved"(p) {
+    const chosen = () => p.models.filter(r => r.checked).map(r => r.value).join(), said = q => p.$(q).hidden ? "" : p.$(q).textContent;
+    const fixes = () => {
+      assert.equal(chosen(), "fixed"); assert.equal(p.$("#btnExport").textContent, "Export print files (with the fixes)…");
+      assert.equal(p.$("#fixSliders").hidden, false); assert.equal(said("#exportHint") + said("#foundMore"), "");
+      assert.doesNotMatch(said("#fixHint"), /print badly/);
+    };
+    const found = () => {
+      assert.equal(chosen(), "found"); assert.equal(p.$("#btnExport").textContent, "Export print files (as found)…");
+      // seen without opening or pointing at anything: how it can print, and that it is no sign of an injury
+      for (const q of ["#fixHint", "#exportHint"]) { assert.match(said(q), /hollow bones.*open rib ends.*loose parts.*print badly.*not a sign of an injury/i, q); assert(p.$(q).names.has("warnline") || q === "#exportHint"); }
+      assert.equal(p.$("#fixSliders").hidden, true); assert.match(said("#foundMore"), /sliders .* not shown here, because .*Choose “With the automatic fixes”/);
+    };
+    const saved = async words => {
+      p.click("#btnExport"); await p.step("export"); await p.idle();
+      assert.match(p.$("#exportDoneText").textContent, words); assert.match(p.$("#log").textContent, words.source.includes("as found") ? /^Saved the model as found/ : /^Saved the model with the automatic fixes/);
+    };
+    fixes(); await saved(/^The model with the automatic fixes is saved/);        // chosen for the first scan
+    await p.open("C:/second"); p.agrees(true); found(); assert.match(p.$("#log").textContent, /3D model built, as found/);
+    assert.match(p.$("#log").textContent, /joined in the model with the automatic fixes, and are open in this one/);
+    await saved(/^The model as found is saved/);
+    await p.choose("fixed"); p.agrees(true); fixes(); assert.match(p.$("#log").textContent, /3D model built, with the automatic fixes/);
+    await p.choose("found"); p.agrees(true); found();
+  },
   async "stop with nothing changed: all as before, up to date"(p) {
     for (const [button, path] of [["#btnFind", "find"], ["#btnPreview", "preview"]]) {
       p.click(button); await p.until(() => p.srv.job.busy); await p.stop(); await p.idle();
@@ -168,9 +197,9 @@ const tests = {
     const old = what => { assert.equal(p.js("st.stale3d"), true, what); assert.equal(p.js("!!printSize"), false, what); };
     p.srv.delay = { fix_keep: 80 };
     p.slider(1); old("slider");
-    p.js("st.tool = 'blob'; click3d({}); st.tool = 'lasso'; loopPts = [[0, 0], [9, 0], [9, 9], [0, 9]]; finishLasso()");
+    p.js("st.tool = 'blob'; click3d({})");
     assert.match(p.$("#log").textContent, /Try again in a moment/);
-    await sleep(20); assert(!p.srv.asked.some(a => /delete_piece|lasso/.test(a)), "deleted on the old model");
+    await sleep(20); assert(!p.srv.asked.some(a => /delete_piece/.test(a)), "deleted on the old model");
     await p.step("preview"); await p.idle(); p.agrees(true);
     p.click("#btnFixAuto"); old("reset"); await p.step("preview"); await p.idle(); p.agrees(true);
     // moved after the 3D model was fetched, with the app's answer still to come once it is drawn
@@ -198,8 +227,8 @@ const tests = {
     p.srv.refuse = { fix_keep: "Try again in a moment." }; p.srv.delay = { fix_keep: 350 };
     p.slider(1); await sleep(20); p.height(0); await sleep(20); p.slider(0);
     await p.until("!changing()"); await sleep(300); p.agrees(false); assert.equal(p.srv.range[0], 0);
-    p.js("st.tool = 'lasso'; loopPts = [[0, 0], [9, 0], [9, 9], [0, 9]]; finishLasso()"); await sleep(20);
-    assert(!p.srv.asked.includes("do lasso"), "deleting on a model of another height");
+    p.js("st.tool = 'blob'; click3d({})"); await sleep(20);
+    assert(!p.srv.asked.includes("do delete_piece"), "deleting on a model of another height");
   },
   async "a slider moved right after all fixes are put back keeps its place"(p) {
     p.slider(0); p.slider(1, "sealed"); await p.step("preview"); await p.idle(); p.agrees(true);
@@ -272,7 +301,8 @@ const tests = {
   const code = fs.readFileSync(process.argv[2], "utf8");
   const failed = (await Promise.all(Object.entries(tests).map(async ([name, fn]) => {
     const p = newPage(code);
-    try { await p.until("typeof openFolder === 'function'"); await sleep(20); await p.open("C:/first"); p.agrees(true); await fn(p); return ""; }
+    try { await p.until("typeof openFolder === 'function'"); await sleep(20); await p.open("C:/first"); p.agrees(true); assert.equal(p.srv.pick, "found");
+      await p.choose("fixed"); p.agrees(true); p.srv.asked.length = 0; await fn(p); return ""; }
     catch (e) { return `FAILED ${name}: ${e.message.split("\n").slice(0, 12).join(" ")} ${(e.stack.match(/page_stop\.js:\d+/g) || []).slice(0, 3)}`; }
   }))).filter(Boolean);
   console.log(failed.length ? failed.join("\n") : `${Object.keys(tests).length} page checks passed`);

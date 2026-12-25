@@ -371,9 +371,6 @@ def make_handler(app: App):
                                                     data.get("force", False)))
                 if p == "/api/delete_piece":
                     return self._json(S.delete_piece(data["piece"], data.get("gen"), data.get("force", False)))
-                if p == "/api/lasso":
-                    return self._json(S.lasso(data["mvp"], data["loop"], data.get("labels", [2]),
-                                              bool(data.get("apply"))))
                 if p == "/api/remove_specks":
                     return self._json(S.remove_specks(float(data.get("max_ml", 1.0)), bool(data.get("apply"))))
                 if p == "/api/undo":

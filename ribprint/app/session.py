@@ -5,10 +5,11 @@ Labels: 0 nothing, 1 bone, 2 cartilage, 3 spinal disc, 4 calcium, 5 metal.
 Hand edits live in their own layer (255 = no edit), so re-running the automatic
 step with new settings keeps everything painted by hand.
 
-One search gives two models: with the automatic fixes (filled bone, sealed rib
-ends, bone joined across gaps), or as found, with what those fixes added taken
-back out (see set_model). Hand edits go on top of either. In the model with the
-fixes, each kind of fix can be turned down a piece at a time, biggest first (see
+One search gives two models: as found, or with the automatic fixes (filled bone, sealed rib
+ends, bone joined across gaps). Every scan starts as found, so nobody takes a guess for what
+their scan shows; the fixes are a choice (see set_model). As found, found bone and thin walls are
+followed on the scan, and the marrow space inside them is colored in by the program, with what the
+fixes guess taken back out. Hand edits go on top of either. In the model with the fixes, each kind of fix can be turned down a piece at a time, biggest first (see
 set_fix_keep), with the same search.
 
 Long steps run on a thread of their own, one at a time (see _run). Stop frees the app at
@@ -42,14 +43,18 @@ NO_EDIT = 255
 THREEMF_NAME = "print_model.3mf"   # one file, bone / cartilage / calcium / metal as separate colored parts
 # the two models one search gives (see set_model)
 MODELS = {"fixed": "with the automatic fixes", "found": "as found, before the automatic fixes"}
-# the kinds of automatic fix that can each be turned down (see set_fix_keep), as named in seg.FIX_NAMES
+# the kinds of automatic step, as named in seg.FIX_NAMES. Those in SLIDERS are guesses and can each be
+# turned down (see set_fix_keep). Thin walls (followed on the scan) and the marrow space inside found bone
+# (colored in by the program) are in both models
 FIX_WORDS = {"filled": "filled bone insides and pinholes", "bridged": "bone joined across gaps",
              "sealed": "sealed rib ends", "wall": "thin bone walls", "pad": "fitted disc pads",
-             "marrow": "vertebral marrow"}
+             "marrow": "vertebral marrow", "inside": "marrow space inside found bone, colored in by the program"}
+SLIDERS = [name for code, name in seg.FIX_NAMES.items() if code not in seg.FIX_SEEN]
 TURNED_DOWN_NOTE = ("Some automatic fixes were turned down by hand ({}). Hollow bones, open rib ends and gaps they "
                     "would have closed can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
-AS_FOUND_NOTE = ("This model is as found, before the automatic fixes. Hollow bones, open rib ends and gaps in it "
-                 "can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
+AS_FOUND_NOTE = ("This model is as found: found bone and thin bone walls are followed on the scan, and the marrow space "
+                 "inside them is colored in by the program. What the automatic fixes guess is left out. Hollow bones, open rib ends, gaps and loose parts in it "
+                 "can print badly. They can come from the scan itself (faint bone or cartilage, noise), not from an injury.")
 # found on the skin, never part of the model: shown in 3D, printed only when chosen at export
 SKIN_PARTS = ("skin_metal", "skin_markers")
 SKIN_METAL_NOTE = ("The metal at the skin is in this print, as chosen: skin markers, ECG leads or pads, cables or "
@@ -113,7 +118,7 @@ class Session:
         self.auto = None          # uint8 labels from the automatic step, for the model chosen (set_model)
         self.auto_fixed = None    # ...the same with the automatic fixes, whichever model is chosen
         self.fixes = None         # uint8 seg.FIX_* codes: where each automatic fix added tissue, 0 elsewhere
-        self.model = "fixed"      # which model is shown, previewed and exported: a key of MODELS
+        self.model = "found"      # which model is shown, previewed and exported: a key of MODELS
         self.fix_keep = {}        # kind of fix -> how many of its pieces the model with the fixes keeps
                                   #    (smallest first); a kind not listed keeps them all (see set_fix_keep)
         self._fix_pieces = None   # seg.fix_pieces of self.fixes, worked out when first needed
@@ -138,7 +143,7 @@ class Session:
         self._preview_hides = None   # {"version": model_version it holds for, "pieces": [ids]}
         self.chest = None         # (first, last+1) slice of the rib cage, from the automatic step
         self.last_undone_piece = 0
-        self._screen = None       # where the 3D preview draws the voxels (for the lasso)
+        self._screen = None       # where the 3D preview draws the voxels (see _screen_map)
         self.history = []         # what was done to the model, in order (see note())
         self.last_report = None   # report.json of the last export, for a troubleshooting report
         self.last_export_dir = None   # folder of the last export of this scan ("Reveal export folder")
@@ -410,7 +415,7 @@ class Session:
                 self.auto = self.auto_fixed = self.fixes = None
                 self.skin_metal = self.skin_markers = None    # the last scan's markers are no part of this one
                 self.compute = {}         # the last search was of another scan
-                self.model = "fixed"      # each scan starts with the model best for printing
+                self.model = "found"      # each scan starts as found, whatever was chosen for the last one
                 self.fix_keep, self._fix_pieces = {}, None
                 self._screen = None
                 self.preview_info = {}
@@ -516,8 +521,9 @@ class Session:
         fixes = m["fixes"]
         pieces = seg.fix_pieces(fixes, scan.spacing)     # for the fix sliders
         stopping.check()
-        # a new search starts with every fix, set automatically. The model can't be switched meanwhile (set_model)
-        auto = _labels_without(lab, fixes, np.flatnonzero(fixes & seg.FIX_KIND)) if self.model == "found" else lab
+        # a new search of the same scan keeps the model chosen, with every fix as set automatically.
+        # The model can't be switched meanwhile (set_model)
+        auto = _labels_without(lab, fixes, np.flatnonzero(seg.guessed(fixes))) if self.model == "found" else lab
         stopping.check()
         found = {"bone_ml": _ml(auto == 1, scan.spacing), "cartilage_ml": _ml(auto == 2, scan.spacing)}
         stopping.check()
@@ -537,7 +543,7 @@ class Session:
             "spine_joints": m.get("spine_joints", []),
             "spine_notes": [n["text"] for n in m.get("spine_notes", [])],
             # how much each automatic fix added (ml), whichever model is chosen
-            "fixes_ml": seg.fixes_ml(fixes, scan.spacing),
+            "fixes_ml": seg.fixes_ml(fixes, scan.spacing), "as_found": m.get("as_found", {}),
             "bone_bridge_over_cartilage_voxels": int(np.count_nonzero(
                 fixes == (seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE))),
             "loose_cartilage": m["loose_cartilage"][:20],
@@ -585,8 +591,8 @@ class Session:
 
     def _model_labels(self, model=None):
         """The automatic labels of the chosen model: with the automatic fixes (less any
-        pieces turned down with set_fix_keep), or as found, with every voxel a fix added
-        taken back out. Cartilage a bone bridge was drawn through is given back where
+        pieces turned down with set_fix_keep), or as found, with every voxel a fix guessed
+        (see seg.guessed) taken back out. Cartilage a bone bridge was drawn through is given back where
         the bridge is taken out. Never changes auto_fixed, and always a new array (or
         auto_fixed itself), never one changed in place, so a reader never sees half a change."""
         if self.fixes is None:
@@ -603,14 +609,14 @@ class Session:
 
     def _fixes_off(self, keep=None, *, model=None):
         """Flat indices of the voxels the automatic fixes added that the chosen model
-        leaves out: all of them in the model as found, the pieces turned down in the
+        leaves out: all the guesses in the model as found, the pieces turned down in the
         model with the fixes. A proposed model or slider setting can be tried before storing it."""
         model = self.model if model is None else model
         keep = self.fix_keep if keep is None else keep
         if self.fixes is None:
             return np.zeros(0, np.int64)
         if model == "found":
-            return np.flatnonzero(self.fixes & seg.FIX_KIND)
+            return np.flatnonzero(seg.guessed(self.fixes))
         if not keep:
             return np.zeros(0, np.int64)
         fp = self.fix_pieces()
@@ -624,7 +630,7 @@ class Session:
         if self.fixes is None:
             return None
         if self.model == "found":
-            hidden = (self.fixes[box] & seg.FIX_KIND) != 0
+            hidden = seg.guessed(self.fixes[box])
         else:
             off = self._fixes_off()
             if off.size == 0:
@@ -647,8 +653,8 @@ class Session:
         if fp is None:
             return None
         kinds = {}
-        for name, words in FIX_WORDS.items():
-            d = fp[name]
+        for name in SLIDERS:
+            d, words = fp[name], FIX_WORDS[name]
             n = len(d["length_mm"])
             kinds[name] = {"words": words, "total": n, "kept": int(self.fix_keep.get(name, n)),
                            "length_mm": [round(float(v), 1) for v in d["length_mm"]],
@@ -674,7 +680,7 @@ class Session:
 
     def set_fix_keep(self, keep):
         """Turn each kind of automatic fix down or back up: keep = {kind: how many of its
-        pieces to keep, smallest first}, for kinds named in seg.FIX_NAMES; a kind left out
+        pieces to keep, smallest first}, for the kinds in SLIDERS; a kind left out
         is unchanged, and None (or {}) puts every kind back to all of its pieces, as set
         automatically. Only the model with the fixes uses this; hand edits stay on top.
         The same search: nothing is looked for again. Allowed while a 3D preview is being
@@ -689,7 +695,7 @@ class Session:
             fp = self.fix_pieces()
             new = {} if not keep else dict(self.fix_keep)
             for name, n in (keep or {}).items():
-                if name not in FIX_WORDS:
+                if name not in SLIDERS:
                     raise ValueError("Unknown kind of fix: " + str(name))
                 total = len(fp[name]["length_mm"])
                 n = max(0, min(total, int(n)))
@@ -726,7 +732,7 @@ class Session:
         if fp is None:
             return {}
         out = {}
-        for name in FIX_WORDS:
+        for name in SLIDERS:
             d = fp[name]
             total = len(d["length_mm"])
             n = int(self.fix_keep.get(name, total))
@@ -818,6 +824,8 @@ class Session:
                       "automatic": NAMES[int(self.auto[pos])],
                       "edit": NAMES[edit] if edit != NO_EDIT else None,
                       "fix": FIX_WORDS[seg.FIX_NAMES[code]] if code else None,
+                      # a guess, so not in the model as found
+                      "fix_left_out": bool(code and self.model == "found" and seg.guessed(self.fixes[pos])),
                       "enclosed": []}
             if self.auto[pos] == 0:
                 for axis, i in enumerate(pos):
@@ -1253,66 +1261,6 @@ class Session:
         shift = np.asarray(placed[some].vertices[0] - raw[some].vertices[0], float)
         return off, shift
 
-    def _in_loop(self, idx, mvp, loop):
-        """Which of the voxels idx (flat) the 3D preview draws inside the loop (a list
-        of [x, y] screen points from -1 to 1, as the camera mvp, 16 numbers column by
-        column, sees them). Front to back: everything along the line of sight counts."""
-        from skimage.measure import points_in_poly
-        off, shift = self._screen
-        zyx = np.stack(np.unravel_index(idx, self.scan.hu.shape), 1).astype(np.float32)
-        mm = ((zyx - off) * np.asarray(self.scan.spacing, np.float32))[:, ::-1] + shift
-        m = np.asarray(mvp, np.float64).reshape(4, 4).T          # column-major -> rows
-        clip = mm @ m[:3, :3].T + m[:3, 3]
-        w = mm @ m[3, :3] + m[3, 3]
-        front = w > 1e-6
-        ndc = clip[:, :2] / np.where(front, w, 1.0)[:, None]
-        loop = np.asarray(loop, float)
-        ok = front & (ndc[:, 0] >= loop[:, 0].min()) & (ndc[:, 0] <= loop[:, 0].max()) \
-            & (ndc[:, 1] >= loop[:, 1].min()) & (ndc[:, 1] <= loop[:, 1].max())
-        sel = np.nonzero(ok)[0]
-        if sel.size:
-            ok[sel] = points_in_poly(ndc[sel], loop)
-        return ok
-
-    def lasso(self, mvp, loop, labels, apply=False):
-        """Delete everything of the given labels (1 bone, 2 cartilage, 3 disc, 4 calcium, 5 metal)
-        that the 3D preview shows inside a loop drawn on it, front to back. apply=False
-        only says how much that would be. One step to undo."""
-        with self.lock:
-            self._room_for_big_work()
-            lab = self.labels()
-            if lab is None:
-                raise ValueError("Find tissues first")
-            if getattr(self, "_screen", None) is None:
-                raise ValueError("Build the 3D preview first")
-            if len(mvp) != 16 or len(loop) < 3:
-                raise ValueError("Draw a loop around what to remove")
-            want = [int(v) for v in labels if int(v) in NAMES and int(v) != 0]
-            lo, hi = self.z_range
-            sub = np.isin(lab[lo:hi], want)
-            hidden = self._hidden_fixes((slice(lo, hi), slice(0, lab.shape[1]), slice(0, lab.shape[2])))
-            if hidden is not None:
-                # what the fixes add there is hidden in this model, not gone: take it too, or
-                # the model with all the fixes would bring it back as loose bits
-                sub |= np.isin(self.auto_fixed[lo:hi], want) & hidden
-            del hidden
-            idx = np.flatnonzero(sub) + lo * lab.shape[1] * lab.shape[2]
-            del sub
-            if idx.size:
-                idx = idx[self._in_loop(idx, mvp, loop)]
-            ml = float(idx.size * np.prod(self.scan.spacing) / 1000.0)
-            if not apply or idx.size == 0:
-                return {"voxels": int(idx.size), "ml": round(ml, 2), "deleted": 0}
-            flat = self.edits.reshape(-1)
-            before = self._effective(idx)
-            self.undo_stack.append((idx, flat[idx].copy(), {"resplit": True}))
-            del self.undo_stack[:-UNDO_LIMIT]
-            flat[idx] = 0
-            self._pieces_changed()
-            self.note("lasso delete", kinds="+".join(NAMES[k] for k in want), voxels=int(idx.size),
-                      change=self._change(idx, before))
-        return {"voxels": int(idx.size), "ml": round(ml, 2), "deleted": int(idx.size)}
-
     def remove_specks(self, max_ml=1.0, apply=False):
         """Delete the small loose bits of cartilage: pieces under max_ml that touch no
         bone (on grainy scans noise leaves hundreds of them). Real costal cartilage runs
@@ -1490,8 +1438,10 @@ class Session:
             note += meshlib.filled_viewer_note(filled)
             if meshlib.left_out_note(placed):
                 note += " " + meshlib.left_out_note(placed)
-            if self.scan.warnings:
-                note = " ".join(self.scan.warnings) + " " + note
+            # viewer.html is often passed on by itself, so it carries the search's warnings too
+            warned = self.extra.get("warnings", self.scan.warnings)
+            if warned:
+                note = " ".join(warned) + " " + note
             if self.model == "found":
                 note = AS_FOUND_NOTE + " " + note
                 self.log("Warning: " + AS_FOUND_NOTE)

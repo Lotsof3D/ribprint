@@ -138,6 +138,7 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
     os.makedirs(out_dir, exist_ok=True)
     report = {
         **repair_info, "method": "threshold", "scale": scale,
+        "model": "with the automatic fixes",     # (the app can also save the model as found)
         "noise_hu": round(noise, 1),
         "spinal_discs_found": n_discs,
         # where one vertebra meets the next ("seen": "disc" found as a gap, or "line": a disc too
@@ -154,9 +155,12 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         # open gap can be faint cartilage the rules missed (voxel numbers are z, y, x)
         "cartilage_gaps_open": masks.get("cartilage_gaps_open", []),
         "bone_joins": masks["repairs"]["bone"],
-        # what the automatic fixes added (filled bone, bone joined across gaps,
-        # sealed rib ends), in ml; the desktop app can show where, or leave them out
-        "fixes_ml": fixes_ml,
+        # what the automatic steps added (filled bone, bone joined across gaps, sealed rib
+        # ends...), in ml; the desktop app can show where, or leave the guesses out. "wall"
+        # (followed on the scan) and "inside" (marrow space inside seen bone: inferred, not seen)
+        # are in the model as found too. "as_found": see walled_in_marrow
+        "fixes_ml": fixes_ml, "as_found": masks.get("as_found", {}),
+        "walls_left_out": masks.get("walls_left_out", {}),
         "loose_cartilage_to_check": masks["loose_cartilage"],
         "left_out": masks.get("left_out", {}), "warnings": [*slice_notes, *masks.get("warnings", [])],
         "grain_hu": masks.get("grain_hu"), "cartilage_search": masks.get("cartilage_search"),
@@ -181,7 +185,8 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         log("Saved print_model.3mf with " + ", ".join(placed))
     if make_viewer and placed:
         from . import viewer
-        note = " ".join([*slice_notes, viewer.colors_note(n_discs, n_calc, "metal" in placed)])
+        # viewer.html is often passed on by itself, so it carries every warning too
+        note = " ".join([*report["warnings"], viewer.colors_note(n_discs, n_calc, "metal" in placed)])
         if report["spine_notes"]:
             note += " On the spine, worth a look: " + " ".join(report["spine_notes"])
         note += meshlib.filled_viewer_note(filled)

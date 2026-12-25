@@ -46,6 +46,7 @@
         <strong>Last search</strong>
         <div id="searchFacts"></div>
         <p id="searchTip"></p>
+        <p id="gapWhy"></p>
       </div>
       <p class="hint">HU measures brightness on the CT. Lower values can pick up more tissue, including nearby muscle.</p>
       <div class="tune">
@@ -101,14 +102,18 @@
       <label class="sl">Brush depth <b id="v_depth">1</b> slice(s)
         <input type="range" id="s_depth" min="1" max="9" step="2" value="1"></label>
       </div>
-      <p class="hint viewOnly">Use “Click to delete” or “Lasso delete” above the model to take bits away. Drag to turn it, scroll to zoom.</p>
+      <p class="hint viewOnly">Use “Click to delete” above the model to take a bone or piece away. Drag to turn it, scroll to zoom.</p>
+      <p class="hint viewOnly">A CT can't tell the soft tissue that holds ribs together from muscle, so the model doesn't show it.
+        The lowest front ribs often end free in the model. A gap in the model is not a sign of an injury by itself.
+        A gap can also be real, so compare it with the slices and ask your doctor.</p>
       <button id="btnSpecks" class="wide" disabled title="Deletes cartilage bits smaller than 1 ml that don't touch any bone (grainy scans leave lots of them). You see how many first, and Undo brings them back.">Remove loose cartilage specks</button>
       <div class="row2">
         <button id="btnUndo" disabled>Undo</button>
         <button id="btnClear" disabled>Clear all edits</button>
       </div>
-      <p class="hint sliceOnly">Scroll a view to move through slices. Press Ctrl+Z to undo. To clear a lot at once, use
-        “Lasso delete” above the 3D view and draw around it.</p>
+      <p class="hint sliceOnly">Scroll a view to move through slices. “Enlarge” above a view makes it fill the page, for finer
+        painting (Esc goes back). Press Ctrl+Z to undo. To remove a whole bone or piece at
+        once, use “Click to delete” above the 3D view.</p>
     </section>
 
     <section id="secRange">
@@ -123,9 +128,12 @@
     <section id="secExport">
       <h2>4. Preview and export</h2>
       <div id="modelPick" hidden role="radiogroup" aria-label="Which model to show and export">
-        <label class="ck" title="Check each repair against the slices before printing"><input type="radio" name="model" value="fixed" checked> With the automatic fixes</label>
-        <label class="ck" title="The same search, with everything the automatic fixes added taken back out. Switching needs no new search, and hand edits stay on top of either model."><input type="radio" name="model" value="found"> As found, before the fixes</label>
+        <label class="ck" title="The same search, without what the fixes guess. Found bone and thin bone walls are followed on the scan, and the marrow space inside them is colored in by the program. Left out: insides filled where the found bone is open, sealed rib ends, joined gaps and fitted discs. Switching needs no new search, and hand edits stay on top of either model."><input type="radio" name="model" value="found" aria-describedby="foundWords" checked> As found</label>
+        <p class="hint pick" id="foundWords">What was found on the scan. The program doesn't guess at missing bone.</p>
+        <label class="ck" title="Check each repair against the slices before printing"><input type="radio" name="model" value="fixed" aria-describedby="fixedWords"> With the automatic fixes</label>
+        <p class="hint pick" id="fixedWords">The program also fills and closes what it guesses is bone. That usually prints more reliably, but a guess can be wrong or hide a real gap.</p>
         <p class="hint" id="fixHint"></p>
+        <p class="hint" id="foundMore" hidden></p>
         <div id="fixSliders" hidden>
           <p class="hint">How much of each fix to use. Each starts where it was set automatically (all of it).
             Sliding left takes its biggest pieces out first. The slices change at once, and the 3D model rebuilds by itself.</p>
@@ -167,6 +175,7 @@
       <p class="hint">Off unless you check it. Sealed hollows are closed pockets inside the model, mostly marrow space, that can't be seen
         from outside; a resin printer can trap liquid resin in them. Checked, the one-color file (all_parts.stl) is saved with them
         filled in solid. Its outside stays exactly the same. The 3MF and the separate parts keep the hollows, and report.json says what was filled.</p>
+      <p class="hint warnline" id="exportHint" hidden></p>
       <button id="btnExport" class="primary wide" disabled>Export print files…</button>
       <div id="exportDone" hidden role="status">
         <p class="hint" id="exportDoneText">Print files saved in a new folder.</p>
@@ -187,12 +196,12 @@
 
   <section id="views">
     <div id="notice" hidden role="alert"><div id="noticeText"></div><button id="btnNotice" title="Hide this message">OK</button></div>
-    <div class="view" data-axis="y"><div class="vt">Front <span></span></div><canvas></canvas></div>
-    <div class="view" data-axis="x"><div class="vt">Side <span></span></div><canvas></canvas></div>
-    <div class="view" data-axis="z"><div class="vt">Top-down <span></span></div><canvas></canvas></div>
+    <div class="view" data-axis="y"><div class="vt" title="Double-click to enlarge, or to go back to four views">Front <span></span><div class="vbtn"></div></div><canvas></canvas></div>
+    <div class="view" data-axis="x"><div class="vt" title="Double-click to enlarge, or to go back to four views">Side <span></span><div class="vbtn"></div></div><canvas></canvas></div>
+    <div class="view" data-axis="z"><div class="vt" title="Double-click to enlarge, or to go back to four views">Top-down <span></span><div class="vbtn"></div></div><canvas></canvas></div>
     <div class="view" id="v3d"><div class="vt">3D <span id="t3d">the 3D model appears here once a scan is open</span>
-      <span class="vbtn"><button id="btnCut3d" class="cut" title="Then click a bone in the 3D model to delete just that bone">Click to delete</button><button id="btnLasso" class="cut" title="Then draw a loop around the bits to remove: everything of the chosen kind inside the loop goes, front to back">Lasso delete</button><select id="lassoWhat" hidden title="What the lasso removes"><option value="2">cartilage</option><option value="1">bone</option><option value="1,2">bone and cartilage</option><option value="5">metal</option><option value="1,2,3,4,5">everything</option></select><button id="btnMetal" hidden title="Show or hide the metal (screws, plates, wires) in the 3D model. Only changes what you see: the print files keep it.">Metal</button><button id="btnSkin" hidden title="Show or hide what was found on the skin: metal (purple: skin markers, ECG leads or pads) and possible skin markers that aren't metal (teal: like a vitamin capsule or a plastic marker; check each on the slices). Only changes what you see. Printed only if you check “Print the markers and metal on the skin” before exporting.">Skin markers</button><button id="btnFull" title="Show the 3D model full screen">Full screen</button><button data-v="front">Front</button><button data-v="back">Back</button><button data-v="left">Left</button><button data-v="right">Right</button></span></div>
-      <canvas id="c3d"></canvas><canvas id="c3dLoop"></canvas><span id="orientation"></span></div>
+      <span class="vbtn"><button id="btnCut3d" class="cut" title="Then click a bone in the 3D model to delete just that bone">Click to delete</button><button id="btnMetal" hidden title="Show or hide the metal (screws, plates, wires) in the 3D model. Only changes what you see: the print files keep it.">Metal</button><button id="btnSkin" hidden title="Show or hide what was found on the skin: metal (purple: skin markers, ECG leads or pads) and possible skin markers that aren't metal (teal: like a vitamin capsule or a plastic marker; check each on the slices). Only changes what you see. Printed only if you check “Print the markers and metal on the skin” before exporting.">Skin markers</button><button id="btnFull" title="Show the 3D model full screen">Full screen</button><button data-v="front">Front</button><button data-v="back">Back</button><button data-v="left">Left</button><button data-v="right">Right</button></span></div>
+      <canvas id="c3d"></canvas><span id="orientation"></span></div>
     <div id="work" hidden>
       <div class="card" role="status" aria-live="polite">
         <div class="wtop"><span class="spin"></span><b id="workTitle">Working…</b></div>
@@ -211,13 +220,17 @@
 <footer>
   <div id="legend"><i style="background:#4FA3FF"></i>bone <i style="background:#F2C94C"></i>cartilage
     <i style="background:#F2994A"></i>disc <i style="background:#E03131"></i>possible calcium <i style="background:#EC4899"></i>metal
-    <span id="fixKey" hidden> · added by the fixes: <i style="background:#A855F7"></i>filled <i style="background:#00E5C0"></i>sealed rib end
-      <i style="background:#22C55E"></i>bone joined across a gap <i style="background:#F472B6"></i>walls <i style="background:#FFB020"></i>fitted discs <i style="background:#A78BFA"></i>marrow</span>
+    <span id="otherKey" hidden><i style="background:#965A28"></i>other (kind not known)</span>
     <label><input type="checkbox" id="c_overlay" checked> show colors</label>
-    <label title="Color what the automatic fixes added: filled insides of bones, sealed rib ends, and bone joined across a gap. Only changes what the slices show, never the model."><input type="checkbox" id="c_fixes" disabled> show automatic fixes</label>
+    <label title="Color what the automatic fixes add: filled insides of bones, sealed rib ends, bone joined across a gap, and more. The model as found leaves these out. Thin bone walls (followed on the scan) and the marrow space inside found bone (colored in by the program) get a color too: they are in both models. Only changes what the slices show, never the model."><input type="checkbox" id="c_fixes" disabled> show automatic fixes</label>
     <label><select id="window"><option value="soft">soft tissue view</option><option value="bone">bone view</option></select></label></div>
   <div id="log">Open a CT scan (a DICOM folder, or a .nrrd / .nii.gz / .mha file) to begin. ribprint then finds the bone and cartilage and builds the 3D model by itself. Nothing leaves this computer.</div>
   <button id="btnAbout" title="About ribprint, safety and licenses">Not a medical device · About</button>
+  <div id="fixKey" hidden>
+    <span>Only in the model with the automatic fixes: <i style="background:#A855F7"></i>filled inside of a bone <i style="background:#00E5C0"></i>sealed rib end
+      <i style="background:#22C55E"></i>bone joined across a gap <i style="background:#FFB020"></i>fitted disc <i style="background:#A78BFA"></i>false disc turned back into bone</span>
+    <span>In both models: <i style="background:#F472B6"></i>thin bone wall, followed on the scan <i style="background:#0000A0"></i>marrow space inside found bone, colored in by the program</span>
+  </div>
 </footer>
 
 <div id="updateNote" hidden role="status"><span id="updateText"></span>

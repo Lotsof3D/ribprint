@@ -35,7 +35,7 @@ syndrome, looking at a model of their own body.
 3. **Builds.** Windows, macOS and Linux builds must all pass on every push to main.
 
 ## Commands
-- Converter and segmentation tests: `python tests/test_phantom.py`
+- Converter and segmentation tests: `python tests/test_phantom.py` and `python tests/test_ribtrace.py`
 - 3MF and browser-export tests (use Node.js when available): `python tests/test_threemf.py`
 - Desktop engine tests (and the page's code after a Stop, with Node.js): `python tests/test_app.py`
 - NVIDIA graphics card option, with a stand-in for the card and the compiled kernels run
@@ -56,6 +56,23 @@ syndrome, looking at a model of their own body.
   cartilage), `ridge_strength`/`thin_walls` (one-voxel cortical walls at the sternum and
   front rib ends), `contrast_blood` (dye-filled heart and vessels left out), and the
   live `peek` view read-only, holding masks only through `weakref`.
+- **Two models from one search:** the app starts every scan with the model as found
+  (`Session.model`), and the command line makes the one with the fixes. As found leaves out
+  what `segment.guessed` names. Found walls and the marrow space inside them
+  (`walled_in_marrow`, `ring_marrow`) stay in, and every text says that marrow is inferred, not
+  seen. Marrow only counts where the scan shows the bone closed around it (`closed_shells`);
+  an opening the scan doesn't close stays open. A brightness limit for "this opening is a
+  wall" was tried and closed real openings plugged with cartilage: don't bring it back.
+- **Faint rib walls (`ribtrace.py`):** adds no bone. It tells which part of what the fixes
+  filled the scan backs up, by averaging the profile over a patch of wall and comparing it
+  with places in the same scan where there is no bone.
+- **Contrast dye (`contrast_blood`, `dye_filled_parts`):** when in doubt, keep the bone. Bone
+  with a hard shell beside bright blood was once taken out with it: whole ribs and vertebrae
+  gone without a word. `test_strong_dye_leaves_the_spine_and_ribs` holds that, and the dye
+  warning says that a missing bone can be the app's mistake. Taking dye-lifted organ out of
+  the cartilage was tried too and cut real cartilage at rib ends, so organ stays and is warned
+  about. Organs taken out of the bone still count for the outline in `deep_in_cage`, and a hand
+  or arm resting on the body doesn't (`cage_bone`): get either wrong and real cartilage is missed.
 - **Changing segmentation defaults:** synthetic phantoms aren't enough. Compare full,
   uncropped runs on real scans locally (never committed) before changing thresholds.
 - **NVIDIA graphics card (`accelerate.py`, `filters.cu`, `filters.ptx`):** the card may only

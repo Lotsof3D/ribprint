@@ -36,6 +36,12 @@ MAX_FACES = {"bone": 220_000, "spine": 120_000, "cartilage": 120_000, "calcium":
              "skin_metal": None, "skin_markers": None}
 SINGLE_MAX_FACES = 400_000    # the one-color surface the viewer can download (all_parts.stl)
 
+# always shown in viewer.html: people may take the lowest ribs, apart in the model, for an injury. The first
+# three sentences are the same in web/app.js (GAP_WHY), web/app.html and the README
+GAP_NOTE = ("A CT can't tell the soft tissue that holds ribs together from muscle, so the model doesn't show it. "
+            "The lowest front ribs often end free in the model. A gap in the model is not a sign of an injury by itself. "
+            "A gap can also be real, so ask your doctor about it.")
+
 
 def colors_note(discs: int, calcium: int, metal: bool = False) -> str:
     """The line under the model in viewer.html: what was found and the suggested colors."""
@@ -137,7 +143,7 @@ def build_viewer(meshes: dict, out_path: str, title: str = "3D model from CT sca
                           "bridges": repairs.get("bridge_materials", []), "title": title, "note": note, "parts": parts,
                           "single": _pack(single) if single is not None and len(single.faces) else None})
     core = (Path(__file__).parent / "web" / "viewer_core.js").read_text(encoding="utf-8")
-    html = (TEMPLATE.replace("__TITLE__", _esc(title))
+    html = (TEMPLATE.replace("__TITLE__", _esc(title)).replace("__GAP_NOTE__", _esc(GAP_NOTE))
             .replace("__VIEWER_CORE__", core)
             .replace("__MODEL_JSON__", payload.replace("</", "<\\/")))
     with open(out_path, "w", encoding="utf-8") as fh:
@@ -174,6 +180,7 @@ TEMPLATE = r"""<!DOCTYPE html>
            border-radius:12px; padding:14px 16px; box-shadow:0 6px 24px rgba(0,0,0,.35); max-height:calc(100% - 24px); overflow:auto; }
   #panel h1 { font-size:16px; margin:0 0 2px; }
   #panel .sub { font-size:12px; color:var(--muted); margin:0 0 10px; }
+  #gaps { font-size:13px; line-height:1.4; margin:0 0 10px; }
   .part { display:flex; align-items:center; gap:8px; margin:7px 0; font-size:14px; }
   .sw { width:16px; height:16px; border-radius:4px; border:1px solid rgba(0,0,0,.25); flex:none; }
   .part label { flex:1; cursor:pointer; }
@@ -204,6 +211,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   <button id="theme" title="Light or dark panel">Dark</button>
   <h1 id="title"></h1>
   <p id="repairs" role="note"></p>
+  <p id="gaps" role="note">__GAP_NOTE__</p>
   <p class="sub">Drag to turn · scroll or pinch to zoom · right-drag or two fingers to move</p>
   <div id="parts"></div>
   <div class="row">Cartilage see-through</div>

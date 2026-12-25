@@ -14,7 +14,7 @@ import re
 
 import numpy as np
 
-from . import accelerate
+from . import accelerate, ribtrace
 from .stopping import check, ndi      # ndi: scipy.ndimage, noticing Stop between calls
 
 
@@ -92,8 +92,10 @@ class Settings:
                                     # and touches bone: pieces up to this size (0 = off)...
     cart_thin_max_mm: float = 12.0  # ...and no thicker than this
     cart_thin_join_ml: float = 20.0  # faint pieces joined only to such thin cartilage: at most this big
-    cart_thin_noise_hu: float = 7.0  # skip thin cartilage on scans whose lightly blurred copy is grainier
-                                     # than this (noise there would look like small bits of cartilage)
+    cart_thin_noise_hu: float = 7.0  # on scans whose lightly blurred copy is grainier than this, thin
+                                     # cartilage must also stand out from the tissue right around it...
+    cart_thin_grainy_hu: float = 9.0  # ...and grainier than this it is not looked for (noise there
+                                      # would look like small bits of cartilage)
     # --- spinal discs (printed with the cartilage, in the same material)
     find_discs: bool = True
     disc_lo_hu: float = 55.0        # discs are ~70-110 HU, a little brighter than muscle
@@ -156,11 +158,47 @@ class Settings:
     find_markers: bool = False
 
 
-# What each automatic fix added, as marked in segment()'s "fixes" volume (uint8, one
-# per voxel). The model "as found" is the model with these taken back out.
+PASSAGE_MM = 5.0      # dark soft tissue this wide that comes in from outside (the spinal canal, a nerve opening) is
+PASSAGE_HU = 65.0     # never filled as marrow. Dark: under this, between muscle or spinal fluid and spongy bone...
+PASSAGE_SHARE = 1 / 3  # ...and marrow may lie open to it over at most this share of its outline in a slice
+PLATE_LOOK_MM = 5.0   # a disc's end plates: bone this close above and below it...
+PLATE_STEP_HU = 45.0  # ...this much brighter than the disc (as in spine.find_joints)
+EDGE_NEAR_MM = 3.0    # (judged this far to each side)
+BONE_EDGE_HU = 25.0   # filled spongy bone this much brighter than what lies outside it: the scan shows its edge
+DISC_TILT_DEG = 40.0  # a disc leans at most this much (as in spine.find_joints)
+SPINE_WIDE_MM = 35.0  # these passages, and the joints below, are looked for this far to each side of the spine's
+                      # middle: farther out are the ribs, whose dark marrow is no canal
+JOINT_MM = 3.2        # sealing pinholes never fills a gap that runs this far both ways between two faces of bone...
+JOINT_DIP_HU = 150.0  # ...at least this much brighter than it (gaps in spongy bone: about 100 or less)
+OPEN_BALL_MM = 4.0    # in the model as found, an opening this wide in the seen wall opens all the marrow behind
+                      # it (see walled_in_marrow). Smaller ones, near the scan's own blur, keep a pit...
+OPEN_PIT_MM = 3.2     # ...this deep: through the wall and into the marrow
+CANAL_MM = 10.0       # a passage this wide from the first slice to the last is a canal, not a bone's marrow
+WALL_ALONG_MM = 20.0  # a thin wall traced next to bone is followed this much further along itself...
+WALL_ALONG_HU = 60.0  # ...where it is at least this bright (see thin_walls)
+WALL_SLICE_MM = 4.0   # ...and only on slices this thin: thicker ones blur a wall and an opening into the same thing
+SHELL_OVER_HU = 35.0  # a closed shell (closed_shells) is at least this much brighter than the scan's soft tissue...
+SHELL_GRAINS = 2.5    # ...and this many times the scan's grain...
+SHELL_STEPS_HU = (0.0, 12.0, 25.0, 37.0, 50.0)   # ...or brighter still, where only that shows the dark inside
+SHELL_LONG_MM = 4.8   # it goes on for this long, and so does the part of it that is missing...
+SHELL_SEEN = 0.35     # ...and this much of it is bone found already
+SHELL_RIM_MM = 1.8    # ...this deep from the outside
+BREAK_DIP_HU = 40.0   # a wall this much darker than bone on both sides of it, within BREAK_REACH_MM, may lie in a break...
+BREAK_REACH_MM = 4.0
+HOLE_REACH_MM = 2.4   # the same for a small hole in a wall (closed_shells)
+BREAK_NEAR_MM = 8.0   # ...and does if it alone joins two pieces of bone, as seen this near (see walls_in_breaks)
+DIM_WALL_HU = 25.0    # a wall already seen goes on where the scan is still this much brighter than the marrow on one
+                      # side and what lies outside on the other
+DIM_WALL_MIN_HU = 50.0      # ...and at least this bright...
+DIM_WALL_MM = 2.4     # ...looking this far to each side (see dim_walls)
+
+# What each automatic step added, as marked in segment()'s "fixes" volume (uint8, one
+# per voxel). The model "as found" is the model with the guesses among these (see guessed)
+# taken back out. What the scan itself shows stays in it: the traced thin walls and the
+# marrow walled in by seen bone.
 FIX_FILLED = 1        # inside of a bone filled, or a pinhole in its surface sealed (bone)
 FIX_BRIDGED = 2       # bone joined across a gap (bone)
-# (3 was cartilage joined across a gap, which is no longer done)
+FIX_INSIDE = 3        # marrow space inside seen bone, colored in: inferred, not seen (bone): see walled_in_marrow
 FIX_SEALED = 4        # rib end made solid where it meets its cartilage (bone)
 FIX_WALL = 5          # thin anterior wall traced from intensity ridges
 FIX_PAD = 6           # plane fitted to a thin disc line
@@ -170,7 +208,15 @@ FIX_WAS_DISC = 32
 FIX_KIND = 7          # the bits above
 FIX_WAS_CARTILAGE = 8  # set with FIX_BRIDGED where the bridge was painted over found cartilage
 FIX_NAMES = {FIX_FILLED: "filled", FIX_BRIDGED: "bridged", FIX_SEALED: "sealed", FIX_WALL: "wall",
-             FIX_PAD: "pad", FIX_MARROW: "marrow"}
+             FIX_PAD: "pad", FIX_MARROW: "marrow", FIX_INSIDE: "inside"}
+FIX_SEEN = (FIX_WALL, FIX_INSIDE)      # part of the model as found too: walls followed on the scan, and what they wall in
+_GUESSED = np.array([k != 0 and k not in FIX_SEEN for k in range(FIX_KIND + 1)])
+
+
+def guessed(fixes: np.ndarray) -> np.ndarray:
+    """Where an automatic fix added something the scan doesn't show: what the model as
+    found leaves out."""
+    return _GUESSED[fixes & FIX_KIND]
 
 
 def fixes_ml(fixes: np.ndarray, spacing) -> dict:
@@ -185,11 +231,13 @@ def export_fixes(fixes, z_range, auto=None, edits=None, no_edit=None, found=Fals
     Search candidates can be outside the selected slices, replaced or disabled."""
     counts = np.zeros(FIX_KIND + 1, np.int64)
     overlap = 0
-    if fixes is not None and not found:
+    if fixes is not None:
         lo, hi = z_range
         for start in range(lo, hi, 16):
             sl = slice(start, min(start + 16, hi))
             selected = fixes[sl]
+            if found:
+                selected = np.where(guessed(selected), 0, selected)     # none of these are in it
             if auto is not None:
                 # A disabled fix restores a different tissue or background.
                 kind = selected & FIX_KIND
@@ -202,8 +250,12 @@ def export_fixes(fixes, z_range, auto=None, edits=None, no_edit=None, found=Fals
     if bridges:
         note = ("Artificial bone bridges may hide real separations. "
                 "Check the source slices before printing. ")
-    if counts[1:].any():
+    if any(counts[k] for k in FIX_NAMES if k not in FIX_SEEN):
         note += "Includes automatic corrections. "
+    elif counts[1:].any():
+        what = [w for k, w in ((FIX_WALL, "thin bone walls traced on the scan"),
+                               (FIX_INSIDE, "marrow behind bone seen on the scan")) if counts[k]]
+        note += f"Includes {' and '.join(what)}. "
     note += "Faint tissue can look like a gap. See report.json for the search results and exported fix counts."
     return {"exported_fix_voxels": {name: int(counts[k]) for k, name in FIX_NAMES.items()},
             "exported_bone_bridge_over_cartilage_voxels": overlap, "bridge_materials": bridges,
@@ -314,6 +366,17 @@ SHOULDER_SPINE_MM = 12.0      # a find reaching this close to the spine is a rib
                               #    5 cm or more from it): left alone
 # IV contrast dye in the blood (contrast_blood)
 CONTRAST_POOL_MM = 40.0       # dye counts as there only if a blood part this thick (a heart chamber) is found
+CONTRAST_SHELL_MM = ((2.0, 3.2), (2.8, 4.2))      # a bone's shell shows this deep too, under an edge the scan blurs...
+CONTRAST_SHELL_HU = 40.0      # ...brighter than the bone's middle by more than this. No blood is (measured on
+                              # real scans: blood at most 26 HU, vertebrae at least 75)
+CONTRAST_SPOTS_HU = (200.0, 800.0)      # a part whose hardest bits are this much brighter than its middle has bone in
+                              # it (blood: at most 160; brighter still is undiluted dye, 980 and up)
+CONTRAST_BACK_ML = 0.5        # a hard piece in the blood at least this big is bone (less can be lime in its wall)
+CONTRAST_UNDILUTED_HU = 700.0 # ...unless a tenth of it is this much harder still: undiluted dye (958 and up; a
+                              # breastbone: at most 456)
+CONTRAST_STREAM_HU = 1900.0   # where a twentieth of a part is brighter than this on the scan itself, it is undiluted dye
+                              # streaming in, with its streaks (bones of the trunk: at most 1800; teeth and the skull can
+                              # be as bright, so only at the height of the lungs)
 CONTRAST_LEVEL_SHARE = 0.7    # ...and other thick parts are blood only if at least this share as bright as it...
 CONTRAST_LEVEL_MAX = 1.6      # ...and at most this many times as bright
 CONTRAST_SPLIT_MM = 0.5       # parts of the bone are split where it narrows by at least this much
@@ -322,10 +385,45 @@ CONTRAST_DEEP_MM = 2.5        # ...only this deep inside the bone mask (bones' h
 CONTRAST_SMOOTH = 1.0         # ...where no more mottled than the scan's own noise...
 CONTRAST_WALL_MM = 5.0        # ...and from there out this far to the vessel's wall
 CONTRAST_LUNG_SHARE = 0.6    # a small loose bright piece this much surrounded by lung is a dye-filled vessel
+# telling dye-filled blood and organs from bone (dye_filled_parts)
+DYE_SHELL_MM = ((1.0, 2.0), (2.0, 3.0))  # a bone is brightest in one of these depths under its surface...
+DYE_INNER_MM = (4.0, 6.5)     # ...and darker again here (a bone's shell is 1 to 3 mm thick)
+DYE_SHELL_RISE = (0.6, 1.2)   # no shell / surely a shell: how much brighter it is, in units of the scan's noise
+DYE_UNEVEN = (2.6, 4.5)       # as even as an organ / surely mottled: times this scan's own muscle
+DYE_HARD_SPOTS = 2.0          # the brightest 5% of dye is at most this many times the noise over its inside
+DYE_HARD_HU = 50.0            # ...and at most this much, so that noise can't hide a bone's shell
+DYE_HARDER = 1.25             # clearly harder than the brightest of the dye
+DYE_MAX_NOISE = 40.0          # HU (estimate_noise): above this, noise hides what tells bone from dye
+DYE_MAX_HU = 400.0            # brighter dye than this is contrast_blood's; bone this solid can be even too
+DYE_MARROW_MM = 4.0           # a rib's marrow is less than twice this across
+DYE_JOINED = 0.08             # of its surface: more than this shared with bone is more than touching it
+DYE_TOUCH_MM2 = 30.0          # with soft bone, a part of dye that shares more than this with anything else stays
+DYE_DARK_HU = 100.0           # dyed organs are brighter than this right through; soft marrow is darker
+DYE_BACK_ML = 1.0             # a clearly harder piece this big inside the dye stays, whatever it is
+DYE_PROOF_ML = 5.0            # this much must pass all of it before anything is left out
+# dye in the bowel and other bright bits deep in the belly (loose_dye)
 DYE_CART_SHARE = 0.2          # a loose piece this much wrapped in cartilage is calcium in cartilage: keep
+CART_VESSELS_MM = 60.0        # the vessels to the arms lie within this of the top of the cartilage search
+                              # (10 mm above the lungs): no thin cartilage is followed there
+CART_UNEVEN = 1.25            # thin cartilage is at most this many times as uneven as the scan's clear cartilage
+                              # (measured: up to 1.1 times; blurred rib ends 1.35 to 5 times)
+CART_UNEVEN_MUSCLE = 1.5      # ...nor this many times as uneven as muscle in the scan (measured: up to 1.2 times;
+                              # thin-walled rib 1.9 and 2.1)
+CART_ALONG_BONE = 0.4         # ...with bone beside at most this share of its length (measured: up to 0.25; marrow
+                              # and other soft pockets in bone 0.5 and more)
+CART_GRAINY_MIN_ML = 0.35     # ...and, in scans over cart_thin_noise_hu, at least this big (measured on made-up
+                              # scans: clumps of noise in muscle up to 0.17 ml at 9 HU of grain, 0.31 at 10)
+CART_WRAPPED = 0.35           # ...and has at most this share of found cartilage around it (measured: tips up to
+                              # 0.16, a lit liver 0.54)
+CART_TIP_REACH_MM = 25.0      # how far the last, faintest part of a thin cartilage tip is followed
+CART_TIP_FINE_MM = 0.6        # ...on a blur this fine
+CART_FAT_EDGE_HU = 10.0       # about halfway from cartilage (100-110 HU) to fat (-90)
 GRAINY_HU = 10.0              # warn when the lightly blurred scan is grainier than this (sharp 'lung' series)
 CART_NOISE_SMOOTH_MM = 0.9    # extra in-slice smoothing before averaging on grainy scans
 MUCH_CARTILAGE_ML = 300.0     # warn above this much cartilage (most chests have about 50-200 ml)
+CAGE_BESIDE_MM = 20.0         # bone this far outside the lungs and ribs, seen from above, is no rib cage (cage_bone)
+CAGE_FRONT_MM = 45.0          # ...but the breastbone can stand this far in front of them,
+CAGE_FRONT_HALF_MM = 30.0     # this far to each side of the middle
 CHEST_BELOW_MM = 130.0        # the chest, for the starting height: from this far below the lungs...
 CHEST_ABOVE_MM = 40.0         # ...to this far above them
 
@@ -802,11 +900,70 @@ def _narrow(hole: np.ndarray, spacing, max_mm: float) -> bool:
     return float(ndi.distance_transform_edt(np.pad(hole, 1), sampling=spacing).max()) <= max_mm
 
 
+def _has_end_plates(lab: np.ndarray, which: int, at: tuple, hu: np.ndarray, slice_mm: float) -> bool:
+    """Is the flat, dark hole numbered `which` (in the box `at`, dim 0 is up) a disc? True if bone
+    clearly brighter than it lies close above AND below: the end plates of two vertebrae. A slice
+    of marrow that was not filled has only more marrow there. True too where the scan ends too
+    soon to tell."""
+    n = max(1, int(round(PLATE_LOOK_MM / slice_mm)))
+    at = (slice(max(at[0].start - n, 0), at[0].stop + n), *at[1:])
+    hole, hu = lab[at] == which, hu[at]
+    hole, hu = hole.reshape(len(hole), -1), hu.reshape(len(hu), -1)
+    cols = np.flatnonzero(hole.any(0))
+    hole, hu = hole[:, cols], hu[:, cols]
+    ends = np.argmax(hole, 0), len(hole) - 1 - np.argmax(hole[::-1], 0)
+    inside = float(hu[hole].mean())
+    for end, way in zip(ends, (-1, 1)):
+        best = -np.inf
+        for i in range(1, n + 1):
+            at = end + way * i
+            ok = (at >= 0) & (at < len(hu))
+            if 2 * ok.sum() < len(cols):
+                break
+            best = max(best, float(np.median(hu[at[ok], np.flatnonzero(ok)])))
+        if np.isfinite(best) and best - inside < PLATE_STEP_HU:
+            return False
+    return True
+
+
+def _beside_canal(bone: np.ndarray, spacing, from_y: int) -> np.ndarray | None:
+    """Where the spine's canal and joints can be: behind row from_y, within SPINE_WIDE_MM of the
+    spine's own middle in each slice (it can curve). Broadcasts to the scan's shape; None: no spine."""
+    from . import pieces
+    line = pieces.spine_line(bone, spacing)
+    if line is None:
+        return None
+    beside = np.abs(np.arange(bone.shape[2])[None] - line[:, 1, None]) * spacing[2] <= SPINE_WIDE_MM
+    return beside[:, None, :] & (np.arange(bone.shape[1]) >= from_y)[None, :, None]
+
+
+def open_passages(bone: np.ndarray, hu_s: np.ndarray, spacing, from_y: int, below_hu: float) -> np.ndarray:
+    """The spinal canal, the nerve openings and the soft tissue around the spine: dark tissue
+    behind row from_y that a ball PASSAGE_MM wide reaches from outside without crossing bone.
+    Judged in 3D, so it holds however the spine is tilted, and where the thin wall between a
+    vertebra's marrow and the canal is missing in some slices: the ball stays in dark tissue."""
+    out = np.zeros(bone.shape, bool)
+    back = np.s_[:, from_y:]
+    b, h = bone[back], hu_s[back]
+    if not b.any():
+        return out
+    pixel = min(spacing[1], spacing[2])
+    r = max(1, int(round((PASSAGE_MM / pixel - 1) / 2)))
+    lab, n = ndi.label(~_swell(b, r, spacing) & (h < PASSAGE_HU))
+    edge = np.zeros(n + 1, bool)
+    for a in range(3):
+        for end in (0, -1):
+            edge[np.unique(np.take(lab, end, a))] = True
+    edge[0] = False
+    out[back] = _swell(edge[lab], r + 1, spacing, ~b & (h < below_hu))
+    return out
+
+
 def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
                      max_area_mm2: float, min_mean_hu: float, front_y: int | None = None,
                      front_max_mm: float = 6.0, front_min_hu: float = -250.0,
                      flat_max_mm: float = 0.0, flat_min_hu: float = 120.0,
-                     hu_raw: np.ndarray | None = None) -> np.ndarray:
+                     hu_raw: np.ndarray | None = None, passages: np.ndarray | None = None) -> np.ndarray:
     """Fill holes in the bone, slice by slice in the given directions (0 = across,
     1 = front view, 2 = side view), but only holes that are small and bright
     (spongy bone, noise), never dark ones (the spinal canal, the chest cavity, a
@@ -818,9 +975,12 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
     flat_max_mm > 0: seen from the front or the side, a thin spinal disc is a flat
     'hole' between two vertebrae, as bright as some marrow. Flat holes (at most
     flat_max_mm tall, much wider than tall) are only filled if brighter than
-    flat_min_hu, so discs stay open. Across the body a vertebra is a ring of bone,
+    flat_min_hu or without the end plates of a disc, so discs stay open. Across the body a vertebra is a ring of bone,
     so its marrow is still filled from that direction. hu_raw: the unblurred scan,
-    for judging how dark a thin disc is (a blur mixes in the bright end plates)."""
+    for judging how dark a thin disc is (a blur mixes in the bright end plates).
+    passages (see open_passages) are never filled. Across the body they count as an edge too:
+    marrow whose thin back wall is missing in a slice is still filled up to the spinal canal,
+    and judged by its own brightness, not by an average with the canal's."""
     out = mask.copy()
     # Only the part of the scan holding bone needs looking at.
     box = _bbox(mask, 1, mask.shape)
@@ -828,6 +988,7 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
         return out
     m3, h3 = out[box], hu_s[box]
     r3 = hu_raw[box] if hu_raw is not None else h3
+    p3 = passages[box] if passages is not None else None
     y_off = box[1].start
     def flat(o, sz, sw) -> bool:
         """Disc-shaped: at most flat_max_mm tall and much wider than tall."""
@@ -838,6 +999,8 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
     def cavities():
         """Whole cavities sealed in by bone on every side."""
         cav = ndi.binary_fill_holes(m3) & ~m3
+        if p3 is not None:
+            cav &= ~p3
         lab, n = ndi.label(cav)
         if not n:
             return
@@ -848,7 +1011,7 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
         if flat_max_mm > 0 and ok.any():
             dark = ndi.mean(r3, lab, ids) < flat_min_hu
             for j in np.nonzero(ok & dark)[0]:
-                if flat(objs[j], spacing[0], spacing[1:]):
+                if flat(objs[j], spacing[0], spacing[1:]) and _has_end_plates(lab, j + 1, objs[j], r3, spacing[0]):
                     ok[j] = False                   # a disc sealed in by bone rims
         if front_y is not None:
             for j in np.nonzero(~ok & (mean >= front_min_hu))[0]:
@@ -874,7 +1037,13 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
             m2 = m3[sl]
             if not m2.any():
                 continue
-            holes = ndi.binary_fill_holes(m2) & ~m2
+            p2 = p3[sl] if p3 is not None else None
+            if p2 is None:
+                holes = ndi.binary_fill_holes(m2) & ~m2
+            elif axis == 0:
+                holes = ndi.binary_fill_holes(m2 | p2) & ~m2 & ~p2
+            else:
+                holes = ndi.binary_fill_holes(m2) & ~m2 & ~p2
             if not holes.any():
                 continue
             lab, n = ndi.label(holes)
@@ -882,12 +1051,21 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
             area = ndi.sum_labels(holes, lab, ids)
             mean = ndi.mean(h3[sl], lab, ids)
             small = area <= max_px
+            if p2 is not None and axis == 0:
+                # not walled by bone but by dark tissue: a blood vessel, an organ, cartilage
+                rim = np.zeros(n + 1), np.zeros(n + 1)
+                for a, b in (np.s_[1:, :], np.s_[:-1, :]), (np.s_[:, 1:], np.s_[:, :-1]):
+                    for here, there in ((a, b), (b, a)):
+                        at = lab[here]
+                        for total, what in zip(rim, (~holes[there], p2[there])):
+                            total += np.bincount(at[what], minlength=n + 1)
+                small &= rim[1][1:] <= PASSAGE_SHARE * rim[0][1:]
             ok = small & (mean >= min_mean_hu)
             if flat_max_mm > 0 and axis != 0 and ok.any():
                 objs = ndi.find_objects(lab)        # 2D: dim 0 is up-down here
                 dark = ndi.mean(r3[sl], lab, ids) < flat_min_hu
                 for j in np.nonzero(ok & dark)[0]:
-                    if flat(objs[j], sp2[0], sp2[1:]):
+                    if flat(objs[j], sp2[0], sp2[1:]) and _has_end_plates(lab, j + 1, objs[j], r3[sl], sp2[0]):
                         ok[j] = False               # flat and disc-dark: a disc, leave it
             if front_y is not None and (y_dim is not None or i + y_off < front_y):
                 objs = None
@@ -897,7 +1075,12 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
                         ok[j] = _narrow(lab[objs[j]] == j + 1, sp2, front_max_mm)
             keep = np.zeros(n + 1, bool)
             keep[1:] = ok
-            m3[sl] = m2 | keep[lab]
+            fill = keep[lab]
+            if p2 is not None and axis == 0:
+                # beside a passage only what is spongy bone, not the dark tissue that goes on from it
+                beside = np.r_[False, rim[1][1:] > 0]
+                fill &= ~(beside[lab] & (h3[sl] < PASSAGE_HU))
+            m3[sl] = m2 | fill
     out[box] = m3
     return out
 
@@ -922,8 +1105,8 @@ def fill_sealed_hollows(bone: np.ndarray, other: np.ndarray, hu: np.ndarray, spa
     holding air (mean below air_hu) and hollows bigger than max_ml (a sealed-off
     body cavity must never be filled). flat_max_mm > 0: like fill_holes_smart, a flat,
     disc-dark hollow (at most flat_max_mm tall, much wider than tall, darker than
-    flat_min_hu) can be a disc between two vertebrae walled in by bony rims, so it
-    stays open too. A real opening (spinal canal, a gap between bones, a hole through
+    flat_min_hu, between end plates) can be a disc between two vertebrae walled in by bony
+    rims, so it stays open too. A real opening (spinal canal, a gap between bones, a hole through
     a bone) reaches the outside, so it is never sealed in. A joint space sealed all
     round by bone (bone already fused at its edges on the scan) is filled: it can't
     be seen from outside either way, and it shows as a fix on the slices.
@@ -963,13 +1146,184 @@ def fill_sealed_hollows(bone: np.ndarray, other: np.ndarray, hu: np.ndarray, spa
             o = objs[j]
             tall = (o[0].stop - o[0].start) * spacing[0]
             wide = min((o[1].stop - o[1].start) * spacing[1], (o[2].stop - o[2].start) * spacing[2])
-            if tall <= flat_max_mm and wide >= max(10.0, 2.0 * tall):
+            if (tall <= flat_max_mm and wide >= max(10.0, 2.0 * tall)
+                    and _has_end_plates(lab, j + 1, o, hu[box], spacing[0])):
                 ok[j] = False                       # disc-shaped and disc-dark: maybe a disc
     keep = np.zeros(n + 1, bool)
     keep[1:] = ok
     out[box] = keep[lab]
     info = {"filled": int(ok.sum()), "filled_ml": round(float(size[ok].sum() * vox_ml), 2),
             "left": int((~ok).sum()), "left_ml": round(float(size[~ok].sum() * vox_ml), 2)}
+    return out, info
+
+
+def _swell(mask: np.ndarray, steps: int, spacing, within: np.ndarray | None = None) -> np.ndarray:
+    """Grow a mask by `steps` pixels in every direction, close to a ball's shape, never
+    leaving `within` (so it follows the marrow round a corner and never crosses a wall).
+    Steps to the 6 and the 18 nearest voxels take turns. Written with shifted copies:
+    the same as ndi.binary_dilation, several times faster on a whole scan."""
+    pixel, up = min(spacing[1], spacing[2]), 0.0
+    for i in range(steps):
+        check()
+        up += pixel
+        tall = up >= spacing[0] - 1e-6        # slices thicker than pixels: up and down less often
+        if tall:
+            up -= spacing[0]
+        far = 2 if i % 2 else 1               # how many of the three directions one step may use
+        out = mask.copy()
+        for d in np.ndindex(3, 3, 3):
+            d = tuple(v - 1 for v in d)
+            if 0 < sum(map(abs, d)) <= far and (tall or d[0] == 0):
+                to = tuple(slice(max(v, 0), min(v, 0) or None) for v in d)
+                src = tuple(slice(max(-v, 0), min(-v, 0) or None) for v in d)
+                out[to] |= mask[src]
+        if within is not None:
+            out &= within
+            out |= mask
+        mask = out
+    return mask
+
+
+def _near_mean(hu: np.ndarray, where: np.ndarray, spacing) -> np.ndarray:
+    """The mean brightness of the voxels of `where` within about EDGE_NEAR_MM of each voxel."""
+    size = [2 * int(np.ceil(EDGE_NEAR_MM / v - 0.5)) + 1 for v in spacing]
+    w = ndi.uniform_filter(where.astype(np.float32), size)
+    v = ndi.uniform_filter(np.where(where, hu, 0).astype(np.float32), size)
+    return np.divide(v, w, out=np.full_like(v, np.nan), where=w > 1e-3)
+
+
+def walled_in_marrow(bone: np.ndarray, fixes: np.ndarray, metal: np.ndarray, spacing,
+                     min_piece_ml: float = 0.3, hu: np.ndarray | None = None,
+                     from_y: int = 0) -> tuple[np.ndarray, dict]:
+    """The filled marrow that lies behind bone SEEN on the scan, so it belongs in the model
+    as found. The marrow itself is inferred from the bone round it, not seen: every text says
+    it is colored in. The seen wall is the bone no fix added and the traced thin walls.
+    Cartilage, discs and calcium are no wall. Metal is no bone either: it proves no marrow and
+    joins nothing. But a screw fills the hole it sits in, so that hole is no opening.
+
+    Judged in 3D, once, from the seen wall only, so no fill can hold up another. A ring in
+    one slice proves nothing: a cup open to its cartilage is a ring in many slices. Asking
+    for a hollow sealed on every side doesn't work either: a rib is one long tube, and one
+    pinhole anywhere along it would empty all of it. So what an opening does goes by its size:
+    - A ball OPEN_BALL_MM wide rolls in from outside through every opening it fits, however
+      far it gets. All it reaches stays out: an open rib end is open down to its marrow, and
+      a canal open from end to end.
+    - A slit up to two pixels wide (a crack, the gap between two ribs) stays out as far as it goes.
+    - Any other opening is too near the scan's own blur to follow. It keeps a pit OPEN_PIT_MM deep.
+    (A wall whose voxels meet only at an edge or a corner is closed: a slanting wall one voxel
+    thick always looks like that.)
+
+    hu (the scan): behind row from_y (the spine), spongy bone that ends sideways against tissue
+    BONE_EDGE_HU darker is closed there: the scan shows where it ends, even with no brighter wall in
+    front of it (the back of a vertebra, thin around its vein).
+
+    The first and last slices are no opening (see fill_sealed_hollows), except to a passage CANAL_MM
+    wide that runs from one to the other. Marrow never ties two
+    separate bones of min_piece_ml or more together.
+    Returns (mask, {"openings": how many places the filled bone meets open tissue, "left_out_ml": filled
+    bone left out: not walled in, or cut away to keep two bones apart, "inferred_ml": marrow colored in})."""
+    out = np.zeros(bone.shape, bool)
+    info = {"openings": 0, "left_out_ml": 0.0, "inferred_ml": 0.0}
+    kind = fixes & FIX_KIND
+    fill = bone & ((kind == FIX_FILLED) | (kind == FIX_SEALED) | (kind == FIX_MARROW)) & ((fixes & FIX_WAS_DISC) == 0)
+    pixel = min(spacing[1], spacing[2])
+    ball = max(1, int(round((OPEN_BALL_MM / pixel - 1) / 2)))         # its radius, in pixels
+    box = _bbox(fill, 2 * ball + 2, bone.shape)
+    if box is None:
+        return out, info
+    f3 = fill[box]
+    filled = np.count_nonzero(f3)
+    wall = (bone[box] & np.isin(kind[box], (0, FIX_WALL))) | ((fixes[box] & FIX_WAS_BONE) != 0)
+    seen = wall | metal[box]
+    del kind, fill
+    faces, every = ndi.generate_binary_structure(3, 1), np.ones((3, 3, 3), bool)
+    beyond = ~seen & ~f3
+    # only what reaches the edge is outside: a hollow the fixes left inside a bone is no opening
+    lab, n = ndi.label(beyond, structure=every)
+    edge = np.zeros(n + 1, bool)
+    for a in range(3):
+        for end in (0, -1):
+            edge[np.unique(np.take(lab, end, a))] = True
+    edge[0] = False
+    beyond = edge[lab]
+    del lab
+
+    def reached(space, start, structure):
+        """The parts of `space` that hang together with `start`."""
+        check()
+        lab, n = ndi.label(space, structure=structure)
+        hit = np.zeros(n + 1, bool)
+        hit[np.unique(lab[start])] = True
+        hit[0] = False
+        return hit[lab]
+    mouth = f3 & ndi.binary_dilation(beyond, structure=faces)      # filled marrow meeting the outside face to face
+    def slits():
+        """What is up to two pixels wide between seen bone: a crack, the gap between two bones."""
+        wide = np.pad(seen, 2)
+        return ~_swell(~_swell(wide, 1, spacing), 1, spacing)[2:-2, 2:-2, 2:-2] & f3
+    if hu is not None and mouth.any():
+        # looked at a voxel away from the seen wall, whose glow would brighten both sides
+        glow = ndi.binary_dilation(seen, structure=every)
+        in_, out_ = (_near_mean(hu[box], w & ~glow, spacing) for w in (f3, beyond))
+        # and only where it faces sideways: what is open at its top or bottom is a passage
+        shut = f3 & ndi.binary_dilation(beyond, structure=faces & (np.arange(3)[:, None, None] == 1))
+        shut &= (in_ - out_ >= BONE_EDGE_HU) & ~slits()
+        del glow, in_, out_
+        shut[:, :max(from_y - box[1].start, 0)] = False
+        seen |= shut
+        f3 = f3 & ~shut
+        mouth = f3 & ndi.binary_dilation(beyond, structure=faces)
+        shut_, shut = shut, None
+    else:
+        shut_ = None
+    openings = int(ndi.label(mouth, structure=every)[1])
+    open_ = _swell(mouth, int(np.ceil(OPEN_PIT_MM / pixel - 1e-6)), spacing, f3)
+    # (the swelling also steps across edges, so it slips through a slanting wall that is closed. A pit
+    # is only what it reaches face to face)
+    open_ = reached(open_, mouth, faces)
+    grown = _swell(seen, ball, spacing)
+    open_ |= _swell(reached(~grown, beyond, faces), ball, spacing, ~seen) & f3
+    if box[0].start == 0 and box[0].stop == bone.shape[0]:
+        wide = max(ball, int(round((CANAL_MM / pixel - 1) / 2)))
+        lab, n = ndi.label(~_swell(grown, wide - ball, spacing) & f3, structure=faces)
+        through = np.intersect1d(lab[0], lab[-1])
+        if through.size and through[-1] > 0:
+            open_ |= _swell(np.isin(lab, through[through > 0]), wide, spacing, f3)
+        del lab
+    del grown
+    open_ |= reached(slits() | mouth, mouth, every)
+    del beyond, mouth
+    keep = f3 & ~open_
+    del open_
+    # each piece of marrow must lie against seen bone. Where one touches two bones (the two sides
+    # of a break, say), it is cut through halfway between them, so they stay as apart as on the scan
+    vox_ml = float(np.prod(spacing)) / 1000.0
+    pieces, pn = ndi.label(wall, structure=every)
+    big = np.bincount(pieces.ravel(), minlength=pn + 1) * vox_ml >= min_piece_ml
+    big[0] = False
+    lab, m = ndi.label(keep, structure=every)
+    good = np.zeros(m + 1, bool)
+    cut = np.zeros_like(keep)
+    for j, o in enumerate(ndi.find_objects(lab), start=1):
+        check()
+        o2 = tuple(slice(max(a.start - 1, 0), a.stop + 1) for a in o)
+        mine, walls = lab[o2] == j, pieces[o2]
+        near = np.unique(walls[ndi.binary_dilation(mine, structure=every)])
+        good[j] = near[-1] > 0
+        if big[near].sum() > 1:
+            bone_ = np.where(np.isin(walls, near[big[near]]), walls, 0)
+            at = ndi.distance_transform_edt(bone_ == 0, sampling=spacing, return_distances=False, return_indices=True)
+            owner = np.where(mine | (bone_ > 0), bone_[tuple(at)], 0)
+            del at
+            # a voxel next to one that belongs to another bone goes
+            low = np.where(owner > 0, owner, np.iinfo(owner.dtype).max)
+            cut[o2] |= mine & (ndi.maximum_filter(owner, size=3) != ndi.minimum_filter(low, size=3))
+    keep &= good[lab] & ~cut
+    if shut_ is not None:
+        keep |= shut_ & ndi.binary_dilation(keep, structure=every)
+    out[box] = keep
+    info = {"openings": openings, "left_out_ml": round(float((filled - np.count_nonzero(out)) * vox_ml), 2),
+            "inferred_ml": round(float(np.count_nonzero(out) * vox_ml), 2)}
     return out, info
 
 
@@ -1003,47 +1357,509 @@ def ridge_strength(img: np.ndarray, spacing, dists_mm=(1.6, 2.4)) -> np.ndarray:
     return best
 
 
+def _blur_beside_air(t3: np.ndarray, blur_mm: float, spacing, mixed: bool = False) -> None:
+    """Blur t3 in each slice, in place, with lung and air left out of it. mixed: leave out the
+    voxels right beside them that are half lung too (they drag a thin wall on the lung far down).
+    Not for dim_walls: its low limits would then take a small hole on the lung for a wall."""
+    if blur_mm <= 0:
+        return
+    air = t3 < -300
+    if mixed:
+        air |= (t3 < 0) & ndi.binary_dilation(air, structure=np.ones((3, 3, 3), bool))
+    sig = [0.0, blur_mm / spacing[1], blur_mm / spacing[2]]
+    num = accelerate.gaussian_filter(np.where(air, 0, t3), sig)
+    den = accelerate.gaussian_filter((~air).astype(np.float32), sig)
+    ok = ~air & (den > 0.05)
+    t3[ok] = num[ok] / den[ok]
+
+
+def unbacked_walls(bone: np.ndarray, fixes: np.ndarray, followed: np.ndarray) -> np.ndarray:
+    """The walls followed along themselves (see thin_walls) that turn out to have no marrow behind
+    them, with the bits of filling round them. A thin bright band in soft tissue (muscle, a tendon,
+    faint cartilage at the tip of the breastbone) looks just like a wall, but holds no marrow.
+    Judged on the fixed model, where a rib that is still open has its marrow too."""
+    out = np.zeros_like(bone)
+    box = _bbox(followed, 6, bone.shape)
+    if box is None:
+        return out
+    b3, kind, every = bone[box], fixes[box] & FIX_KIND, np.ones((3, 3, 3), bool)
+    fill = b3 & np.isin(kind, (FIX_FILLED, FIX_INSIDE, FIX_SEALED, FIX_MARROW))
+    # marrow lies deep in bone; a pinhole or notch smoothed over does not
+    marrow = fill & ndi.binary_erosion(b3, structure=every)
+    backed = ndi.binary_dilation(marrow, structure=every, iterations=3)
+    drop = followed[box] & b3 & (kind == FIX_WALL) & ~backed
+    drop |= fill & ~backed & ndi.binary_dilation(drop, structure=every)
+    out[box] = drop
+    return out
+
+
+def cartilage_under_walls(drop: np.ndarray, cart: np.ndarray, bone: np.ndarray, hu_raw: np.ndarray, spacing,
+                          low: float, high: float) -> np.ndarray:
+    """Which voxels of walls taken out again (drop: unbacked_walls) are cartilage. They were called bone
+    before cartilage was looked for, so they never had that label. Being surrounded by cartilage proves
+    nothing: the scan itself has to read as cartilage there (low to high, averaged over the voxels next
+    to it that aren't bone), and it may not tie two pieces of cartilage together. The rest stays empty."""
+    out = np.zeros_like(drop)
+    box = _bbox(drop, 3, drop.shape)
+    if box is None:
+        return out
+    d3, c3, every = drop[box], cart[box], np.ones((3, 3, 3), bool)
+    soft = (~bone[box]).astype(np.float32)
+    share = ndi.uniform_filter(soft, 3)
+    mean = ndi.uniform_filter(hu_raw[box] * soft, 3) / np.maximum(share, 1e-3)
+    like = d3 & (mean >= low) & (mean < high) & (ndi.uniform_filter(c3.astype(np.float32), 3) > 0.5)
+    pieces, _ = ndi.label(c3, structure=every)
+    lab, _ = ndi.label(like, structure=every)
+    for j, o in enumerate(ndi.find_objects(lab), start=1):
+        o = tuple(slice(max(a.start - 1, 0), a.stop + 1) for a in o)
+        mine = lab[o] == j
+        near = np.unique(pieces[o][ndi.binary_dilation(mine, structure=every)])
+        if (near > 0).sum() == 1:
+            out[box][o] |= mine
+    return out
+
+
+def _between(img: np.ndarray, spacing, where: np.ndarray, fill: np.ndarray, bone: np.ndarray) -> np.ndarray:
+    """Which voxels of `where` have marrow (`fill`) on one side and the outside of the bone on the
+    other, both DIM_WALL_HU darker, along some direction within DIM_WALL_MM. Unlike ridge_strength
+    it takes a wall several voxels thick and evenly bright. Not in a narrow gap between two much
+    brighter places (two bones close together blur into each other and brighten the gap)."""
+    out = np.zeros(img.shape, bool)
+    at = np.nonzero(where)
+    if not len(at[0]):
+        return out
+    v = img[at]
+    good, gap = np.zeros(len(v), bool), np.zeros(len(v), bool)
+    for d in _RIDGE_DIRS:
+        check()
+        length = float(np.sqrt(sum((d[a] * spacing[a]) ** 2 for a in range(3))))
+        if length > DIM_WALL_MM:
+            continue                          # thick slices: the next one is too far off to tell
+        marrow, outside, bright = [], [], []
+        for way in (1, -1):
+            m, o, b = np.zeros(len(v), bool), np.zeros(len(v), bool), np.zeros(len(v), bool)
+            for k in range(1, int(DIM_WALL_MM / length + 0.1) + 1):
+                to = tuple(np.clip(at[a] + way * k * d[a], 0, img.shape[a] - 1) for a in range(3))
+                side = img[to]
+                dark = side <= v - DIM_WALL_HU
+                m |= dark & fill[to]
+                o |= dark & ~bone[to]
+                if k <= 2:
+                    b |= side >= v + 60
+            marrow.append(m)
+            outside.append(o)
+            bright.append(b)
+        good |= marrow[0] & outside[1] | marrow[1] & outside[0]
+        gap |= bright[0] & bright[1]
+    out[at] = good & ~gap
+    return out
+
+
+def dim_walls(hu_raw: np.ndarray, bone: np.ndarray, cart: np.ndarray, fixes: np.ndarray, spacing,
+              blur_mm: float) -> np.ndarray:
+    """The parts of the filled bone's outer rim where the scan does show the wall, too dim for
+    thin_walls to start one: beside the lung a wall a pixel thick is blurred down to 50-90 HU,
+    or is several voxels thick and only 100-150 HU, but it still stands out from the marrow on one
+    side and what lies outside on the other (_between). Taken only
+    where it goes on from bone already seen. Looked for only inside what the fixes fill, so it
+    adds no bone to the model, joins nothing and takes no cartilage: it only tells which part
+    of a fill the scan backs up. An opening has no such line and stays open. Not within two
+    voxels of cartilage: where a rib end is open to it, the grain in the cartilage is as strong
+    as this, and a few specks across the opening would pass for a closed end. Not on slices over
+    4 mm thick either, which blur an opening and a thin wall into the same thing."""
+    out = np.zeros(bone.shape, bool)
+    if spacing[0] > WALL_SLICE_MM:
+        return out
+    kind = fixes & FIX_KIND
+    fill = bone & ((fixes == FIX_FILLED) | (fixes == FIX_SEALED))
+    box = _bbox(fill, 6, bone.shape)
+    if box is None:
+        return out
+    every = np.ones((3, 3, 3), bool)
+    b3 = bone[box]
+    t3 = hu_raw[box].astype(np.float32)
+    _blur_beside_air(t3, blur_mm, spacing)
+    line = fill[box] & ndi.binary_dilation(~b3, structure=every, iterations=2) & (t3 >= DIM_WALL_MIN_HU)
+    line &= ~ndi.binary_dilation(cart[box], structure=every, iterations=2)
+    line &= _between(t3, spacing, line, fill[box], b3)
+    seen = b3 & np.isin(kind[box], (0, FIX_WALL))
+    lab, n = ndi.label(line | seen, structure=every)
+    on = np.zeros(n + 1, bool)
+    on[np.unique(lab[seen])] = True
+    on[0] = False
+    out[box] = line & on[lab]
+    return out
+
+
+def _dips(t3: np.ndarray, at: tuple, spacing, reach_mm: float) -> np.ndarray:
+    """Which voxels of `at` have something BREAK_DIP_HU brighter within reach_mm on both sides, along a line."""
+    v = t3[at]
+    dip = np.zeros(len(v), bool)
+    for d in _RIDGE_DIRS:
+        check()
+        length = float(np.sqrt(sum((d[a] * spacing[a]) ** 2 for a in range(3))))
+        bright = []
+        for way in (1, -1):
+            b = np.zeros(len(v), bool)
+            for k in range(1, max(int(reach_mm / length + 0.1), 1) + 1):
+                to = tuple(np.clip(at[a] + way * k * d[a], 0, t3.shape[a] - 1) for a in range(3))
+                b |= t3[to] >= v + BREAK_DIP_HU
+            bright.append(b)
+        dip |= bright[0] & bright[1]
+    return dip
+
+
+def walls_in_breaks(hu_raw: np.ndarray, bone: np.ndarray, fixes: np.ndarray, spacing,
+                    blur_mm: float) -> np.ndarray:
+    """The traced walls that run across a break in a bone. Two bone ends close together blur into
+    each other, and what is left between them looks like a faint wall from one to the other. It
+    is a dip along the bone, though: much brighter bone on both sides of it, and nothing else
+    joining them there. The scan doesn't show bone in it, so in the model as found it stays open.
+    A dim place in a real wall has the rest of the wall round it, and stays.
+    Calcium or metal across it (a plate) doesn't join them. Nothing is taken out here; the caller
+    marks it as a guess."""
+    out = np.zeros_like(bone)
+    walls = bone & ((fixes & FIX_KIND) == FIX_WALL)
+    margin = [int(np.ceil(BREAK_NEAR_MM / v)) for v in spacing]
+    box = _bbox(walls, max(margin), bone.shape)
+    if box is None:
+        return out
+    w3, f3 = walls[box], fixes[box]
+    t3 = hu_raw[box].astype(np.float32)
+    _blur_beside_air(t3, blur_mm, spacing)
+    at = np.nonzero(w3)
+    dip = _dips(t3, at, spacing, BREAK_REACH_MM)
+    del t3
+    dips = np.zeros(w3.shape, bool)
+    dips[at] = dip
+    rest = ((bone[box] & ((f3 & FIX_KIND) == 0)) | ((f3 & FIX_WAS_BONE) != 0) | w3) & ~dips
+    every, sub = np.ones((3, 3, 3), bool), out[box]
+    need = 50.0 / float(np.prod(spacing))                  # 0.05 ml
+    lab, _ = ndi.label(dips, structure=every)
+    for j, o in enumerate(ndi.find_objects(lab), start=1):
+        check()
+        near = tuple(slice(max(a.start - m, 0), a.stop + m) for a, m in zip(o, margin))
+        here = lab[near] == j
+        pieces, n = ndi.label(rest[near], structure=every)
+        big = np.bincount(pieces.ravel(), minlength=n + 1) >= need
+        big[0] = False
+        if big[np.unique(pieces[ndi.binary_dilation(here, structure=every)])].sum() > 1:
+            sub[near] |= here
+    return out
+
+
 def thin_walls(hu_raw: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing,
-               s: Settings, blur_mm: float = 0.0, limits: tuple | None = None) -> np.ndarray:
-    """Thin, faint bone walls joined onto bone already found, in the front half of the
-    body. The front ends of the ribs are wide and hollow, with a wall that can be a
+               s: Settings, blur_mm: float = 0.0, limits: tuple | None = None,
+               followed: np.ndarray | None = None) -> np.ndarray:
+    """Thin, faint bone walls joined onto bone already found, in the front half of the body.
+    The front ends of the ribs are wide and hollow, with a wall that can be a
     pixel thick and barely brighter than cartilage (100-250 HU) around dark, fatty
     marrow. A plain cut-off either loses that wall (the rib ends print as open hooks)
     or swallows the cartilage next to it. A thin wall is told apart by being brighter
     than the tissue on BOTH sides of it; cartilage is evenly bright across.
+    A wall found that way is then followed along itself, up to WALL_ALONG_MM: on the lung side a
+    rib end can lack all other bone for a centimeter and more. It may get dimmer on the way
+    (WALL_ALONG_HU), never lower in contrast, and only where both sides are darker than cartilage,
+    so the calcified skin of a cartilage isn't followed. Not on slices over WALL_SLICE_MM. These parts are marked in `followed`
+    (a mask, if given): they go again where they turn out to enclose no marrow (unbacked_walls).
     hu_raw: the unblurred scan. blur_mm: the in-slice blur that keeps noise down (lung
     and air are left out of it, so a wall right against the lung keeps its brightness).
-    limits: (z0, z1, x0, x1) from rib_cage_limits; walls are only looked for there."""
-    out = np.zeros_like(bone)
+    limits: (z0, z1, x0, x1) from rib_cage_limits; walls are only looked for there.
+    Behind the middle of the body more is bright and thin next to bone (the windpipe's and the
+    gullet's wall, a kidney's edge). A wall is only added there, and anywhere else in the body,
+    as the rest of a whole shell: see closed_shells."""
     if s.thin_wall_reach_mm <= 0 or s.thin_wall_hu <= 0:
+        return np.zeros_like(bone)
+    rows = np.arange(bone.shape[1]) < _front_limit(body)
+    return _walls_where(hu_raw, bone, body, spacing, s, blur_mm, limits, followed, rows)
+
+
+def _over_slices(hu: np.ndarray, spacing) -> np.ndarray:
+    """Thin slices averaged over 2.4 mm: a rib's shell runs on through them, grain doesn't."""
+    k = max(int(round(2.4 / spacing[0])), 1)
+    k -= 1 - k % 2
+    return ndi.uniform_filter1d(hu, k, axis=0) if k > 1 else hu
+
+
+def _wall_level(t: np.ndarray, soft: np.ndarray) -> float | None:
+    """How bright a bone's thin wall is at least: clearly over this scan's own soft tissue and grain.
+    t: the scan from _over_slices. soft: where to measure (in the body, away from bone and cartilage)."""
+    soft = soft & (t > 0) & (t < 150)
+    if soft.sum() < 1000:
+        return None
+    level = float(np.median(t[soft]))
+    grain = (t - ndi.uniform_filter(t, (1, 3, 3)))[soft & (np.abs(t - level) < 60)]
+    grain = 1.4826 * float(np.median(np.abs(grain - np.median(grain))))
+    return max(85.0, level + SHELL_OVER_HU, level + SHELL_GRAINS * grain)
+
+
+def closed_shells(hu_raw: np.ndarray, bone: np.ndarray, fixes: np.ndarray, other: np.ndarray, body: np.ndarray,
+                  spacing, max_mm: float, closed: np.ndarray | None = None) -> np.ndarray:
+    """The rest of a bone's thin shell, anywhere in the body, where the scan shows it closed.
+    Near its lower end a rib can be a ring one or two pixels thick and little brighter than its
+    marrow. The blur thin_walls needs opens such a ring. Here the whole ring is the proof instead
+    of the contrast at each voxel: a dark inside, no wider than max_mm to the wall on each side,
+    closed in on the scan itself in slice after slice for SHELL_LONG_MM (seen across the body, from
+    the front or from the side), with SHELL_SEEN of the ring found as bone already, and the new part
+    clearly brighter than the tissue outside it. Only the rim is added, SHELL_RIM_MM deep from the
+    outside: grains of spongy bone in the marrow are left as they are, and the inside is never
+    filled here. Where the ring is open on the scan, nothing is added.
+    other: cartilage, discs, calcium, metal and bone left out: never made bone, and a dark space
+    that touches any of it is no marrow (an open rib end, a disc, the calcified skin of a cartilage).
+    Not on slices over WALL_SLICE_MM. Returns the new walls; they can lie on filled bone, which is
+    then seen bone. closed, if given, is set where a dark space without seen bone is closed in on the scan in at least
+    two of the three views, at least one of them across the bone (no more than 250 mm2). See ring_marrow."""
+    out = np.zeros_like(bone)
+    if spacing[0] > WALL_SLICE_MM:
         return out
-    fy = _front_limit(body)
-    front = bone.copy()
-    front[:, fy:] = False
-    box = _bbox(front, int(np.ceil(s.thin_wall_reach_mm / min(spacing))) + 3, bone.shape)
+    box = _bbox(bone, int(np.ceil(7.0 / min(spacing))) + 2, bone.shape)
+    if box is None:
+        return out
+    every, faces = np.ones((3, 3, 3), bool), ndi.generate_binary_structure(3, 1)
+    raw = hu_raw[box].astype(np.float32)
+    whole = bone[box]
+    seen = whole & ~guessed(fixes[box])
+    near = _grow(seen, 7.0, spacing) & body[box] & ~other[box]
+    t = _over_slices(raw, spacing)
+    low = _wall_level(t, body[box] & ~ndi.binary_dilation(whole | other[box], structure=every, iterations=3))
+    if low is None:
+        return out
+    wall = near & (t >= low) & (raw >= WALL_ALONG_HU)
+    inside = [np.zeros_like(whole) for _ in range(3)]
+    shut = np.zeros(whole.shape, np.uint8)               # closed in at any size, one bit for each view
+    opens = np.zeros(whole.shape, np.uint8)              # in how many of the three views a dark voxel is open
+    # only what lies near bone needs counting: a space that reaches further, or the edge, is open
+    at = np.flatnonzero(near)
+    t_at = t.ravel()[at]
+    beyond = ndi.binary_dilation(near, structure=every) & ~near
+    for a in range(3):
+        for end in (0, -1):
+            face = tuple(end if b == a else slice(None) for b in range(3))
+            beyond[face] |= near[face]
+    # (the first and last slice are no edge to a space seen within them)
+    edges = []
+    for axis in range(3):
+        edge = beyond.copy()
+        for end in (0, -1):
+            face = tuple(end if b == axis else slice(None) for b in range(3))
+            rim = np.zeros(edge[face].shape, bool)
+            rim[[0, -1]] = rim[:, [0, -1]] = True
+            edge[face] &= ~near[face] | rim
+        edges.append(np.flatnonzero(edge))
+    del beyond, edge
+    for more in SHELL_STEPS_HU:
+        dark = ~(near & (seen | (t >= low + more)))
+        for axis in range(3):
+            check()
+            flat = faces.copy()                          # joined within a slice only
+            flat[tuple(slice(None, None, 2) if a == axis else 1 for a in range(3))] = False
+            lab, n = ndi.label(dark, structure=flat)
+            lab = lab.ravel()
+            here = lab[at]
+            size = np.bincount(here, minlength=n + 1)
+            mean = np.bincount(here, weights=t_at, minlength=n + 1) / np.maximum(size, 1)
+            area = float(np.prod([spacing[a] for a in range(3) if a != axis]))
+            open_ = np.zeros(n + 1, bool)
+            open_[lab[edges[axis]]] = True
+            ok = ~open_ & (size >= 2) & (size * area <= 2500.0) & (mean < low + more - 20) & (mean > -60)
+            ok[0] = False
+            shut.ravel()[at] |= ok[here].astype(np.uint8) << axis
+            ok &= size * area <= 250.0
+            if more == 0:
+                opens.ravel()[at] += open_[here] & dark.ravel()[at]
+            inside[axis].ravel()[at] |= ok[here]
+            del lab, here
+    del at, t_at, edges
+    # outside is a real space, open in every view: the marrow at an open rib end or in a wide vertebra
+    # isn't, nor is a pore in spongy bone
+    far = np.where(near, opens == 3, ~(whole | other[box]))
+    del opens
+    far = ndi.binary_opening(np.pad(far, 1, mode="edge"), structure=every)[1:-1, 1:-1, 1:-1]
+    far = _big_pieces(far, spacing, 1.0)
+    rim = wall & _grow(far, SHELL_RIM_MM, spacing)
+    del far
+    marrow = np.zeros_like(whole)
+    new = np.zeros_like(whole)
+    for _ in range(2):                                   # a wall proven one way helps prove the rest another way
+        have = seen | new
+        for axis in range(3):
+            core = inside[axis] & ~have
+            ring3 = np.ones([1 if a == axis else 3 for a in range(3)], bool)
+            lab, _n = ndi.label(core, structure=faces)
+            for j, o in enumerate(ndi.find_objects(lab), start=1):
+                if (o[axis].stop - o[axis].start) * spacing[axis] < SHELL_LONG_MM - 1e-6:
+                    continue
+                check()
+                tight, o = o, tuple(slice(max(a.start - 2, 0), a.stop + 2) for a in o)
+                mine = lab[o] == j
+                ring = ndi.binary_dilation(mine, structure=ring3) & ~mine & (have[o] | wall[o])
+                # (blurred, the ring's inner edge is dimmer than the bone right behind it, which counts)
+                if (ring & have[o]).sum() > 0.995 * ring.sum() or \
+                        (ring & ndi.binary_dilation(have[o], structure=ring3)).sum() < SHELL_SEEN * ring.sum():
+                    continue
+                if not _narrow(lab[tight] == j, spacing, max_mm):
+                    continue
+                o = tuple(slice(max(a.start - 7, 0), a.stop + 7) for a in tight)
+                mine = lab[o] == j
+                # only where wall is missing: reached from the marrow without crossing bone found already,
+                # so the outside of a wall that is whole isn't thickened
+                free = wall[o] & ~have[o]
+                add = ndi.binary_dilation(mine, structure=ring3, iterations=3, mask=free | mine) & free & rim[o] & ~core[o]
+                if not add.any():
+                    continue
+                beyond = ndi.binary_dilation(mine, structure=ring3, iterations=6) & ~have[o] & ~wall[o] & \
+                    ~ndi.binary_dilation(mine | have[o], structure=ring3, iterations=3)
+                if beyond.sum() > 10 and \
+                        t[o][add].mean() < np.percentile(t[o][beyond], 75) + SHELL_OVER_HU + 10:
+                    continue
+                new[o] |= add
+                marrow[o] |= mine
+    # A small hole in a bright wall is blurred to a thin wall's brightness, but it is a dip: the wall is
+    # much brighter close by on both sides. It stays open. And a wall is missing over a long stretch:
+    # what is shorter stays as it is.
+    at = np.nonzero(new)
+    dip = _dips(t, at, spacing, HOLE_REACH_MM)
+    new[tuple(a[dip] for a in at)] = False
+    parts, _n = ndi.label(new, structure=every)
+    for j, o in enumerate(ndi.find_objects(parts), start=1):
+        if max((a.stop - a.start) * v for a, v in zip(o, spacing)) < SHELL_LONG_MM - 1e-6:
+            new[o] &= parts[o] != j
+    del parts
+    # It completes one bone, and never joins two. Seen from near by, bones are one where they hang
+    # together or lie round the same marrow (further off, all ribs and vertebrae hang together).
+    # Where a new wall meets two, it is cut halfway. Judged block by block.
+    block = [max(int(round(6.0 / v)), 2) for v in spacing]
+    margin = [int(np.ceil(5.0 / v)) for v in spacing]
+    need = 20.0 / float(np.prod(spacing))                # 0.02 ml
+    for bones in (seen | marrow, whole | marrow):
+        cut = np.zeros_like(new)
+        for b in np.unique(np.argwhere(new) // block, axis=0):
+            check()
+            o = tuple(slice(max(k * v - m, 0), (k + 1) * v + m) for k, v, m in zip(b, block, margin))
+            mine = new[o]
+            lab, n = ndi.label(bones[o], structure=every)
+            if n < 2:
+                continue
+            big = np.bincount(lab.ravel(), minlength=n + 1) >= need
+            big[0] = False
+            if big.sum() < 2 or big[np.unique(lab[ndi.binary_dilation(mine, structure=every)])].sum() < 2:
+                continue
+            parts, m = ndi.label(mine | big[lab], structure=every)
+            meets = np.zeros((m + 1, n + 1), bool)
+            meets[parts.ravel(), np.where(big[lab], lab, 0).ravel()] = True
+            if (meets[:, 1:].sum(axis=1) < 2).all():
+                continue
+            bone_ = np.where(big[lab], lab, 0)
+            to = ndi.distance_transform_edt(bone_ == 0, sampling=spacing, return_distances=False, return_indices=True)
+            owner = np.where(mine | (bone_ > 0), bone_[tuple(to)], 0)
+            least = np.where(owner > 0, owner, np.iinfo(owner.dtype).max)
+            cut[o] |= mine & (ndi.maximum_filter(owner, size=3) != ndi.minimum_filter(least, size=3))
+        new &= ~cut
+    out[box] = new
+    if closed is not None:
+        closed[box] = (inside[0] | inside[1] | inside[2]) & ((shut & 1) + (shut >> 1 & 1) + (shut >> 2) >= 2) & \
+            ~seen & ~new & ~_open_space(near & (seen | new | (t >= low)), near, spacing, max_mm)
+    return out
+
+
+def _open_space(walls: np.ndarray, near: np.ndarray, spacing, max_mm: float) -> np.ndarray:
+    """The dark space that is no marrow, judged in 3D: all that hangs together with the space away from bone (not
+    near) or with the sides of the box, through any passage three voxels wide, and every space with room for
+    more than max_mm to the wall on all sides. The spinal canal can look closed in two views of a slice, but it
+    leads out between the vertebrae. (The first and last slices are no way out, as everywhere.)"""
+    every = np.ones((3, 3, 3), bool)
+    room = ndi.binary_opening(np.pad(~walls, 1, mode="edge"), structure=every)[1:-1, 1:-1, 1:-1]
+    lab, n = ndi.label(room)
+    out = np.zeros(n + 1, bool)
+    out[np.unique(lab[~near])] = True
+    for a in (1, 2):
+        for end in (0, -1):
+            out[np.unique(np.take(lab, end, a))] = True
+    wide = ~_swell(walls, int(np.floor(max_mm / min(spacing[1:]))), spacing)
+    out[np.unique(lab[wide])] = True
+    out[0] = False
+    return ndi.binary_dilation(out[lab], structure=every)
+
+
+def ring_marrow(closed: np.ndarray, found: np.ndarray, bone: np.ndarray, other: np.ndarray, hu_raw: np.ndarray,
+                spacing, max_mm: float, flat_max_mm: float) -> np.ndarray:
+    """The marrow no filling step reached, anywhere in the body. Dark, fatty marrow is only filled in the
+    front half (fill_holes_smart), as further back a dark ring can be the spinal canal or a nerve opening.
+    Here it takes two proofs. A space closed in on the scan itself in two views at least, that nothing outside
+    leads into (closed: see closed_shells and _open_space), if it also
+    - is no wider than max_mm to the wall, and somewhere more than two voxels wide (a crack or a joint isn't),
+    - goes on for SHELL_LONG_MM,
+    - lies in one bone, not between two,
+    - touches no other tissue (an open rib end, a disc), and isn't flat between two end plates (a disc).
+    And then the test of the model as found (walled_in_marrow), against bone in that model only (found):
+    what a ball from outside reaches stays empty, in the model with the fixes too. So this never
+    fills on a guess, and it runs last: nothing else in either model changes by it."""
+    out = np.zeros_like(bone)
+    box = _bbox(closed, 4, closed.shape)
+    if box is None:
+        return out
+    c3, b3, o3, every = closed[box], bone[box], other[box], np.ones((3, 3, 3), bool)
+    f3, h3 = found[box], hu_raw[box]
+    lab, _n = ndi.label(c3, structure=every)
+    need = 20.0 / float(np.prod(spacing))                # 0.02 ml
+    around = [int(np.ceil(10.0 / v)) for v in spacing]
+    for j, o in enumerate(ndi.find_objects(lab), start=1):
+        long = [(a.stop - a.start) * v for a, v in zip(o, spacing)]
+        if max(long) < SHELL_LONG_MM - 1e-6:
+            continue
+        check()
+        mine = lab[o] == j
+        if not (mine & ~b3[o]).any():
+            continue
+        deep = float(ndi.distance_transform_edt(np.pad(mine, 1), sampling=spacing).max())
+        if deep > max_mm or deep < 1.5 * min(spacing[1:]):
+            continue
+        if flat_max_mm > 0 and long[0] <= flat_max_mm and min(long[1:]) >= max(10.0, 2.0 * long[0]) and \
+                _has_end_plates(lab, j, o, h3, spacing[0]):
+            continue
+        o = tuple(slice(max(a.start - m, 0), a.stop + m) for a, m in zip(o, around))
+        mine = lab[o] == j
+        skin = ndi.binary_dilation(mine, structure=every)
+        if (skin & o3[o]).any():
+            continue
+        bones, n = ndi.label(f3[o] & ~mine, structure=every)
+        big = np.bincount(bones.ravel(), minlength=n + 1) >= need
+        big[0] = False
+        if big[np.unique(bones[skin])].sum() != 1:
+            continue
+        fill = mine & ~f3[o]
+        kept, _ = walled_in_marrow(f3[o] | fill, np.where(fill, FIX_FILLED, 0).astype(np.uint8), np.zeros_like(fill),
+                                   spacing, need * float(np.prod(spacing)) / 1000.0, h3[o], fill.shape[1])
+        out[box][o] |= kept & fill
+    return out
+
+
+def _walls_where(hu_raw: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing, s: Settings, blur_mm: float,
+                 limits: tuple | None, followed: np.ndarray | None, rows: np.ndarray) -> np.ndarray:
+    """thin_walls in one part of the body: the rows (y) given."""
+    out = np.zeros_like(bone)
+    front = bone & rows[None, :, None]
+    box = _bbox(front, int(np.ceil((s.thin_wall_reach_mm + WALL_ALONG_MM) / min(spacing))) + 3, bone.shape)
     if box is None:
         return out
     b3 = bone[box]
     t3 = hu_raw[box].astype(np.float32)
-    if blur_mm > 0:
-        air = t3 < -300
-        sig = [0.0, blur_mm / spacing[1], blur_mm / spacing[2]]
-        num = accelerate.gaussian_filter(np.where(air, 0, t3), sig)
-        den = accelerate.gaussian_filter((~air).astype(np.float32), sig)
-        ok = ~air & (den > 0.05)
-        t3[ok] = num[ok] / den[ok]
-        del num, den, ok, air
-    wall = (t3 >= s.thin_wall_min_hu) & body[box] & ~b3
-    wall &= (np.arange(box[1].start, box[1].stop) < fy)[None, :, None]
+    follow = spacing[0] <= WALL_SLICE_MM
+    _blur_beside_air(t3, blur_mm, spacing, mixed=follow)
+    wall = (t3 >= min(WALL_ALONG_HU, s.thin_wall_min_hu)) & body[box] & ~b3
+    wall &= rows[box[1]][None, :, None]
     if limits is not None:
         z0, z1, x0, x1 = limits
         zz, xx = np.arange(box[0].start, box[0].stop), np.arange(box[2].start, box[2].stop)
         wall &= ((zz >= z0) & (zz < z1))[:, None, None] & ((xx >= x0) & (xx < x1))[None, None, :]
-    wall &= _grow(b3, s.thin_wall_reach_mm, spacing)
     if not wall.any():
         return out
-    wall &= ridge_strength(t3, spacing) >= s.thin_wall_hu
-    del t3
+    ridge = ridge_strength(t3, spacing)
+    wall &= ridge >= s.thin_wall_hu
+    along = wall & (t3 - ridge < (s.cart_faint_min_hu or s.cart_lo_hu))
+    wall &= t3 >= s.thin_wall_min_hu
+    del t3, ridge
+    wall &= _grow(b3, s.thin_wall_reach_mm, spacing)
     # The blurred rim right around a small bone like a rib is a thin bright ring too.
     # A wall that is really missing reaches further out from the bone found so far,
     # so drop the bits that stay within one voxel of it.
@@ -1072,18 +1888,33 @@ def thin_walls(hu_raw: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing,
     # Posterior connections through the spine must not make two distinct
     # anterior ribs look like one. Count substantial front pieces separately,
     # retaining the global test for membership in the skeleton.
-    anterior, an = ndi.label(front[box], structure=s26)
-    substantial = np.bincount(anterior.ravel(), minlength=an + 1) * np.prod(spacing) / 1000 >= s.min_bone_ml
-    substantial[0] = False
-    wl, _ = ndi.label(wall, structure=s26)
-    for j, o in enumerate(ndi.find_objects(wl), start=1):
-        o2 = tuple(slice(max(a.start - 2, 0), min(a.stop + 2, m)) for a, m in zip(o, b3.shape))
-        w = wl[o2] == j
-        near = ndi.binary_dilation(w, structure=s26)
-        touched = np.unique(g3[o2][near])
-        tips = np.unique(anterior[o2][near & big[g3[o2]]])
-        if big[touched].sum() > 1 or substantial[tips].sum() > 1:
-            wall[o2] &= ~w
+    def no_joins(new, pieces, anterior):
+        anterior, an = ndi.label(anterior, structure=s26)
+        substantial = np.bincount(anterior.ravel(), minlength=an + 1) * np.prod(spacing) / 1000 >= s.min_bone_ml
+        substantial[0] = False
+        wl, _ = ndi.label(new, structure=s26)
+        for j, o in enumerate(ndi.find_objects(wl), start=1):
+            check()
+            o2 = tuple(slice(max(a.start - 2, 0), min(a.stop + 2, m)) for a, m in zip(o, b3.shape))
+            w = wl[o2] == j
+            near = ndi.binary_dilation(w, structure=s26)
+            touched = np.unique(pieces[o2][near])
+            tips = np.unique(anterior[o2][near & big[pieces[o2]]])
+            if big[touched].sum() > 1 or substantial[tips].sum() > 1:
+                new[o2] &= ~w
+    no_joins(wall, g3, front[box])
+    # ...and on along itself, through nothing but more of the same wall
+    steps = int(np.ceil(WALL_ALONG_MM / min(spacing)))
+    more = ndi.binary_dilation(wall, structure=s26, iterations=steps, mask=along | wall) & ~wall if follow else None
+    if follow and more.any():
+        # number the bone again with the walls on it: each belongs to the bone it touches
+        lab, n = ndi.label(wall | b3, structure=s26)
+        owner = np.zeros(n + 1, g3.dtype)
+        np.maximum.at(owner, lab[b3], np.where(big[g3[b3]], g3[b3], 0))
+        no_joins(more, np.where(b3, g3, owner[lab]), front[box] | wall)
+        wall |= more
+        if followed is not None:
+            followed[box] |= more
     out[box] = wall
     return out
 
@@ -1130,11 +1961,13 @@ def _fill_2d(mask: np.ndarray) -> np.ndarray:
 
 
 def seal_rib_ends(bone: np.ndarray, cart: np.ndarray, hu_raw: np.ndarray, body: np.ndarray,
-                  spacing, s: Settings) -> np.ndarray:
+                  spacing, s: Settings, hu_s: np.ndarray | None = None) -> np.ndarray:
     """Make the front end of each rib solid where it meets its cartilage. Its thin wall
     can still have gaps there, and the dark marrow inside then shows as holes, or as an
     open cup facing the cartilage. Each rib end near cartilage is closed and filled on
-    its own, so two neighboring ribs (or a rib and the breastbone) are never joined."""
+    its own, so two neighboring ribs (or a rib and the breastbone) are never joined.
+    hu_s: a lightly blurred copy. With it, cartilage the search missed right by a rib end (a
+    dimmer spot in it, say) isn't painted as bone: see _missed_cartilage."""
     if s.rib_end_close_mm <= 0 or s.rib_end_reach_mm <= 0 or not cart.any():
         return bone
     fy = _front_limit(body)
@@ -1169,25 +2002,131 @@ def seal_rib_ends(bone: np.ndarray, cart: np.ndarray, hu_raw: np.ndarray, body: 
         for how in tries:
             c = closed if how is None else _slice_hulls(closed, spacing, 35.0, each=how == "each")
             new = _fill_2d(c) & ok3[sl2] & ~add[sl2]
-            # never make a ring of bone (around cartilage, say) or join two separate bones
-            if new.any() and _tunnels(before | new) <= _tunnels(before) and \
-                    ndi.label(before | new, structure=np.ones((3, 3, 3), bool))[1] >= \
-                    ndi.label(before, structure=np.ones((3, 3, 3), bool))[1]:
+            if not new.any():
+                continue
+            if _seal_fits(before, new):
                 add[sl2] |= new
                 break
+        else:
+            # one bad spot turns the whole piece down. In a big bone (the breastbone) slots would
+            # stay open right through the marrow then, so it is still filled where it lies in bone
+            if piece.sum() > hull_vox:
+                add[sl2] |= _enclosed_parts(before, _fill_2d(closed) & ok3[sl2] & ~add[sl2], min_vox)
+    if hu_s is not None:
+        add &= ~_missed_cartilage(add, b3, c3, hu_s[box], spacing, s)
     out = bone.copy()
     out[box] |= add
     return out
 
 
+def _seal_fits(before: np.ndarray, new: np.ndarray) -> bool:
+    """Whether bone `new` makes no ring of bone (around cartilage, say) and joins no two separate bones."""
+    every = np.ones((3, 3, 3), bool)
+    return _tunnels(before | new) <= _tunnels(before) and \
+        ndi.label(before | new, structure=every)[1] >= ndi.label(before, structure=every)[1]
+
+
+def _enclosed_parts(before: np.ndarray, new: np.ndarray, min_vox: float) -> np.ndarray:
+    """The separate parts of a seal with bone nearly all round them (9 of 10 voxels next to them),
+    each only if it fits on its own (_seal_fits)."""
+    faces = ndi.generate_binary_structure(3, 1)
+    out = np.zeros_like(new)
+    lab, n = ndi.label(new, structure=faces)
+    if not n:
+        return out
+    size = np.bincount(lab.ravel())
+    boxes = ndi.find_objects(lab)
+    for i in np.argsort(size[1:])[::-1] + 1:
+        check()
+        if size[i] < min_vox:
+            break
+        near = tuple(slice(max(a.start - 1, 0), a.stop + 1) for a in boxes[i - 1])
+        part = lab[near] == i
+        ring = ndi.binary_dilation(part, structure=faces) & ~part
+        if before[near][ring].mean() < 0.9:
+            continue
+        whole = lab == i
+        if _seal_fits(before | out, whole):
+            out |= whole
+    return out
+
+
+def _missed_cartilage(add: np.ndarray, bone: np.ndarray, cart: np.ndarray, hu_s: np.ndarray,
+                      spacing, s: Settings) -> np.ndarray:
+    """The part of a rib end's seal (add) that is as bright as cartilage, more than a thin
+    rim, and joined to cartilage already found: cartilage, not bone. It is left out of the
+    bone, not added to the cartilage, so no gap in the cartilage is ever closed by this.
+    What lies right against dark marrow stays bone: it is the lid that closes the rib end,
+    and a thin wall blurred with marrow is as bright as cartilage too."""
+    faces = ndi.generate_binary_structure(3, 1)
+    low = s.cart_faint_min_hu or s.cart_lo_hu
+    like = add & (hu_s >= low) & (hu_s < s.cart_hi_hu)
+    if not like.any():
+        return like
+    thick = ndi.binary_opening(like | cart, structure=_ball(_mm_to_vox(1.0, spacing))) & like
+    soft = ndi.binary_propagation(cart, structure=faces, mask=cart | thick) & thick
+    marrow = (bone | add) & (hu_s < low)
+    return soft & ~ndi.binary_dilation(marrow, structure=faces)
+
+
+def _joint_gaps(add: np.ndarray, spacing) -> np.ndarray:
+    """The part of `add` (what sealing pinholes would fill) that is a gap between two faces of
+    bone, such as the joints between the backs of two vertebrae: a layer at least JOINT_MM wide
+    both ways, level or slanting. A pinhole or a crack in a thin wall is narrower one way."""
+    pts = np.argwhere(add)
+    n = [max(2, int(np.ceil(JOINT_MM / v - 0.1))) for v in spacing]
+    pad = 2 * max(n)
+    a = np.pad(add, pad)
+    gap = np.zeros_like(a)
+    pts += pad
+    for axis in range(3):
+        u, v = [i for i in range(3) if i != axis]
+        # level, slanting one way at 45 degrees, or level with its sides leaning (a leaning spine)
+        for su, sv, lean in ((0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 0.35), (0, 0, -0.35)):
+            off = np.zeros((n[u] * n[v], 3), int)
+            off[:, u], off[:, v] = np.divmod(np.arange(n[u] * n[v]), n[v])
+            off[:, axis] = np.rint((su * off[:, u] * spacing[u] + sv * off[:, v] * spacing[v]) / spacing[axis])
+            off[:, v] += np.rint(lean * off[:, u] * spacing[u] / spacing[v]).astype(int)
+            if np.abs(off).max() > pad:
+                continue
+            # nearly all of it: the faces of a leaning joint are stairs of voxels
+            full = np.zeros(len(pts), np.int32)
+            for o in off:
+                full += a[tuple((pts + o).T)]
+            at = pts[full >= 0.85 * len(off)]
+            for o in off:
+                gap[tuple((at + o).T)] = True
+    gap = ndi.maximum_filter(gap, [2 * int(round(JOINT_MM / v)) + 1 for v in spacing]) & a       # with its rim
+    return gap[pad:-pad, pad:-pad, pad:-pad]
+
+
+def _dip(hu: np.ndarray, at: tuple, spacing, reach_mm: float) -> np.ndarray:
+    """How much darker each voxel of `at` is than what lies within reach_mm on BOTH sides of it, in
+    the direction where that is the most."""
+    here = hu[at].astype(np.float32)
+    best = np.full(len(here), -np.inf, np.float32)
+    for d in _RIDGE_DIRS:
+        check()
+        length = float(np.sqrt(sum((d[a] * spacing[a]) ** 2 for a in range(3))))
+        sides = []
+        for way in (1, -1):
+            top = np.full(len(here), -np.inf, np.float32)
+            for k in range(1, max(int(reach_mm / length + 0.1), 1) + 1):
+                to = tuple(np.clip(at[a] + way * k * d[a], 0, hu.shape[a] - 1) for a in range(3))
+                np.maximum(top, hu[to], out=top)
+            sides.append(top)
+        np.maximum(best, np.minimum(*sides) - here, out=best)
+    return best
+
+
 def bone_mask(hu_s: np.ndarray, body: np.ndarray, spacing, s: Settings,
               hu_thin: np.ndarray | None = None, hu_raw: np.ndarray | None = None,
               thin_mm: float = 0.0, limits: tuple | None = None,
-              fixes: np.ndarray | None = None) -> np.ndarray:
+              fixes: np.ndarray | None = None, followed: np.ndarray | None = None) -> np.ndarray:
     """hu_s: the scan blurred by smooth_mm. hu_thin: a lighter blur (thin_mm, in each
     slice), used for 'maybe bone' (bone_low_hu) and thin walls so walls one pixel thick
     don't fade away; None skips those steps. fixes, if given (uint8, the scan's shape),
-    marks ridge walls with FIX_WALL and added fills with FIX_FILLED."""
+    marks ridge walls with FIX_WALL and added fills with FIX_FILLED. followed: see thin_walls."""
     m = (hu_s >= s.bone_hu) & body
     if s.bone_low_hu > 0 and hu_thin is not None:
         # 'maybe bone' voxels count when they join onto clear bone (hysteresis)
@@ -1200,24 +2139,52 @@ def bone_mask(hu_s: np.ndarray, body: np.ndarray, spacing, s: Settings,
         del lab, weak
         # ...and so do fainter walls a pixel thick next to it (front rib ends)
         walls = thin_walls(hu_raw if hu_raw is not None else hu_thin, m, body, spacing, s,
-                           thin_mm if hu_raw is not None else 0.0, limits)
+                           thin_mm if hu_raw is not None else 0.0, limits, followed)
         if fixes is not None:
             fixes[walls] = FIX_WALL
         m |= walls
         del walls
     m = _remove_small(m, s.min_bone_ml, spacing)
-    found = m.copy() if fixes is not None else None
+    found = m.copy()
+    every, fy = np.ones((3, 3, 3), bool), _front_limit(body)
+    near = _beside_canal(m, spacing, fy)
+    passages = None
     if s.bone_close_mm > 0:
         box = _bbox(m, 4, m.shape)
         if box is not None:
             sub = np.pad(m[box], 3)
-            m[box] = ndi.binary_closing(sub, structure=_ball(_mm_to_vox(s.bone_close_mm, spacing)))[3:-3, 3:-3, 3:-3]
+            closed = ndi.binary_closing(sub, structure=_ball(_mm_to_vox(s.bone_close_mm, spacing)))[3:-3, 3:-3, 3:-3]
+            m[box] = closed
+            if near is not None:
+                gaps = np.zeros_like(m)
+                gaps[box] = _joint_gaps(closed & ~found[box] & near[box], spacing)
+                del closed
+                m &= ~gaps
+                passages = open_passages(m, hu_s, spacing, fy, s.hole_min_hu) & near
+                # a joint is much darker than the bone on both sides of it, and it opens to the soft
+                # tissue outside: a layer inside spongy bone is none
+                lab, n = ndi.label(gaps, every)
+                if n:
+                    raw = hu_raw if hu_raw is not None else hu_s
+                    at = np.nonzero(lab)
+                    depth = np.bincount(lab[at], _dip(raw, at, spacing, JOINT_MM), n + 1)
+                    real = depth >= JOINT_DIP_HU * np.maximum(np.bincount(lab[at], minlength=n + 1), 1)
+                    # (two steps from there, never through a wall: spongy bone behind a shell is close too)
+                    reach = ndi.binary_dilation(passages, iterations=2, mask=~m | passages) & gaps
+                    outside = np.bincount(lab[reach], minlength=n + 1) >= JOINT_MM / min(spacing[1:])
+                    gaps = (real & outside)[lab]
+                    m |= (lab > 0) & ~gaps
+                    passages |= ndi.binary_dilation(gaps, every)       # and what is left open inside them
+                del gaps, lab
     if s.fill_marrow:
+        if passages is None and near is not None:
+            passages = open_passages(m, hu_s, spacing, fy, s.hole_min_hu) & near
         m = fill_holes_smart(m, hu_s, spacing, s.max_hole_mm2, s.hole_min_hu,
                              front_y=_front_limit(body) if s.fill_front_marrow else None,
                              front_max_mm=s.front_marrow_max_mm,
                              flat_max_mm=s.disc_max_height_mm if s.find_discs else 0.0,
-                             flat_min_hu=s.disc_keep_hu, hu_raw=hu_raw)
+                             flat_min_hu=s.disc_keep_hu, hu_raw=hu_raw,
+                             passages=passages)
     m &= body
     if fixes is not None:
         fixes[~m] = 0
@@ -1225,12 +2192,184 @@ def bone_mask(hu_s: np.ndarray, body: np.ndarray, spacing, s: Settings,
     return m
 
 
+def _spread(values: np.ndarray) -> float:
+    """How uneven these values are (like a standard deviation, but a few odd ones don't count)."""
+    return 1.48 * float(np.median(np.abs(values - np.median(values))))
+
+
+def _along_bone(here: np.ndarray, bone: np.ndarray, spacing) -> float:
+    """The share of a long piece's length with bone beside it: over a quarter of what lies within 3 mm.
+    Rib cartilage has bone at its end. Marrow behind a missed wall, or a soft pocket in a bone, has it all along."""
+    away = ndi.distance_transform_edt(~here, sampling=spacing)
+    ring = (away > 0) & (away <= 3.0)
+    at, beside = np.argwhere(here) * np.array(spacing), np.argwhere(ring) * np.array(spacing)
+    if len(at) < 4:
+        return 0.0
+    axis = np.linalg.eigh(np.cov(at.T))[1][:, -1]
+    ends = np.linspace((at @ axis).min(), (at @ axis).max(), 9)
+    part = np.digitize(beside @ axis, ends)                       # 1 to 8 along the piece, 0 and 9 past its ends
+    every, hard = np.bincount(part, minlength=10)[1:9], np.bincount(part, bone[ring], minlength=10)[1:9]
+    return float((hard > 0.25 * every).mean())
+
+
+def _like_cartilage(here: np.ndarray, known: np.ndarray, img: np.ndarray, tissue: np.ndarray, spacing,
+                    s: Settings, hu: np.ndarray | None, uneven: float, bone: np.ndarray | None = None) -> bool:
+    """Whether a thin piece as bright as cartilage (on the lightly blurred copy img) can be cartilage:
+    - it is brighter by cart_faint_margin_hu than the brighter part (the upper fifth) of the tissue right
+      around it, known cartilage aside. Muscle, bowel and organs lit up by dye lie among more of the same;
+    - it is not wrapped in cartilage already found (a tip touches it at its root only): between two parts
+      of a lit organ taken for cartilage lies more of that organ;
+    - it is no more uneven than `uneven` in the scan itself (hu). The front end of a rib whose thin wall
+      was missed, dark marrow in a bright rim, is as bright as cartilage once blurred;
+    - it has bone at its end, not all along it (_along_bone)."""
+    if hu is not None and _spread(hu[here]) > uneven:
+        return False
+    if bone is not None and _along_bone(here, bone, spacing) > CART_ALONG_BONE:
+        return False
+    out = _grow(here, 4.0, spacing)
+    around = out & ~_grow(here, 1.5, spacing)
+    if (around & known).sum() > CART_WRAPPED * around.sum():
+        return False
+    ring = out & ~_grow(here | known, 1.5, spacing) & tissue
+    return bool(ring.sum() > 20 and np.median(img[here]) - np.percentile(img[ring], 80) >= s.cart_faint_margin_hu)
+
+
+def thin_tips(light: np.ndarray, cart: np.ndarray, img: np.ndarray, tissue: np.ndarray, spacing,
+              s: Settings, level: float, top: int, hu: np.ndarray | None = None,
+              uneven: float = np.inf, bone: np.ndarray | None = None,
+              least_ml: float = 0.0) -> np.ndarray:
+    """Where cartilage already found goes on as a thin one. A rib cartilage tapers toward its tip:
+    on the strong blur the tip fades into the muscle around it, so what is found stops short,
+    by centimeters on slices of 2 mm or more. On the lightly blurred copy it goes on just as bright.
+    light: the places cartilage-bright on that copy (img), numbered by piece, cleaned up as in
+    cartilage_mask.
+    Only what lies farther out than the edge tracing reaches counts (nearer, it is the cartilage's
+    own edge), small, thin all through, brighter than `level`, and standing out from the tissue right
+    around it (_like_cartilage, which hu, uneven and bone are for). It must go on from the cartilage on the
+    light copy itself, and it keeps clear of any other cartilage: the strong blur makes that one too
+    fat, so it can reach across a narrow gap the light copy shows.
+    least_ml: smaller pieces are left out.
+    top: nothing is followed from this slice up. The big vessels to the arms run there, thin and,
+    with dye in them, as bright as cartilage."""
+    out = np.zeros_like(cart)
+    rest = (light > 0) & ~cart & (img >= level)
+    far = rest & ~_grow(cart, s.cart_edge_band_mm, spacing)
+    box = _bbox(far, int(np.ceil(8.0 / min(spacing))), far.shape)
+    if box is None:
+        return out
+    every = np.ones((3, 3, 3), bool)
+    l3, r3, i3, t3 = light[box], rest[box], img[box], tissue[box]
+    c3, _ = ndi.label(cart[box], structure=every)
+    piece = r3 & _grow(far[box], s.cart_edge_band_mm + 0.5, spacing)
+    lab, n = ndi.label(piece)
+    vox_ml = np.prod(spacing) / 1000.0
+    size = np.bincount(lab[far[box]], minlength=n + 1) * vox_ml
+    ok = (size >= s.min_cart_ml) & (size <= s.cart_thin_max_ml)
+    ok[0] = False
+    ok[1:] &= _labels_hit(lab, n, ndi.binary_dilation(c3 > 0, structure=every))
+    ok[np.unique(lab[max(0, top - box[0].start):])] = False
+    if ok.any():
+        ok[1:] &= _thinner_than(lab, ok[1:], spacing, s.cart_thin_max_mm)
+    pad = np.ceil(_mm_to_vox(5.0, spacing)).astype(int)
+    for j, o in enumerate(ndi.find_objects(lab), start=1):
+        if not ok[j]:
+            continue
+        check()
+        near = tuple(slice(max(a.start - m, 0), a.stop + m) for a, m in zip(o, pad))
+        here, cart_near, light_near = lab[near] == j, c3[near], l3[near]
+        if here.sum() * vox_ml < least_ml or not _like_cartilage(
+                here, cart_near > 0, i3[near], t3[near], spacing, s, None if hu is None else hu[box][near],
+                uneven, None if bone is None else bone[box][near]):
+            continue
+        piece = l3 == light_near[here][0]
+        own = np.unique(c3[piece & (c3 > 0)])
+        if len(own):
+            other = ((cart_near > 0) & ~np.isin(cart_near, own)) | ((light_near > 0) & ~piece[near])
+            out[box][near] |= here & ~ndi.binary_dilation(other, structure=every)
+    return out
+
+
+def trace_tips(cart: np.ndarray, before: np.ndarray, tips: np.ndarray, img: np.ndarray, hu: np.ndarray,
+               tissue: np.ndarray, spacing, s: Settings, usual: float) -> np.ndarray:
+    """The edge of the thin tips (thin_tips), each at its own half height: halfway between the tip and
+    the tissue right beside it on the lightly blurred copy img, or the usual edge level of this scan if
+    that is lower. A level fit for thick cartilage makes a tip a few mm thick too thin and too short.
+    Never closer to that tissue than cart_faint_margin_hu, and no farther out than cart_edge_band_mm.
+    The last of a tip, about 2 mm thick, fades even on that copy. It is followed the same way on a
+    still finer blur of the scan itself (hu), at its half height and clear of three times the spread of
+    the tissue beside it, while it goes on from the tip, is no thicker and no bigger than it, and ends
+    within CART_TIP_REACH_MM: what floods on into muscle or an organ is left out.
+    before, cart: the cartilage before and after the edge tracing. A piece with such a tip that was
+    apart from another one before stays apart: what the tracing put between them goes.
+    Returns the cartilage with the tips' edges; `tips` then holds the tips as traced."""
+    cart = cart.copy()
+    traced = np.zeros_like(cart)
+    every = np.ones((3, 3, 3), bool)
+    was, _ = ndi.label(before, structure=every)
+    lab, _ = ndi.label(tips, structure=every)
+    pad = np.ceil(_mm_to_vox(CART_TIP_REACH_MM + 1.0, spacing)).astype(int)
+    for j, o in enumerate(ndi.find_objects(lab), start=1):
+        check()
+        near = tuple(slice(max(a.start - m, 0), a.stop + m) for a, m in zip(o, pad))
+        here, was_near, tissue_near = lab[near] == j, was[near], tissue[near]    # views of was and cart
+        beside = _grow(here, 4.0, spacing) & ~_grow(here | (was_near > 0), 1.5, spacing) & tissue_near
+        if beside.sum() <= 20:
+            continue
+
+        def bright(copy, most, spreads):
+            mid = float(np.median(copy[beside]))
+            level = max(min((float(np.median(copy[here])) + mid) / 2, most), mid + s.cart_faint_margin_hu,
+                        mid + spreads * _spread(copy[beside]))
+            return tissue_near & (copy >= level) & (copy < s.cart_hi_hu)
+
+        out = ndi.distance_transform_edt(~here, sampling=spacing)
+        band = out <= s.cart_edge_band_mm
+        ok = bright(img[near], usual, 0)
+        edge = ndi.binary_propagation(here & ok, mask=ok & band)
+        cart[near] |= edge
+        traced[near] |= edge
+        fine = ndi.gaussian_filter(hu[near].astype(np.float32), [CART_TIP_FINE_MM / v for v in spacing])
+        free = (out <= CART_TIP_REACH_MM) & ~_grow((was_near > 0) & ~here, s.cart_edge_band_mm, spacing)
+        far, n = ndi.label(ndi.binary_propagation(edge, mask=edge | (bright(fine, np.inf, 3) & free)) & ~edge)
+        if n:
+            ids = np.arange(1, n + 1)
+            good = np.zeros(n + 1, bool)
+            good[1:] = ((ndi.maximum(out, far, ids) > s.cart_edge_band_mm)
+                        & (ndi.maximum(out, far, ids) < CART_TIP_REACH_MM - max(spacing))
+                        & (np.bincount(far.ravel(), minlength=n + 1)[1:] <= here.sum()))
+            thick = 2.0 * float(ndi.distance_transform_edt(edge, sampling=spacing).max())
+            good[1:] &= _thinner_than(far, good[1:], spacing, min(thick, s.cart_thin_max_mm))
+            on = good[far]
+            cart[near] |= on
+            traced[near] |= on
+            was_near[on] = was_near[here][0]         # part of the tip, however near another cartilage is
+    # what the tracing added goes with the piece it lies nearest to; then part those that now touch
+    pad = np.ceil(_mm_to_vox(s.cart_edge_band_mm + 1.0, spacing)).astype(int)
+    pieces = ndi.find_objects(was)
+    for j in np.unique(was[tips]):
+        check()
+        near = tuple(slice(max(a.start - m, 0), a.stop + m) for a, m in zip(pieces[j - 1], pad))
+        was_near, c = was[near], cart[near]             # c is a view: changing it changes cart
+        if not ((was_near > 0) & (was_near != j)).any():
+            continue
+        nearest = ndi.distance_transform_edt(was_near == 0, sampling=spacing, return_distances=False,
+                                             return_indices=True)
+        mine = was_near[tuple(nearest)] == j
+        new = c & (was_near == 0)
+        c &= ~(new & ~mine & ndi.binary_dilation(c & mine, structure=every))
+        c &= ~(new & mine & ndi.binary_dilation(c & ~mine, structure=every))
+    tips[:] = traced & cart
+    return cart
+
+
 def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing,
                    s: Settings, seeds_vox: list | None = None, log=None,
                    tissue: np.ndarray | None = None, limits: tuple | None = None,
                    hu_light: np.ndarray | None = None,
                    exclude: np.ndarray | None = None,
-                   inside: np.ndarray | None = None) -> tuple[np.ndarray, float]:
+                   inside: np.ndarray | None = None,
+                   tips: np.ndarray | None = None, grainy: bool = False,
+                   hu: np.ndarray | None = None) -> tuple[np.ndarray, float]:
     """Cartilage-range tissue that touches bone in the front half of the body,
     plus any piece containing a hand-placed seed point (z, y, x voxel).
     tissue: voxels that may be cartilage at all (not fat or air). The blurred copy
@@ -1242,6 +2381,10 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
     inside: places deep inside the rib cage (deep_in_cage), where organs sit: no cartilage
     there. Organs are cut away there only after their thickness is judged, so the thin
     slices of organ left at its edge don't pass for cartilage.
+    tips: an empty mask, filled in with the thin tips that were followed (thin_tips).
+    grainy: hu_light has more grain than cart_thin_noise_hu, so a thin piece must also stand out from
+    the tissue right around it and lie below the vessels at the top of the chest.
+    hu: the scan itself, not blurred, to tell thin cartilage from the blurred end of a rib.
     Returns (mask, level): level is the cut-off used for faint cartilage."""
     log = log or (lambda *a: None)
     out = np.zeros_like(bone)
@@ -1285,7 +2428,7 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
 
     faint_pass = False
     # 1) clear cartilage, at or above cart_lo_hu, touching bone
-    level = s.cart_lo_hu
+    level = tip_level = s.cart_lo_hu
     lab, n, sizes, touches = pieces(level)
     ok = touches & (sizes >= s.min_cart_ml)
     keep = np.zeros(n + 1, bool)
@@ -1297,6 +2440,18 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
     #     its length, so it never reaches cart_lo_hu and nothing clear joins it. On the
     #     lightly blurred copy it is as bright as any other cartilage.
     thin = np.zeros_like(clear)
+    top = bone.shape[0] if limits is None else max(0, limits[1] - int(round(CART_VESSELS_MM / spacing[0])))
+    uneven = np.inf
+    if hu is not None and hu_light is not None:
+        hu = hu[front]
+        sure = hu[ndi.binary_erosion(clear)]
+        if sure.size > 200:
+            uneven = CART_UNEVEN * _spread(sure)
+        # (calcium makes clear cartilage uneven, so muscle, which has none, sets a limit too)
+        muscle = hu[ndi.binary_erosion(allowed & (hu_f > 35.0) & (hu_f < 70.0), iterations=2)]
+        if muscle.size > 1000:
+            uneven = min(uneven, CART_UNEVEN_MUSCLE * _spread(muscle))
+        del sure, muscle
     if hu_light is not None and s.cart_thin_max_ml > 0:
         tl, tn, tsz, ttouch = pieces(s.cart_lo_hu, hu_light[front])
         tk = np.zeros(tn + 1, bool)
@@ -1307,6 +2462,16 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
         if tk.any() and s.skeleton_min_ml > 0:
             big_f = _big_pieces(bone, spacing, s.skeleton_min_ml)[front]
             tk[1:] &= _labels_hit(tl, tn, _grow(big_f, s.cart_touch_mm, spacing))
+        if grainy and tk.any():
+            tk[np.unique(tl[top:])] = False
+            tk[1:] &= tsz >= CART_GRAINY_MIN_ML
+            pad = np.ceil(_mm_to_vox(5.0, spacing)).astype(int)
+            for i, o in enumerate(ndi.find_objects(tl), start=1):
+                if tk[i]:
+                    near = tuple(slice(max(a.start - m, 0), a.stop + m) for a, m in zip(o, pad))
+                    tk[i] = _like_cartilage(tl[near] == i, clear[near], hu_light[front][near],
+                                            allowed[near] & ~edge[near], spacing, s,
+                                            None if hu is None else hu[near], uneven, bone[front][near])
         thin = tk[tl]
     # 2) faint parts. Thin cartilage blurs toward the muscle around it, so it can sit
     #    below cart_lo_hu. Set a second cut-off from this scan itself, halfway between
@@ -1325,6 +2490,7 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
             mid = (float(np.median(h3[c3])) + med) / 2
             # ...and well clear of the tissue around it
             level = min(s.cart_lo_hu, max(s.cart_faint_min_hu, mid, med + s.cart_faint_margin_hu))
+            tip_level = max(tip_level, med + s.cart_faint_margin_hu)
         if level < s.cart_lo_hu - 0.5:
             faint_pass = True
             lab, n, sizes, touches = pieces(level)
@@ -1353,10 +2519,37 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
         cart |= clear  # keep the original clear tissue where growth was rejected
     if thin.any():
         log(f"Found {ndi.label(thin)[1]} thin cartilage piece(s) that only show on the lightly blurred copy")
+    if hu_light is not None and s.cart_thin_max_ml > 0 and cart.any():
+        on = thin_tips(tl, cart, hu_light[front], allowed & ~edge, spacing, s, tip_level, top,
+                       hu, uneven, bone[front], CART_GRAINY_MIN_ML if grainy else 0.0)
+        if on.any():
+            cart |= on
+            if tips is not None:
+                tips[front] = on
+            log(f"Followed thin cartilage on from {ndi.label(on)[1]} place(s) ({on.sum() * vox_ml:.1f} ml)")
     # Re-attach cartilage to the bone across the left-out edge band.
     grow = ndi.binary_dilation(cart, structure=_ball(_mm_to_vox(s.bone_edge_mm + 0.5, spacing)))
     out[front] = cart | (grow & edge & allowed & (hu_f >= level) & (True if inside_f is None else ~inside_f))
     return out, level
+
+
+def _flat_shape(piece: np.ndarray, spacing) -> tuple[float, float]:
+    """(height in mm, share of its box filled) of a possible disc, measured from its own plane if it
+    leans (a curved spine): in an upright box a leaning disc looks tall and mostly empty. Only on
+    slices thin enough for spine.find_joints to check it for end plates: marrow can be flat too."""
+    from . import spine
+    zz, yy, xx = np.nonzero(piece)
+    tall, fill = piece.shape[0] * spacing[0], len(zz) / piece.size
+    if spacing[0] > spine.PLATE_SLICE_MM:
+        return tall, fill
+    a = np.c_[np.ones(len(zz)), yy * spacing[1], xx * spacing[2]]
+    coef, *_ = np.linalg.lstsq(a, zz * spacing[0], rcond=None)
+    if np.degrees(np.arctan(np.hypot(coef[1], coef[2]))) <= DISC_TILT_DEG:
+        off = zz * spacing[0] - a @ coef
+        own = float(off.max() - off.min()) + spacing[0]
+        if own < tall:
+            tall, fill = own, max(fill, fill * tall / own)
+    return tall, fill
 
 
 def dark_disc_layers(hu: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing,
@@ -1418,8 +2611,10 @@ def dark_disc_layers(hu: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing
             continue
         piece = lab[sl] == i
         ext = [(sl[a].stop - sl[a].start) * spacing[a] for a in range(3)]
-        if (ext[0] > s.disc_max_height_mm or min(ext[1], ext[2]) < min_w
-                or piece.sum() * vox_ml < s.disc_min_ml or piece.sum() / piece.size < s.disc_min_fill):
+        if min(ext[1], ext[2]) < min_w or piece.sum() * vox_ml < s.disc_min_ml:
+            continue
+        tall, fill = _flat_shape(piece, spacing)
+        if tall > s.disc_max_height_mm or fill < s.disc_min_fill:
             continue
         c = np.array([(sl[a].start + sl[a].stop) / 2 for a in range(3)]) + off
         # the spine runs near the middle of the body from side to side (allowing for scoliosis)
@@ -1495,9 +2690,11 @@ def disc_mask(hu_c: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing,
         piece = lab[sl] == i
         ext = [(sl[a].stop - sl[a].start) * spacing[a] for a in range(3)]   # z, y, x mm
         vol_ml = piece.sum() * vox_ml
-        fill = piece.sum() / piece.size
+        if vol_ml < s.disc_min_ml:
+            continue
+        tall, fill = _flat_shape(piece, spacing)
         if (vol_ml >= s.disc_min_ml and ext[1] >= s.disc_min_width_mm and ext[2] >= s.disc_min_width_mm
-                and ext[0] <= s.disc_max_height_mm + 2 * spacing[0] and fill >= s.disc_min_fill):
+                and tall <= s.disc_max_height_mm + 2 * spacing[0] and fill >= s.disc_min_fill):
             out[sl] |= piece
     if out.any():
         lab_c, _ = ndi.label(cand)
@@ -1757,8 +2954,68 @@ def _basin_neighbors(ws: np.ndarray, n: int) -> list[set]:
     return out
 
 
+def _loose_in_lungs(bone: np.ndarray, rest: np.ndarray, air: np.ndarray, spacing, s: Settings) -> np.ndarray:
+    """Loose bits of `rest` (what is left of `bone`) sitting in the lungs: dye-filled vessels cut across."""
+    out = np.zeros_like(bone)
+    lab, k = ndi.label(rest, structure=np.ones((3, 3, 3), bool))
+    if k > 1:
+        ml = np.bincount(lab.ravel(), minlength=k + 1) * (np.prod(spacing) / 1000.0)
+        ball = _ball(_mm_to_vox(2.0, spacing))
+        pad = np.array(ball.shape) // 2 + 1
+        objs = ndi.find_objects(lab)
+        for i in np.nonzero(ml[1:] < s.skeleton_min_ml)[0] + 1:
+            sl = objs[i - 1]
+            sl2 = tuple(slice(max(a.start - p, 0), a.stop + p) for a, p in zip(sl, pad))
+            p2 = lab[sl2] == i
+            shell = ndi.binary_dilation(p2, structure=ball) & ~p2 & ~bone[sl2]
+            if shell.sum() and (air[sl2] & shell).sum() / shell.sum() >= CONTRAST_LUNG_SHARE:
+                out[sl2] |= p2
+    return out
+
+
+def _undiluted(raw: np.ndarray, zs: slice, chest: tuple) -> bool:
+    """Whether something on slices `zs` with these brightnesses of the scan itself is undiluted dye: brighter
+    than the bones of the trunk, and at the height of the lungs (`chest`), where the big veins are."""
+    return chest[0] <= (zs.start + zs.stop) / 2 < chest[1] and float(np.percentile(raw, 95)) > CONTRAST_STREAM_HU
+
+
+def _shells_in_blood(out: np.ndarray, bone: np.ndarray, hu: np.ndarray, spacing, limit: float,
+                     raw: np.ndarray, chest: tuple) -> np.ndarray:
+    """The bone in `out`, what contrast_blood is about to leave out: the breastbone can be one part with the
+    heart it lies against. What is harder than `limit` and joins bone that stays, or is a piece of
+    CONTRAST_BACK_ML by itself, is bone, with the marrow between its walls. Not undiluted dye."""
+    back = np.zeros_like(out)
+    box = _bbox(out, int(np.ceil(2 * DYE_MARROW_MM / min(spacing))) + 1, out.shape)
+    if box is None:
+        return back
+    whole_back, back = back, back[box]                 # (a view: filling it fills the whole)
+    chest = (chest[0] - box[0].start, chest[1] - box[0].start)
+    out, bone, hu, raw = out[box], bone[box], hu[box], raw[box]
+    lab, k = ndi.label(out & (hu > limit), structure=np.ones((3, 3, 3), bool))
+    if not k:
+        return whole_back
+    check()
+    keep = np.bincount(lab.ravel(), minlength=k + 1) * float(np.prod(spacing)) / 1000.0 >= CONTRAST_BACK_ML
+    keep[1:] |= _labels_hit(lab, k, ndi.binary_dilation(bone & ~out, iterations=2))
+    keep[0] = False
+    for i, sl in enumerate(ndi.find_objects(lab), 1):
+        if keep[i]:
+            mine = lab[sl] == i
+            keep[i] = (np.percentile(hu[sl][mine], 90) <= limit + CONTRAST_UNDILUTED_HU
+                       and not _undiluted(raw[sl][mine], sl[0], chest))
+    shell = keep[lab]
+    del lab
+    if shell.any():
+        fs = _bbox(shell, int(np.ceil(2 * DYE_MARROW_MM / min(spacing))) + 1, shell.shape)
+        whole = shell[fs] | (bone[fs] & ~out[fs])
+        whole = ~_grow(~_grow(whole, DYE_MARROW_MM, spacing), DYE_MARROW_MM, spacing)
+        # (near those walls only: bones that stay on both sides of a vein don't make it bone)
+        back[fs] = whole & out[fs] & _grow(shell[fs], DYE_MARROW_MM + 0.5, spacing)
+    return whole_back
+
+
 def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacing, s: Settings,
-                   noise: float = 30.0, log=None) -> np.ndarray:
+                   noise: float = 30.0, log=None, raw: np.ndarray | None = None) -> np.ndarray:
     """Blood filled with IV contrast dye: the heart's chambers, the aorta, the lung
     arteries and big veins. Dye makes blood as bright as bone (often 250-600 HU, and
     far brighter where the dye goes in), so without this the heart prints as a big
@@ -1770,14 +3027,17 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
     blood is the other way round: brightest in the middle, fading at its edge where
     it meets the vessel or heart wall. So the bone is shared out into parts at its
     narrowest places (a watershed on thickness), and each thick part whose middle is
-    clearly brighter than its own rim (contrast_rim_hu) is blood.
+    clearly brighter than its own rim (contrast_rim_hu) is blood, unless there is a hard shell a little
+    deeper (CONTRAST_SHELL_MM): the outermost voxels of a vertebra can be blurred darker than its middle.
 
     Safeguards, since nothing real may go: nothing is taken unless a blood part as
     thick as a heart chamber (CONTRAST_POOL_MM) sits between the lungs, which no bone
     is; other thick parts then count only if about as bright as it (a sharpened scan
     or a MIP series can make bone look brighter inside than at its rim too). Thinner
     parts joined only to blood (the branches of the lung arteries) go with it; any part
-    joined to real bone stays, so ribs and the back of the vertebrae are never taken.
+    joined to real bone stays, so ribs and the back of the vertebrae are never taken, nor is a thin part
+    clearly harder than the blood. Undiluted dye is harder too, but far more so (CONTRAST_STREAM_HU). That
+    shows only on the scan itself (`raw`): in `hu` what is as bright as metal is filled in from around it.
 
     A vessel lying against a vertebra (the descending aorta) can come out as one part
     with it. Where the blood is clearly brighter than the inside of the bones, it is
@@ -1796,6 +3056,7 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
         return out
     if lungs is None or lungs[0] is None:          # the heart is found between the lungs
         return out
+    raw = hu if raw is None else raw
     f, sps = _grid(spacing)
     b = _block_any(bone, f)
     d = ndi.distance_transform_edt(b, sampling=sps).astype(np.float32)
@@ -1823,6 +3084,7 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
         x = (xx.mean() + sl[2].start) * f[2]
         return lo <= z < hi and xs[0] < x < xs[-1]
 
+    rescued = np.zeros(n + 1, bool)     # what looks like blood by its rim, but has a shell or hard bits: bone
     blood = np.zeros(n + 1, bool)
     mid = np.zeros(n + 1)
     pools = []                          # blood parts as big as heart chambers
@@ -1842,12 +3104,25 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
         hf = hu[fs]
         cf = core.repeat(f[0], 0).repeat(f[1], 1).repeat(f[2], 2)[:shp[0], :shp[1], :shp[2]]
         nf = near.repeat(f[0], 0).repeat(f[1], 1).repeat(f[2], 2)[:shp[0], :shp[1], :shp[2]]
+        mine_f = _block_full(mine, f, shp)
         inside = hf[cf & (df >= 0.5 * r)]
         rim = hf[nf & (df >= 0.7) & (df < 2.0)]       # just inside the edge: the hard shell, if any
         if inside.size < 20 or rim.size < 20:
             continue
-        blood[i] = float(np.median(inside)) > float(np.median(rim)) + s.contrast_rim_hu
         mid[i] = float(np.median(inside))
+        blood[i] = mid[i] > float(np.median(rim)) + s.contrast_rim_hu
+        rescued[i] = blood[i]
+        stream = blood[i] and _undiluted(raw[fs][mine_f & bf], fs[0], (lo, hi))
+        for a, e in CONTRAST_SHELL_MM if blood[i] and not stream else ():
+            layer = hf[nf & (df >= a) & (df < e)]
+            if layer.size >= 20 and float(np.median(layer)) > mid[i] + CONTRAST_SHELL_HU:
+                blood[i] = False
+        # a joint's round head has a thin shell, all in the blurred edge: its hard bits still show (in a part as
+        # thick as a heart chamber they are the breastbone against it: see _shells_in_blood)
+        if blood[i] and not stream and r < CONTRAST_POOL_MM / 2:
+            spots = float(np.percentile(hf[mine_f & bf], 95)) - mid[i]
+            blood[i] = not CONTRAST_SPOTS_HU[0] < spots < CONTRAST_SPOTS_HU[1]
+        rescued[i] &= not blood[i]
         if blood[i] and r >= CONTRAST_POOL_MM / 2 and in_chest(core, sl):
             pools.append(i)
     # Without dye nothing in the bone is as thick as a heart chamber, so a blood part that
@@ -1862,11 +3137,16 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
     # the inside of the bones: thick parts that are not blood and dimmer than it
     blood_mids = [mid[i] for i in np.nonzero(blood)[0]]
     bone_mids = [mid[i] for i in np.nonzero(thick & ~blood)[0] if 0 < mid[i] < level]
-    # thinner parts go with whatever thick part they join: bone wins
+    def thin(i):
+        """Part i at full size: (its box in the scan, its voxels)."""
+        fs = tuple(slice(a.start * k, a.stop * k) for a, k in zip(objs[i - 1], f))
+        return fs, _block_full(ws[objs[i - 1]] == i, f, bone[fs].shape) & bone[fs]
+    # thinner parts go with whatever thick part they join: bone wins. From the rescued bones that spreads
+    # last, and not into undiluted dye: a vein can lie against one, and lead on into the heart
     nb = _basin_neighbors(ws, n)
     state = np.zeros(n + 1, np.int8)            # 1 bone, 2 blood
-    state[np.nonzero(thick & ~blood)[0]] = 1
-    state[np.nonzero(blood)[0]] = 2
+    state[np.nonzero(thick & ~blood & ~rescued)[0]] = 1
+    state[np.nonzero(blood | rescued)[0]] = 2
     for want in (1, 2):
         todo = [i for i in ids if state[i] == want]
         while todo:
@@ -1875,6 +3155,25 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
                 if state[j] == 0:
                     state[j] = want
                     todo.append(j)
+    todo = np.nonzero(rescued)[0].tolist()
+    state[todo] = 1
+    while todo:
+        check()
+        for j in nb[todo.pop()]:
+            if state[j] == 2 and not thick[j]:
+                fs, mine = thin(j)
+                if not (mine.any() and _undiluted(raw[fs][mine], fs[0], (lo, hi))):
+                    state[j] = 1
+                    todo.append(j)
+    # ...but a thin part clearly harder than the blood is bone, whatever it joins, unless it is undiluted dye
+    if not blood_mids:
+        return out
+    limit = DYE_HARDER * max(level, float(np.percentile(blood_mids, 75))) + 2.0 * noise
+    for i in np.nonzero((state == 2) & ~thick)[0]:
+        fs, mine = thin(i)
+        if (mine.any() and float(np.percentile(hu[fs][mine], 75)) > limit
+                and not _undiluted(raw[fs][mine], fs[0], (lo, hi))):
+            state[i] = 1
     gone = _block_full(state[ws] == 2, f, bone.shape) & bone
     del ws, d
     blood_ml = float(gone.sum() * np.prod(spacing) / 1000.0)
@@ -1916,24 +3215,294 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
             out[box] |= more
             del more
         del hs, cand, lab, edge_mm, band
-    # loose bits in the lungs: dye-filled vessels cut across
-    rest = bone & ~out
-    lab, k = ndi.label(rest, structure=np.ones((3, 3, 3), bool))
-    if k > 1:
-        ml = np.bincount(lab.ravel(), minlength=k + 1) * (np.prod(spacing) / 1000.0)
-        ball = _ball(_mm_to_vox(2.0, spacing))
-        pad = np.array(ball.shape) // 2 + 1
-        objs = ndi.find_objects(lab)
-        for i in np.nonzero(ml[1:] < s.skeleton_min_ml)[0] + 1:
-            sl = objs[i - 1]
-            sl2 = tuple(slice(max(a.start - p, 0), a.stop + p) for a, p in zip(sl, pad))
-            p2 = lab[sl2] == i
-            shell = ndi.binary_dilation(p2, structure=ball) & ~p2 & ~bone[sl2]
-            if shell.sum() and (lungs[0][sl2] & shell).sum() / shell.sum() >= CONTRAST_LUNG_SHARE:
-                out[sl2] |= p2
+    out &= ~_shells_in_blood(out, bone, hu, spacing, limit, raw, (lo, hi))
+    out |= _loose_in_lungs(bone, bone & ~out, lungs[0], spacing, s)
     log(f"Left out {out.sum() * np.prod(spacing) / 1000.0:.0f} ml of blood made bright by contrast dye "
         "(heart, aorta and lung vessels)")
     return out
+
+
+def _part_contacts(ws: np.ndarray, spacing) -> tuple[dict, np.ndarray]:
+    """How much face area (mm2) each pair of touching parts shares: {part: {other: area}}, and each
+    part's whole surface."""
+    out: dict = {}
+    n = int(ws.max()) + 1
+    surface = np.zeros(n)
+    for ax in range(3):
+        check()
+        p = np.moveaxis(ws, ax, 0)
+        a, b = p[:-1], p[1:]
+        hit = a != b
+        face = float(np.prod(spacing)) / float(spacing[ax])
+        surface += face * (np.bincount(a[hit], minlength=n) + np.bincount(b[hit], minlength=n))
+        hit &= (a > 0) & (b > 0)
+        lo, hi = np.minimum(a[hit], b[hit]).astype(np.int64), np.maximum(a[hit], b[hit]).astype(np.int64)
+        pairs, count = np.unique(lo * n + hi, return_counts=True)
+        for key, c in zip(pairs.tolist(), count.tolist()):
+            i, j = divmod(key, n)
+            area = out.setdefault(i, {}).get(j, 0.0) + c * face
+            out[i][j] = area
+            out.setdefault(j, {})[i] = area
+    return out, surface
+
+
+def _unevenness(hu: np.ndarray, spacing) -> np.ndarray:
+    """How much the brightness varies from voxel to voxel around each place (a spread, in HU,
+    over about 5 mm within the slice)."""
+    k = [1] + [max(1, int(round(2.0 / v))) * 2 + 1 for v in spacing[1:]]
+    h = hu.astype(np.float32)
+    mu = ndi.uniform_filter(h, k)
+    return np.sqrt(np.maximum(ndi.uniform_filter(h * h, k) - mu * mu, 0))
+
+
+def _despeckled(hu: np.ndarray, box: tuple) -> np.ndarray:
+    """A median-filtered copy (3 voxels wide) of the scan inside `box`: only for measuring brightness,
+    since it also wears down thin bone."""
+    sl = tuple(slice(max(0, a.start - 1), a.stop + 1) for a in box)
+    h = ndi.median_filter(hu[sl].astype(np.float32), size=3)
+    return h[tuple(slice(a.start - b.start, a.start - b.start + a.stop - a.start) for a, b in zip(box, sl))]
+
+
+def _muscle_unevenness(hu: np.ndarray, bone: np.ndarray, spacing) -> float | None:
+    """_unevenness of this scan's own muscle and organs (20 to 110 HU, no fat or bone near), on
+    slices about 6 mm apart: how uneven something with no structure of its own looks in this scan."""
+    k = [1] + [max(1, int(round(2.0 / v))) * 2 + 1 for v in spacing[1:]]
+    found = []
+    for z in range(0, hu.shape[0], max(1, int(round(6.0 / spacing[0])))):
+        check()
+        h = _despeckled(hu, (slice(z, z + 1), slice(0, hu.shape[1]), slice(0, hu.shape[2])))
+        mu = ndi.uniform_filter(h, k)
+        soft = (mu > 20) & (mu < 110) & (ndi.minimum_filter(h, k) > -20)
+        soft[0] &= ~ndi.binary_dilation(bone[z], iterations=2)
+        found.append(_unevenness(h, spacing)[soft])
+    found = np.concatenate(found)
+    return float(np.median(found)) if found.size >= 1000 else None
+
+
+def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noise: float = 30.0,
+                     lungs: tuple | None = None, dye_seen: bool = False, log=None,
+                     info: dict | None = None) -> np.ndarray:
+    """Blood and organs that dye has made about as bright as bone or only a little less: a weakly
+    filled heart and aorta, the kidneys, the spleen, the thyroid. contrast_blood needs a heart
+    chamber clearly brighter than its own edge; this doesn't ask how bright a part is, but how it is
+    built, so it works for weak and uneven dye too, and where the heart isn't in the scan.
+
+    Three things tell them apart, each measured against this scan's own noise:
+    - A bone has a hard shell: brightest DYE_SHELL_MM under its surface, darker again further in
+      (DYE_INNER_MM). Blood and organs have none, and the scan's blur makes them darker at the edge.
+    - The spongy inside of a bone is mottled. Blood and organs are about as even as muscle.
+    - A bone has spots much harder than its inside, even where the scan blurs its shell away.
+    The bone is shared out at its narrowest places (as in contrast_blood). Nothing at all is done
+    unless DYE_PROOF_ML of parts at least contrast_min_mm thick pass all three: no bone does. Unless
+    contrast_blood found dye already (dye_seen), those must be brightest inside too, as blood is, since
+    a vertebra can be even, and its shell nearly lost in thick slices. Then
+    every part with no shell and an even inside is dye (one with hard spots only if it is brightest inside
+    and hardly touches bone). A part with a shell, mottling or hard spots is bone. The rest, too thin to tell or in between, goes
+    with the part it shares the widest contact with (a bone is grown to its neighbors, an organ only
+    touches them), and stays if there is none.
+
+    A scan noisier than DYE_MAX_NOISE is left as it was: there the noise hides a bone's shell and
+    mottling, and bone can't be told from dye.
+    Returns the voxels of `bone` to leave out."""
+    import heapq
+
+    from skimage.morphology import h_maxima
+    from skimage.segmentation import watershed
+    log = log or (lambda *a: None)
+    whole = np.zeros_like(bone)
+    box = _bbox(bone, 4, bone.shape)
+    if box is None or s.contrast_min_mm <= 0 or not noise <= DYE_MAX_NOISE:
+        return whole
+    noise = max(noise, 1.0)
+    everything, all_hu = bone, hu
+    bone, hu, out = bone[box], hu[box], whole[box]      # (out is a view: filling it fills whole)
+    f, sps = _grid(spacing)
+    b = _block_any(bone, f)
+    d = ndi.distance_transform_edt(b, sampling=sps).astype(np.float32)
+    thick = s.contrast_min_mm / 2.0
+    if d.max() < thick:
+        return whole
+    muscle = _muscle_unevenness(all_hu, everything, spacing)
+    if muscle is None:
+        return whole
+    muscle = max(muscle, 0.5)
+    markers, n = ndi.label(h_maxima(d, CONTRAST_SPLIT_MM) & (d >= 2.0), structure=np.ones((3, 3, 3), bool))
+    if n == 0:
+        return whole
+    ws = watershed(-d, markers, mask=b)
+    del markers
+    peak = np.concatenate([[0.0], np.asarray(ndi.maximum(d, ws, np.arange(1, n + 1)))])
+    del d
+    objs = ndi.find_objects(ws)
+    vox_ml = float(np.prod(spacing)) / 1000.0
+    state = np.zeros(n + 1, np.int8)                    # 1 bone, 2 dye, 0 can't tell
+    level, shell_hu, proof_ml, proven, spotted = np.zeros(n + 1), np.zeros(n + 1), 0.0, [], []
+    pad = int(np.ceil(DYE_INNER_MM[1] / min(sps))) + 2
+
+    def part(i, margin=0):
+        """Part i at full size: (its box in the scan, its voxels)."""
+        sl = tuple(slice(max(0, a.start - margin), min(a.stop + margin, ws.shape[j])) for j, a in enumerate(objs[i - 1]))
+        fs = tuple(slice(a.start * q, min(a.stop * q, bone.shape[j])) for j, (a, q) in enumerate(zip(sl, f)))
+        bf = bone[fs]
+        full = (ws[sl] == i).repeat(f[0], 0).repeat(f[1], 1).repeat(f[2], 2)
+        return fs, full[:bf.shape[0], :bf.shape[1], :bf.shape[2]] & bf
+
+    def judge(i):
+        """Whether part i is dye, bone or neither for sure. Returns its volume if it is proof of dye."""
+        fs, mine = part(i, pad)
+        h = _despeckled(hu, fs)
+        # how deep each voxel lies; where the scan ends is no surface
+        depth = ndi.distance_transform_edt(np.pad(bone[fs], 1, mode="edge"), sampling=spacing)[1:-1, 1:-1, 1:-1]
+        deep = mine & (depth >= DYE_INNER_MM[0])
+        inside = h[deep & (depth < DYE_INNER_MM[1])]
+        shell = [h[mine & (depth >= lo) & (depth < hi)] for lo, hi in DYE_SHELL_MM]
+        shell = [float(np.median(q)) for q in shell if q.size >= 20]
+        if inside.size < 20 or not shell:
+            return 0.0
+        level[i] = float(np.median(inside))
+        shell_hu[i] = float(np.percentile(h[mine], 90))
+        rise = (max(shell) - level[i]) / noise
+        uneven = float(np.median(_unevenness(h, spacing)[deep])) / muscle
+        hard = float(np.percentile(h[mine], 95)) - level[i]
+        # (dye is in the bone mask for being bright; a dark inside is there for the walls around it)
+        if level[i] < s.bone_low_hu or rise > DYE_SHELL_RISE[1] or uneven > DYE_UNEVEN[1]:
+            state[i] = 1
+            return 0.0
+        alike = rise <= DYE_SHELL_RISE[0] and uneven <= DYE_UNEVEN[0]
+        if hard > min(DYE_HARD_SPOTS * noise, DYE_HARD_HU):
+            # denser dye in the middle of some dye, or a bone
+            state[i] = 2 if alike and rise <= 0 else 1
+            if state[i] == 2:
+                spotted.append(i)
+        elif alike and np.percentile(h[mine & (depth >= DYE_SHELL_MM[1][0])], 10) >= DYE_DARK_HU:
+            state[i] = 2
+            if peak[i] >= thick and level[i] <= DYE_MAX_HU and (dye_seen or rise <= 0):
+                proven.append(i)
+                return float(mine.sum() * vox_ml)
+        # (else in between, such as a kidney with a dim middle, or partly dark, as an organ and a bone in
+        # one part are: its neighbors decide)
+        return 0.0
+
+    for i in np.nonzero(peak >= thick)[0]:
+        check()
+        proof_ml += judge(int(i))
+    if proof_ml < DYE_PROOF_ML:
+        return whole
+    info = {} if info is None else info
+    info["proven"] = True        # there is dye, whatever is taken out below
+    for i in np.nonzero((peak >= DYE_INNER_MM[0] + 0.5) & (peak < thick))[0]:
+        check()
+        judge(int(i))
+    # what is clearly harder than all of the proven dye is bone, even or not: a piece of solid bone has
+    # no marrow to show (or it is undiluted dye, which is kept, as anything in doubt is)
+    top = DYE_HARDER * max(level[proven])
+
+    def like_bone(h):
+        """Whether brightnesses `h` are too hard for this dye, or dark inside (walls around marrow)."""
+        return np.percentile(h, 90) > top + 2.0 * noise or np.median(h) < s.bone_low_hu
+    state[(state == 2) & (level > top + noise)] = 1
+    for i in np.nonzero(state[1:] == 0)[0] + 1:
+        fs, mine = part(int(i))
+        if mine.any() and like_bone(hu[fs][mine]):
+            state[i] = 1
+    check()
+    touching, surface = _part_contacts(ws, sps)
+    # hard spots in an even part can be denser dye in it, or a bone it is one part with: that has more bone
+    # joined to it
+    for i in spotted:
+        if sum(a for j, a in touching.get(i, {}).items() if state[j] == 1) > DYE_JOINED * surface[i]:
+            state[i] = 1
+    # Soft old bone can have a shell hardly brighter than the dye. Then a rib in one part with the organ it
+    # lies against wouldn't be given back below, and a solid bit of rib looks like an artery. So only proven
+    # dye that touches nothing else goes.
+    bones = shell_hu[(state == 1) & (shell_hu > 0)]
+    if not bones.size or np.median(bones) < top + 2.0 * noise:
+        log("The bones in this scan are hardly brighter than the contrast dye: only dye that touches no bone is left "
+            "out, so organs and blood can still show as bone")
+        info["soft_bone"] = True
+        state[:] = 1
+        state[proven] = 2
+        while True:
+            check()
+            joined = [i for i in np.nonzero(state == 2)[0]
+                      if sum(a for j, a in touching.get(int(i), {}).items() if state[j] == 1) > DYE_TOUCH_MM2]
+            if not joined:
+                break
+            state[joined] = 1
+    todo = [(-area, int(i), j) for i in np.nonzero(state)[0] for j, area in touching.get(int(i), {}).items()]
+    heapq.heapify(todo)
+    while todo:
+        _area, i, j = heapq.heappop(todo)
+        if state[j] == 0:
+            state[j] = state[i]
+            for q, area in touching.get(j, {}).items():
+                if state[q] == 0:
+                    heapq.heappush(todo, (-area, j, q))
+    out[:] = _block_full(state[ws] == 2, f, bone.shape) & bone
+    # a rib lying flat against an organ can come out as one part with it: what is clearly harder than
+    # that organ and joins bone that stays, or is a piece of DYE_BACK_ML by itself, is given back, with the
+    # marrow between its walls (it can be undiluted dye too: that stays, as anything in doubt does)
+    limit = np.where(level > 0, np.minimum(DYE_HARDER * level, top), top) + 2.0 * noise
+    hard = out & (hu > _block_full(limit[ws], f, bone.shape))
+    lab, k = ndi.label(hard, structure=np.ones((3, 3, 3), bool))
+    if k:
+        check()
+        keep = np.bincount(lab.ravel(), minlength=k + 1) * vox_ml >= DYE_BACK_ML
+        keep[1:] |= _labels_hit(lab, k, ndi.binary_dilation(bone & ~out, iterations=2))
+        keep[0] = False
+        back = keep[lab]
+        if back.any():
+            fs = _bbox(back, int(np.ceil(2 * DYE_MARROW_MM / min(spacing))) + 1, back.shape)
+            back = back[fs] | (bone[fs] & ~out[fs])
+            back = ~_grow(~_grow(back, DYE_MARROW_MM, spacing), DYE_MARROW_MM, spacing)
+            out[fs] &= ~back
+    if lungs is not None and lungs[0] is not None:
+        loose = _loose_in_lungs(bone, bone & ~out, lungs[0][box], spacing, s)
+        lab, _k = ndi.label(loose, structure=np.ones((3, 3, 3), bool))
+        for i, sl in enumerate(ndi.find_objects(lab), 1):
+            mine = lab[sl] == i
+            if not like_bone(hu[sl][mine]):
+                out[sl] |= mine
+    if out.any():
+        log(f"Left out {out.sum() * vox_ml:.0f} ml of blood and organs made bright by contrast dye (no hard "
+            "shell, and as even inside as muscle)")
+    return whole
+
+
+def cage_bone(bone: np.ndarray, lungs: tuple | None, spacing) -> np.ndarray:
+    """The part of `bone` that can shape the outline of the rib cage (see deep_in_cage): not a hand or
+    forearm resting on the belly, an elbow beside the body or the front of the hips. With those in it
+    the outline reaches past the belly wall, so the real rib cartilage in that wall would count as deep
+    inside and be left out.
+
+    Ribs hug the lungs, and below the lungs they carry on under them. So the lungs and every piece of
+    bone that comes right up to them are looked at from above, as one shape (their convex hull), and
+    bone more than CAGE_BESIDE_MM outside that shape doesn't count (CAGE_FRONT_MM in the middle, at the
+    height of the lungs: the breastbone can stand well in front of the lungs). Whole pieces of bone, and not just
+    the lungs, so ribs around a lung that is collapsed or full of fluid still count. All of `bone` when
+    less than a whole chest of lung is seen. Works on a coarse copy (about GRID_MM)."""
+    from skimage.morphology import convex_hull_image
+    if lungs is None or lungs[0] is None or not bone.any():
+        return bone
+    lung, (lo, hi) = lungs
+    if (hi - lo) * spacing[0] < 150.0:            # not a whole chest: can't judge
+        return bone
+    f, sps = _grid(spacing)
+    run = slice(lo // f[0], -(-hi // f[0]))
+    b = _block_any(bone, f)
+    lg = _block_any(lung, f)[run]
+    lab, n = ndi.label(b[run], structure=np.ones((3, 3, 3), bool))
+    by_lung = np.concatenate([[False], _labels_hit(lab, n, _grow(lg, SHOULDER_NEAR_MM, sps))])
+    check()
+    seen = (lg | by_lung[lab]).any(0)
+    beside = ndi.distance_transform_edt(~convex_hull_image(seen), sampling=sps[1:])
+    xs = np.nonzero(seen.any(0))[0]
+    middle = np.abs(np.arange(b.shape[2]) - (xs[0] + xs[-1]) / 2.0) * sps[2] <= CAGE_FRONT_HALF_MM
+    far = np.repeat((beside > CAGE_BESIDE_MM)[None], b.shape[0], 0)
+    far[run] = beside > np.where(middle, CAGE_FRONT_MM, CAGE_BESIDE_MM)
+    if not (b & far).any():
+        return bone
+    return bone & ~_block_full(far, f, bone.shape)
 
 
 def deep_in_cage(bone: np.ndarray, limits: tuple | None, spacing, inset_mm: float) -> np.ndarray:
@@ -2026,8 +3595,10 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
 
     Each correction, including ridge walls, fitted discs and marrow changes,
     is marked in 'fixes' (FIX_* codes, 0 elsewhere), where it is still
-    that tissue at the end. Marking changes nothing in the masks: taking the marked
-    voxels back out gives the model as found, before the fixes, from the same search."""
+    that tissue at the end. Marking changes nothing in the masks: taking the guesses among
+    them (see guessed) back out gives the model as found, from the same search. The walls
+    traced on the scan and the marrow behind seen bone (walled_in_marrow, counted under
+    'as_found') are marked too, but stay in that model."""
     from . import repair
     s = s or Settings()
     log = log or (lambda *a: None)
@@ -2094,16 +3665,25 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     lungs = find_lungs(med, body, spacing)
     limits = rib_cage_limits(med, body, spacing, lungs=lungs)
     fixes = np.zeros(hu.shape, np.uint8)
+    followed = np.zeros(body.shape, bool)
     bone = bone_mask(hu_b, body, spacing, s, hu_thin=hu_t, hu_raw=med, thin_mm=blur or 0.0, limits=limits,
-                     fixes=fixes)
+                     fixes=fixes, followed=followed)
     del hu_t
     show(bone=bone)
     left_out = {"shoulders_ml": 0.0, "dye_ml": 0.0, "contrast_ml": 0.0}
     dropped = np.zeros_like(bone)        # bone left out of the model (still kept out of the cartilage)
     contrast_found = None                # blood made bright by contrast dye, if any
+    organs = None                        # what dye_filled_parts took out, if anything (see deep_in_cage below)
+    dye_info = {}                        # what dye_filled_parts saw
     if s.contrast_min_mm > 0:
         step(0.3, "Checking for contrast dye in the heart and blood vessels")
-        blood = contrast_blood(bone, med, lungs, spacing, s, noise=estimate_noise(med, body, spacing), log=log)
+        blood = contrast_blood(bone, med, lungs, spacing, s, noise=estimate_noise(med, body, spacing), log=log,
+                               raw=hu)
+        check()
+        # ...and what that misses: weakly filled blood, and organs that take up dye
+        organs = dye_filled_parts(bone & ~blood, med, spacing, s, noise=estimate_noise(med, body, spacing),
+                                  lungs=lungs, dye_seen=bool(blood.any()), log=log, info=dye_info)
+        blood |= organs
         if blood.any():
             bone &= ~blood
             dropped |= blood
@@ -2123,7 +3703,9 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     show(bone=bone)
     if metal.any() and dropped.any():
         metal, metal_info = _metal_left_out(metal, dropped, contrast_found, spacing, metal_info, log)
-    dye_scan = contrast_found is not None
+    # dye seen, whether or not anything was taken out: the steps that follow faint walls keep off such scans
+    dye_out = contrast_found is not None
+    dye_scan = dye_out or bool(dye_info.get("proven"))
     contrast_found = None
     # Average cartilage only with lean soft tissue: bright bone, or dark fat and lung
     # next to it, would otherwise pull its brightness up or down.
@@ -2131,7 +3713,12 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     not_bone = ~_grow(bone | dropped, 2.0, spacing) & body & (med > -30)
     tissue = hu_b > -20          # cartilage is never fat or air, even at its edges
     # ...nor deep inside the rib cage (heart, liver, stomach)
-    inside = deep_in_cage(bone, limits, spacing, s.cage_inset_mm) if s.cage_inset_mm > 0 else None
+    # (Organs taken out of the bone above still count for its outline: without them it shrinks, and the liver
+    # around a taken-out vessel or kidney would no longer be inside, and pass for cartilage.)
+    # (An arm or hand lying on the belly does not: see cage_bone.)
+    inside = deep_in_cage(cage_bone(bone if organs is None else bone | organs, lungs, spacing), limits, spacing,
+                          s.cage_inset_mm) if s.cage_inset_mm > 0 else None
+    del organs
     if limits is not None:
         z0, z1, x0, x1 = limits
         if z0 > 0 or z1 < hu.shape[0]:
@@ -2160,7 +3747,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     else:
         cart_src = med
     if s.cart_thin_max_ml > 0:
-        if np.isfinite(grain) and grain <= s.cart_thin_noise_hu:
+        if np.isfinite(grain) and grain <= s.cart_thin_grainy_hu:
             light = hu_e
         else:
             log(f"Scan too grainy to look for very thin cartilage (noise {grain:.0f} HU after a light blur)")
@@ -2177,22 +3764,25 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     del cart_src
     if not (compensate and s.find_discs):
         del not_bone
+    tips = np.zeros_like(bone)
     cart, cart_level = cartilage_mask(hu_c, body, bone, spacing, s, seeds_vox, log=log, tissue=tissue,
-                                      limits=limits, hu_light=light, exclude=dropped, inside=inside)
+                                      limits=limits, hu_light=light, exclude=dropped, inside=inside, tips=tips,
+                                      grainy=grain > s.cart_thin_noise_hu, hu=hu)
     show(bone=bone, cartilage=cart)
     step(0.62, "Tracing the edges of the cartilage")
+    edge_level = cart_level
     box = _bbox(cart, int(np.ceil(s.cart_edge_band_mm / min(spacing))) + 3, cart.shape)
     if s.cart_edge_smooth_mm and box is not None:
         # A strong blur finds cartilage reliably in noise but smears its edges. Re-trace
         # them on a lightly blurred copy, close to what was found, at half height:
         # halfway between the cartilage and the tissue around it.
-        c3, e3, t3 = cart[box], hu_e[box], tissue[box] & ~bone[box] & ~dropped[box]
+        # (The thin tips have their own edge level, see trace_tips, and don't move this one.)
+        c3, e3, t3 = cart[box] & ~tips[box], hu_e[box], tissue[box] & ~bone[box] & ~dropped[box]
         if inside is not None:
             t3 &= ~inside[box]
         band = ndi.binary_dilation(c3, structure=_ball(_mm_to_vox(s.cart_edge_band_mm, spacing)))
         core = ndi.binary_erosion(c3, structure=_ball(_mm_to_vox(1.0, spacing)))
         ring = _grow(c3, 3.0, spacing) & ~_grow(c3, 1.0, spacing) & t3 & body[box]
-        edge_level = cart_level
         if core.sum() > 50 and ring.sum() > 50:
             edge_level = max(s.cart_faint_min_hu or cart_level,
                              (float(np.median(e3[core])) + float(np.median(e3[ring]))) / 2)
@@ -2206,7 +3796,11 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             keep[np.unique(lab[core | (c3 & ~band)])] = True
             keep[0] = False
             c3 = keep[lab]
-        del lab, core, edge, ring
+        if tips[box].any():
+            # (hu_e leaves fat out of its average, so a thin layer of fat only shows on the plain blur)
+            c3 = trace_tips(c3, cart[box], tips[box], e3, hu[box],
+                            t3 & body[box] & (hu_b[box] >= CART_FAT_EDGE_HU), spacing, s, edge_level)
+        del lab, core, edge, ring, tips
         cart = np.zeros_like(cart)
         cart[box] = c3
         del band, c3, e3, t3
@@ -2226,7 +3820,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         gaps_open = repair.open_gaps(cart, hu_e, spacing, s.bridge_cart_mm, s.bridge_cart_hu, bone)
         log(f"Left {len(gaps_open)} short gap(s) in the cartilage open")
     before = bone
-    bone = seal_rib_ends(bone, cart, med, body, spacing, s)
+    bone = seal_rib_ends(bone, cart, med, body, spacing, s, hu_b)
     fixes[bone & ~before] = FIX_SEALED          # never into cartilage (see seal_rib_ends)
     del before
     cart &= ~bone
@@ -2254,8 +3848,10 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             del not_bone
     discs = disc_mask(hu_c, body, bone, spacing, s) if s.find_discs else np.zeros_like(bone)
     del hu_c
+    layers = was_bone = None
     if s.find_discs and s.disc_layer_depth_hu > 0:
         layers = dark_disc_layers(med, bone, body, spacing, s, known=discs)
+        was_bone = layers & bone
         if layers.any():
             bone &= ~layers
             discs |= layers
@@ -2265,23 +3861,36 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     if s.find_discs and s.find_vertebrae:
         step(0.86, "Finding the vertebrae and the thin discs between them")
         from . import spine
-        thin, marrow, joints, spine_notes = spine.find_joints(med, bone, discs, spacing, log=log)
+        line = np.zeros_like(bone)
+        thin, marrow, joints, spine_notes = spine.find_joints(med, bone, discs, spacing, log=log, layers=layers,
+                                                              lines=line)
         if marrow.any():
-            fixes[marrow] = FIX_MARROW | FIX_WAS_DISC
+            # no disc in the model as found either: the scan shows no end plates there. What was
+            # bone until the search for dark layers is simply bone again, and what was an open gap
+            # as dark as soft tissue is one again
             discs &= ~marrow
+            if was_bone is not None:
+                marrow &= ~(layers & ~was_bone & (med < PASSAGE_HU))
+            fixes[marrow if was_bone is None else marrow & ~was_bone] = FIX_MARROW
             bone |= marrow
+        if line.any():
+            # the dark line between two end plates, as the scan shows it: disc, not a guess
+            line &= ~(discs | cart | dropped)
+            bone &= ~line
+            fixes[line] = 0
+            discs |= line
         if thin.any():
             # Restore only original tissue when a fitted pad is turned off.
             # A previous fill under the pad was itself a fix, not observed bone.
             changed = thin & ~discs
             old = fixes[changed]
             restore = old & (FIX_WAS_CARTILAGE | FIX_WAS_DISC)
-            restore[(old == 0) & bone[changed]] = FIX_WAS_BONE
+            restore[((old == 0) | (old == FIX_WALL)) & bone[changed]] = FIX_WAS_BONE
             fixes[changed] = FIX_PAD | restore
             bone &= ~thin
             discs |= thin
             del changed
-        del thin, marrow
+        del thin, marrow, layers, was_bone, line
         show(bone=bone, cartilage=cart, discs=discs)
     if discs.any():
         log(f"Found {ndi.label(discs, np.ones((3, 3, 3), bool))[1]} spinal discs")
@@ -2313,6 +3922,21 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
                        if lo * spacing[0] <= n["from_mm"] and n["to_mm"] < hi * spacing[0]]
     for n in spine_notes:
         log("Worth a look: " + n["text"])
+    closed = None
+    if s.thin_wall_reach_mm > 0 and s.thin_wall_hu > 0 and blur is not None:
+        if dye_scan:
+            log("Contrast dye found: faint bone shells are not completed, as organs bright with dye look the same")
+        else:
+            kept = slice(*z_range) if z_range is not None else slice(None)
+            shells, closed = np.zeros_like(bone), np.zeros_like(bone) if s.fill_marrow else None
+            shells[kept] = closed_shells(med[kept], bone[kept], fixes[kept],
+                                         (cart | discs | calc | metal | dropped)[kept], body[kept], spacing,
+                                         s.front_marrow_max_mm, closed[kept] if closed is not None else None)
+            bone |= shells
+            fixes[shells] = FIX_WALL
+            log(f"Thin bone shells completed where the scan shows them closed: {shells.sum() * vox_ml:.2f} ml")
+            del shells
+            show(bone=bone, cartilage=cart, discs=discs, calcium=calc, metal=metal)
     hollows = {"filled": 0, "filled_ml": 0.0, "left": 0, "left_ml": 0.0}
     if s.fill_marrow and s.fill_sealed_ml > 0:
         # last of all, so the hollows sealed in by every step before (and by the height kept) are found
@@ -2331,9 +3955,23 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
                 "to be marrow")
         del sealed
         show(bone=bone, cartilage=cart, discs=discs, calcium=calc, metal=metal)
+    walls_out = {"ml": 0.0, "cartilage_ml": 0.0}
+    drop = unbacked_walls(bone, fixes, followed)
+    if drop.any():
+        bone &= ~drop
+        fixes[drop] = 0
+        again = cartilage_under_walls(drop, cart, bone, med, spacing, max(cart_level, edge_level), s.cart_hi_hu)
+        cart |= again
+        walls_out = {"ml": round(float(drop.sum() * vox_ml), 3), "cartilage_ml": round(float(again.sum() * vox_ml), 3)}
+        log(f"Left out {walls_out['ml']:.2f} ml of thin wall with no marrow behind it. {walls_out['cartilage_ml']:.2f} ml of "
+            "that reads as cartilage on the scan and is cartilage in the model; the rest is empty")
+        show(bone=bone, cartilage=cart, discs=discs, calcium=calc, metal=metal)
+    del followed, drop
     step(0.98, "Checking for loose pieces")
     loose = repair.loose_pieces(cart, bone, spacing)
     warnings = scan_warnings(grain, float(cart.sum() * vox_ml), description)
+    if dye_scan:
+        warnings += dye_warnings(dye_info.get("soft_bone", False), took_out=dye_out)
     if compensate:
         warnings.append("Automatic noise compensation was applied to cartilage. It can change thin tips "
                         "and gaps. Check the slices or turn it off and compare.")
@@ -2353,12 +3991,39 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     kind = fixes & FIX_KIND
     fixes[((kind == FIX_PAD) & ~discs) | ((kind != FIX_PAD) & ~bone)] = 0
     del kind
+    # Last, with everything else settled: the marrow behind bone the scan shows is inferred from it.
+    # Only in the slices kept: like the scan's own ends, that cut is no opening.
+    kept = slice(*z_range) if z_range is not None else slice(None)
+    fixes[kept][dim_walls(med[kept], bone[kept], cart[kept], fixes[kept], spacing, blur or 0.0)] = FIX_WALL
+    ribtrace.mark_walls(hu, bone, cart, calc | metal, fixes, kept, spacing, dye_scan, log)      # the ribs' faint walls, by evidence added up
+    fixes[kept][walls_in_breaks(med[kept], bone[kept], fixes[kept], spacing, blur or 0.0)] = FIX_FILLED
+    marrow, as_found = walled_in_marrow(bone[kept], fixes[kept], metal[kept], spacing, s.min_bone_ml,
+                                        med[kept], _front_limit(body))
+    fixes[kept][marrow] = FIX_INSIDE
+    if closed is not None:
+        marrow = ring_marrow(closed[kept], (bone & ~guessed(fixes))[kept], bone[kept],
+                             (cart | discs | calc | metal | dropped)[kept], med[kept], spacing, s.front_marrow_max_mm,
+                             s.disc_max_height_mm if s.find_discs else 0.0)
+        # (some of it can be filling the step above left out: count it once, where it is now)
+        again = marrow & np.isin(fixes[kept] & FIX_KIND, (FIX_FILLED, FIX_SEALED, FIX_MARROW)) & ((fixes[kept] & FIX_WAS_DISC) == 0)
+        as_found["left_out_ml"] = round(max(as_found["left_out_ml"] - float(again.sum() * vox_ml), 0.0), 2)
+        as_found["inferred_ml"] = round(as_found["inferred_ml"] + float(marrow.sum() * vox_ml), 2)
+        del again
+        bone[kept] |= marrow
+        fixes[kept][marrow] = FIX_INSIDE
+        log(f"Colored in more marrow space, inside seen bone the filling had not reached: {marrow.sum() * vox_ml:.2f} ml")
+    del marrow, closed
+    log(f"As found: {as_found['inferred_ml']:.0f} ml of marrow space inside seen bone is colored in (inferred from the "
+        f"bone round it, not seen itself). {as_found['left_out_ml']:.0f} ml of other filled bone is left out; it meets open "
+        f"tissue at {as_found['openings']} place(s)")
     return {"bone": bone, "cartilage": cart, "discs": discs, "calcium": calc, "metal": metal, "metal_info": metal_info,
             # metal at the skin or outside the body (skin markers, ECG leads): (N, 3) z/y/x voxels
             "skin_metal": skin_vox,
             # possible skin markers that aren't metal (oil capsules, plastic markers): (N, 3) z/y/x voxels
             "skin_markers": markers, "markers_info": markers_info,
-            "body": body, "fixes": fixes, "sealed_hollows": hollows,
+            "body": body, "fixes": fixes, "sealed_hollows": hollows, "as_found": as_found,
+            # thin walls taken out again, and how much of them is cartilage instead (see cartilage_under_walls)
+            "walls_left_out": walls_out,
             "repairs": repairs, "cartilage_gaps_open": gaps_open,
             # where one vertebra meets the next (see spine.find_joints), and places on the spine worth a look
             "spine_joints": joints, "spine_notes": spine_notes, "loose_cartilage": loose, "left_out": left_out, "warnings": warnings,
@@ -2372,6 +4037,25 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
 
 SOFT_SERIES_HINT = ("If the scan came with other series, open the soft-tissue one instead (often named CHEST, "
                     "STANDARD, SOFT TISSUE, MEDIASTINUM or BODY, not LUNG or BONE).")
+
+
+def dye_warnings(soft_bone: bool = False, took_out: bool = False) -> list[str]:
+    """What to say about every scan with contrast dye in the blood: organs can still show, whole ones where the
+    bones are hardly brighter than the dye (soft_bone), and real bone can be missing if any blood or organ was
+    taken out of the bone (took_out)."""
+    out = ["This scan has contrast dye in the blood. Dye can make organs, muscle and blood vessels as bright as bone "
+           "or cartilage, so pieces of them, even large ones, can still be in the model (such as the liver, a kidney, "
+           "the spleen, the thyroid or a big blood vessel). Beside the ribs, such a piece can look like rib cartilage. "
+           "Compare the model with the slices, and remove what doesn't belong with Delete piece or Erase."]
+    if took_out:
+        out[0] += (" ribprint takes dye-filled blood out of the bone. Where that blood is about as bright as the bone, "
+                   "real bone beside it (ribs, spine, breastbone) can be missing from the model. So a missing or "
+                   "cut-off bone there may be a mistake of this app, not something in the body. Add what is missing "
+                   "with Paint.")
+    if soft_bone:
+        out.append("The bones in this scan are hardly brighter than the contrast dye. To keep real bone from being taken "
+                   "out, organs and blood vessels were mostly left in, so whole ones can show as bone.")
+    return out
 
 
 def metal_warnings(dye_scan: bool) -> list[str]:

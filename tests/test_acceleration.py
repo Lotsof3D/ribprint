@@ -710,7 +710,8 @@ def test_app_says_what_the_search_ran_on():
         assert not any("GPU" in line or "NVIDIA" in line for line in cpu_log), cpu_log
         with card() as fake:
             gpu, seen, log = run("gpu", tmp, fake)
-        assert np.array_equal(cpu.auto, gpu.auto) and np.array_equal(cpu.fixes, gpu.fixes)
+        assert np.array_equal(cpu.auto, gpu.auto) and np.array_equal(cpu.auto_fixed, gpu.auto_fixed)
+        assert np.array_equal(cpu.fixes, gpu.fixes)
         done = gpu.compute
         assert done["device"] == FakeCuda.NAME and done["blur"] > 0 and done["grow"] > 0 and "reason" not in done
         assert gpu.status()["compute"] == done

@@ -94,6 +94,7 @@ def test_files_and_privacy():
         assert one.is_watertight and one.is_winding_consistent
         assert np.allclose(one.extents, rep["single_colour"]["size_mm"], atol=0.051)
         assert set(rep["fixes_ml"]) == set(segment.FIX_NAMES.values()) and rep["fixes_ml"]["filled"] > 0
+        assert rep["model"] == "with the automatic fixes"
         for f in os.listdir(out):
             data = open(os.path.join(out, f), "rb").read()
             if f.endswith(".3mf"):                      # zipped: check what's inside
@@ -295,6 +296,740 @@ def test_thin_cartilage_and_hollow_rib_ends(verbose=False):
     assert r["bone_holes"] <= 4
 
 
+def _thin_tip(sz=2.0, beside=None, gap=None, seed=5):
+    """A rib with an even 10 mm cartilage and, under it, a second rib whose cartilage tapers to a tip
+    4 mm thick, in muscle. The two lie 12 mm apart, or `gap` mm along the last 30 mm.
+    beside: a slab of muscle this bright (HU) lies right behind the tip.
+    Returns (scan, spacing, the even cartilage, the tapering one, column positions in mm)."""
+    sp = (sz, 0.8, 0.8)
+    shape = (int(76 / sz), 130, 190)
+    z, y, x = (np.arange(n, dtype=np.float32).reshape([-1 if a == i else 1 for i in range(3)]) * sp[a]
+               for a, n in enumerate(shape))
+    apart = 12.0 if gap is None else gap
+    root = 45.0 - 12.0 - apart if gap is not None else 45.0 - apart - 5.0      # its middle where it leaves the rib
+    r = np.interp(x, [62, 90, 130], [5.0, 2.2, 2.0])
+    mid = np.interp(x, [62, 90, 130], [root, 45.0 - apart - 2.2, 45.0 - apart - 2.0])
+    even = ((z - 50) ** 2 + (y - 24) ** 2 <= 25) & (x >= 62) & (x < 130)
+    tip = ((z - mid) ** 2 + (y - 24) ** 2 <= r ** 2) & (x >= 62) & (x < 125)
+    hu = np.full(shape, -1000.0, np.float32)
+    hu[:, 8:122] = -90.0
+    hu[:, 14:46] = 50.0
+    hu[:, 46:116] = 45.0
+    if beside is not None:
+        hu[(np.abs(z - mid) < 12) & (y > 24) & (y < 36) & (x > 88)] = beside
+    hu[even | tip] = 112.0
+    for q in (50.0, root):                                     # the two ribs, back to the backbone
+        hu[((z - q) ** 2 + (y - 24) ** 2 <= 49) & (x < 62)] = 420.0
+        hu[(np.abs(z - q) < 7) & (x < 25) & (y > 20) & (y < 75)] = 420.0
+    hu[:, 80:110, 20:60] = 300.0
+    hu = ndi.gaussian_filter(hu, [0.35, 0.6, 0.6])
+    grain = ndi.gaussian_filter(np.random.default_rng(seed).standard_normal(shape, dtype=np.float32), 0.6)
+    return hu + grain * (9.0 / grain.std()), sp, even, tip, x
+
+
+def test_tapering_cartilage_is_followed_to_its_tip():
+    """A rib cartilage gets thinner toward its tip, and on the strong blur a tip 4 mm thick fades
+    into the muscle around it. The lightly blurred copy shows it, but what it showed was dropped wherever
+    it touched cartilage already found, which is just where a tip begins: on a real scan with 2 mm
+    slices the lowest cartilages stopped 25 to 30 mm short."""
+    for sz in (0.8, 1.5, 2.0, 3.0):
+        hu, sp, even, tip, x = _thin_tip(sz)
+        found = segment.segment(hu, sp)["cartilage"]
+        end = tip & (x > 90)
+        assert (found & end).sum() > 0.65 * end.sum(), sz
+        assert x[0, 0, np.nonzero((found & tip).any(axis=(0, 1)))[0].max()] > 118.0, sz     # its last mm too
+        off = ndi.distance_transform_edt(~(even | tip), sampling=sp) > 1.5
+        assert (found & off).sum() * np.prod(sp) / 1000 < 0.05, sz                          # and nothing else
+
+
+def test_muscle_beside_a_cartilage_tip_is_not_taken():
+    """Muscle a little brighter than usual lies right behind the tip: the tip is found, the muscle is not."""
+    hu, sp, even, tip, x = _thin_tip(2.0, beside=68.0)
+    found = segment.segment(hu, sp)["cartilage"]
+    end = tip & (x > 90)
+    assert (found & end).sum() > 0.65 * end.sum()
+    off = ndi.distance_transform_edt(~(even | tip), sampling=sp) > 2.0
+    assert (found & off).sum() * np.prod(sp) / 1000 < 0.1
+
+
+def test_a_followed_tip_does_not_join_the_next_cartilage():
+    """The tip runs 3 mm from the next rib's cartilage. It is found, and the gap stays open."""
+    for sz in (0.8, 1.5, 2.0, 3.0):
+        hu, sp, even, tip, x = _thin_tip(sz, gap=3.0)
+        found = segment.segment(hu, sp)["cartilage"]
+        end = tip & (x > 90)
+        assert (found & end).sum() > 0.6 * end.sum(), sz
+        lab, _ = ndi.label(found, structure=np.ones((3, 3, 3)))
+        assert not np.intersect1d(np.unique(lab[found & even]), np.unique(lab[found & tip])).size, sz
+
+
+def test_what_passes_for_thin_cartilage():
+    """What a thin piece as bright as cartilage must also be: brighter than all that lies around it, even
+    all through, and not a gap between parts of something bigger already taken for cartilage."""
+    s = segment.Settings()
+    z, y, x = np.ogrid[:24, :40, :60]
+    r = np.hypot(z - 12, y - 20)
+    bar = np.broadcast_to((r <= 3.5) & (x > 10) & (x < 50), (24, 40, 60)).copy()
+    none, tissue = np.zeros_like(bar), np.ones_like(bar)
+    light = np.where(bar, 105.0, 45.0).astype(np.float32)
+    grain = np.random.default_rng(2).normal(0, 12, bar.shape).astype(np.float32)
+
+    def passes(known=none, light=light, hu=light + grain):
+        return segment._like_cartilage(bar, known, light, tissue, (1.0, 1.0, 1.0), s, hu, 1.25 * 12.0)
+    assert passes()
+    assert not passes(light=np.where(bar, light, np.where(y > 20, 95.0, light)))       # lit muscle on one side
+    hollow = np.where(bar & (r <= 2.0), 55.0, np.where(bar, 170.0, 45.0)).astype(np.float32)
+    assert not passes(hu=hollow + grain)                                              # a rib's thin-walled end
+    wrapped = np.broadcast_to((r > 3.5) & (r < 9) & (y > 15), bar.shape)
+    assert not passes(known=wrapped)
+    # bone at its end is what cartilage has; bone all along it is a soft pocket in a bone
+    end = np.broadcast_to((r < 7) & (x <= 10), bar.shape)
+    along = np.broadcast_to((r > 3.5) & (r < 7) & (y > 20), bar.shape)
+    for bone, fine in ((end, True), (along, False)):
+        assert segment._like_cartilage(bar, none, light, tissue & ~bone, (1.0, 1.0, 1.0), s, light + grain, 15.0,
+                                       bone) == fine
+
+
+def test_a_small_clump_on_cartilage_is_not_a_tip_in_a_grainy_scan():
+    """In a grainy scan, clumps of noise in muscle up to 0.3 ml are as bright as thin cartilage. One that
+    touches cartilage is no tip there. A tip of a real one's size is still followed."""
+    s = segment.Settings()
+    z, y, x = np.ogrid[:40, :40, :80]
+    r = np.hypot(z - 20, y - 20)
+    cart = np.broadcast_to((r <= 5) & (x > 5) & (x < 30), (40, 40, 80)).copy()
+    for end, least, taken in ((38, segment.CART_GRAINY_MIN_ML, False), (38, 0.0, True),
+                              (60, segment.CART_GRAINY_MIN_ML, True)):
+        tip = np.broadcast_to((r <= 2.5) & (x >= 30) & (x < end), cart.shape)
+        img = np.where(cart | tip, 105.0, 45.0).astype(np.float32)
+        light, _ = ndi.label(cart | tip)
+        out = segment.thin_tips(light, cart, img, np.ones_like(cart), (1.0, 1.0, 1.0), s, 85.0, 40, least_ml=least)
+        assert out.any() == taken, (end, least)
+        assert not (out & ~tip).any()
+
+
+def _open_depth(found, start, way, sp, radius=1.0, most=20.0):
+    """How far (mm) a thin probe goes in from `start` along `way` (z, y, x mm) before it meets `found`."""
+    way = np.asarray(way, float) / np.linalg.norm(way)
+    side = np.cross(way, [0.3, 0.5, 0.8])
+    side /= np.linalg.norm(side)
+    up = np.cross(way, side)
+    for d in np.arange(0, most, 0.4):
+        for a, b in ((0, 0), (radius, 0), (-radius, 0), (0, radius), (0, -radius)):
+            p = np.round((np.asarray(start) + d * way + a * side + b * up) / np.asarray(sp)).astype(int)
+            if found[tuple(p)]:
+                return float(d)
+    return most
+
+
+def test_rib_ends_as_found(verbose=False):
+    """The model as found holds everything the scan shows (make_phantom_ends.py): a front rib
+    end with bone all the way round its dark marrow is solid in it. One with no front wall, or
+    with a hole about 6 mm wide in its side, is open right into its marrow, and nothing guessed
+    is in it. With slices of 2.4 mm a closed one can come out open too, never the other way
+    round. Ribs join neither each other nor the breastbone, and the cartilage
+    stays cartilage, in both models."""
+    import make_phantom_ends as E
+    for slices in (1, 2, 3):
+        vol, truth, tubes = E.build(slices=slices)
+        sp = (E.SP[0] * slices, *E.SP[1:])
+        m = segment.segment(vol, sp)
+        bone, fixes = m["bone"], m["fixes"]
+        found = bone & ~segment.guessed(fixes)
+        kind = fixes & segment.FIX_KIND
+        assert set(np.unique(kind[found]).tolist()) <= {0, segment.FIX_WALL, segment.FIX_INSIDE}
+        assert m["as_found"]["openings"] > 0 and segment.fixes_ml(fixes, sp)["inside"] > 1
+        for name, side, back, front in E.ribs():
+            tube = tubes[(name, side)]
+            marrow = tube & (truth == 3)
+            share, fixed = found[marrow].mean(), bone[marrow].mean()
+            way = (front - back) / np.linalg.norm(front - back)
+            if name == "open":
+                depth = _open_depth(found, front + 1.0 * way, -way, sp)
+            elif name == "window":
+                mid = back + 0.6 * (front - back)
+                out = np.array([-1.0, 0, 0]) + way[0] * way           # straight out of the side, downward
+                out /= np.linalg.norm(out)
+                depth = _open_depth(found, mid + (E.RADIUS + 0.5) * out, -out, sp)
+            else:
+                depth = 0.0
+            if verbose:
+                print(f"{sp[0]:.1f} mm slices, {name} rib end: {share:.0%} of its marrow as found, {fixed:.0%} with "
+                      f"the fixes, open {depth:.1f} mm deep")
+            assert fixed > 0.94, (name, side, fixed)
+            if name == "closed":
+                assert share > 0.98 or slices == 3, (name, side, share)
+            else:
+                assert depth > 8 and share < 0.25, (name, side, depth, share)     # right across the marrow
+        # each rib's front half is a piece of its own, and so is the breastbone
+        for mask in (found, bone):
+            lab, _ = ndi.label(mask[:, :62], np.ones((3, 3, 3)))
+            sizes = np.bincount(lab.ravel())[1:] * np.prod(sp) / 1000
+            assert (sizes > 0.3).sum() == 7, sizes
+        cart = truth == 2
+        assert (m["cartilage"] & cart).sum() > 0.85 * cart.sum() and (bone & cart).sum() < 0.06 * cart.sum()
+
+
+def test_openings_in_a_wall_stay_open(verbose=False):
+    """walled_in_marrow on bare tubes at many slants: a closed one is solid. An open end or a hole
+    6 mm wide in the side opens all of the marrow. A slit too narrow for that stays open past the
+    wall and empties the marrow near it only. No filled voxel can hold up another, metal plugs a hole,
+    cartilage isn't, two bones are never tied together, and the cut ends of the scan are no opening."""
+    sp = (0.8, 0.8, 0.8)
+    grid = np.meshgrid(*[(np.arange(70) - 35) * 0.8] * 3, indexing="ij")
+    none = np.zeros((70, 70, 70), bool)
+    rng = np.random.default_rng(4)
+
+    def run(seen, marrow, hard=none):
+        fixes = np.where(marrow, segment.FIX_FILLED, 0).astype(np.uint8)
+        return segment.walled_in_marrow(seen | marrow, fixes, hard, sp, 0.05)
+
+    for axis in [(1, 0, 0), (0, 1, 1), (1, 1, 1), *rng.normal(size=(3, 3))]:
+        a = np.asarray(axis, float) / np.linalg.norm(axis)
+        u = np.cross(a, [1, 0.3, 0.2])
+        u /= np.linalg.norm(u)
+        v = np.cross(a, u)
+        along, p, q = (sum(g * w for g, w in zip(grid, d)) for d in (a, u, v))
+        away = np.hypot(p, q)
+        tube, inner = (away <= 6.5) & (np.abs(along) <= 17), (away <= 5.2) & (np.abs(along) <= 15.7)
+        holes = {"closed": none, "open end": (along > 15.7) & (away <= 5.2),
+                 "side hole": (np.abs(along) <= 3) & (np.abs(q) <= 3) & (p > 0),
+                 "slit": (np.abs(along) <= 8) & (np.abs(q) <= 1.3) & (p > 0)}
+        for name, hole in holes.items():
+            marrow = tube & (inner | hole)
+            keep, info = run(tube & ~marrow, marrow)
+            share = keep[marrow].mean()
+            assert not (keep & ~marrow).any()
+            if name == "closed":
+                assert share == 1 and info["openings"] == 0, (axis, share, info)
+                continue
+            assert info["openings"] >= 1 and (0.7 < share < 1 if name == "slit" else share < 0.1), (name, axis, share)
+            start, way = (17.5 * a, -a) if name == "open end" else (7.0 * u, -u)
+            depth = _open_depth(keep, start + 35 * 0.8, way, sp, 0.5)
+            if verbose:
+                print(f"{name}, axis {np.round(a, 2)}: {share:.0%} of the marrow kept, open {depth:.1f} mm deep")
+            assert depth > {"open end": 19.0, "side hole": 11.0, "slit": 1.3}[name], (name, axis, depth)
+
+    # straight up: the wall missing over the end, closed by metal, by cartilage, or by the scan's own end
+    z, y, x = grid
+    away = np.hypot(y, x)
+    wall = (away <= 6.5) & (away > 5.2) & (z <= 10) & (z >= -17) | (away <= 6.5) & (z < -15.7) & (z >= -17)
+    marrow = (away <= 5.2) & (z <= 10) & (z >= -15.7)
+    lid = (away <= 6.5) & (z > 10) & (z < 13)
+    assert run(wall, marrow, lid)[0][marrow].all()                   # metal: seen, so a wall
+    assert not run(wall, marrow)[0][marrow & (z > 5) & (away < 3)].any()    # cartilage or nothing there: open
+    top = int(np.flatnonzero((z[:, 0, 0] <= 10))[-1]) + 1
+    keep, info = segment.walled_in_marrow((wall | marrow)[:top], np.where(marrow, 1, 0).astype(np.uint8)[:top],
+                                          none[:top], sp, 0.05)
+    assert keep[marrow[:top]].all() and info["openings"] == 0        # the scan stops there
+    # filled right through the first slice, solid in the last (this crashed), and every ml counted once
+    solid = np.ones((12, 20, 20), bool)
+    first = np.zeros(solid.shape, np.uint8)
+    first[:7] = segment.FIX_FILLED
+    keep, info = segment.walled_in_marrow(solid, first, np.zeros_like(solid), (1.0, 1.0, 1.0), 0.05)
+    assert abs(info["inferred_ml"] + info["left_out_ml"] - 2.8) < 0.011 and info["left_out_ml"] >= 0, info
+    # two bones with a filled space between them, sealed all round: never tied together
+    shell = (np.maximum(np.maximum(np.abs(z), np.abs(y)), np.abs(x)) <= 12)
+    space = np.maximum(np.maximum(np.abs(z), np.abs(y)), np.abs(x)) <= 10
+    core = np.maximum(np.maximum(np.abs(z), np.abs(y)), np.abs(x)) <= 5
+    keep, _ = run(shell & ~space | core, space & ~core)
+    assert keep.any() and ndi.label(shell & ~space | core | keep, np.ones((3, 3, 3)))[1] == 2
+    # a bone broken right through, a crack 1.6 mm wide that closing filled: still two pieces, each solid
+    rod = (away <= 6.5) & (np.abs(z) <= 17)
+    crack = rod & (np.abs(z + 0.3 * x) <= 0.8)
+    marrow = rod & (away <= 5.2) & (np.abs(z) <= 15.7) | crack
+    keep, _ = run(rod & ~marrow, marrow)
+    assert ndi.label(rod & ~marrow | keep, np.ones((3, 3, 3)))[1] == 2
+    assert not (keep & crack & (away > 5.2)).any() and keep[marrow & (np.abs(z + 0.3 * x) > 4)].mean() > 0.95
+    # the same growing as SciPy's, with thick slices too
+    seed = rng.random((12, 30, 31)) > 0.997
+    room = (rng.random(seed.shape) > 0.4) | seed
+    for thick in (0.8, 2.0):
+        ref, up = seed, 0.0
+        for i in range(5):
+            shape = ndi.generate_binary_structure(3, 2 if i % 2 else 1).copy()
+            up += 0.8
+            if up < thick - 1e-6:
+                shape[0] = shape[2] = False
+            else:
+                up -= thick
+            ref = ndi.binary_dilation(ref, shape, mask=room)
+        assert np.array_equal(ref, segment._swell(seed, 5, (thick, 0.8, 0.8), room))
+
+
+def _noisy(hu, sp, seed, sd=12.0):
+    """Blurred and grainy, as a scanner makes it."""
+    hu = ndi.gaussian_filter(hu.astype(np.float32), np.divide(0.45, sp))
+    grain = ndi.gaussian_filter(np.random.default_rng(seed).standard_normal(hu.shape, dtype=np.float32), 0.7)
+    return hu + grain * (sd / grain.std())
+
+
+def test_passages_and_gaps_stay_open_as_found():
+    """In the model as found, a canal through a bone stays open from end to end, and two ribs
+    joined further back (so one bone, counted over the whole scan) aren't tied together in front."""
+    for thick in (0.8, 1.5):
+        sp = (thick, 0.8, 0.8)
+        half = int(20 / thick)
+        z, y, x = np.ogrid[-half - 3:half + 4, -34:24, -24:25]
+        away = np.hypot(y * 0.8, x * 0.8)
+        for wide, inside in ((8, 45), (16, 105), (24, 105)):
+            ring = (away > wide / 2) & (away <= wide / 2 + 4) & (np.abs(z) <= half)
+            canal = (away <= wide / 2) & (np.abs(z) <= half)
+            m = segment.segment(_noisy(np.where(ring, 480.0, np.where(canal, inside, 45.0)), sp, 27), sp)
+            free = (away <= wide / 2) & ~(m["bone"] & ~segment.guessed(m["fixes"]))
+            assert ndi.binary_propagation(free & (z == -half - 3), mask=free)[-1].any(), (thick, wide, inside)
+        # a gap one or two pixels wide that closing filled
+        n = int(10 / thick)
+        z, y, x = np.ogrid[-n:n + 1, -20:21, -20:21]
+        block = (np.abs(z * thick) <= 6.4) & (np.abs(x) <= 18)
+        for gap in (1, 2):
+            space = block & (y >= 0) & (y < gap)
+            ribs = block & ((y < 0) & (y >= -12) | (y >= gap) & (y < gap + 12)) | space & (x < -14)
+            fill = space & ~ribs
+            keep, _ = segment.walled_in_marrow(ribs | fill, np.where(fill, 1, 0).astype(np.uint8), np.zeros_like(fill), sp)
+            assert ndi.label((ribs | keep) & (x > -6), np.ones((3, 3, 3)))[1] == 2, (thick, gap)
+
+
+def test_canal_joints_and_bodies_of_the_spine(verbose=False):
+    """Three made-up vertebrae whose bodies have no clear wall toward the canal (as around the
+    vein there), upright and leaning. Whatever the automatic fixes fill, the canal has no sheet of
+    bone in even one slice, the nerve openings and facet joints stay open, the bodies are solid
+    in both models, and no disc lies inside a body."""
+    import make_phantom_canal
+    every = np.ones((3, 3, 3), bool)
+    for thick, lean, band in ((0.8, 0, False), (0.8, 20, False), (1.5, -20, False), (0.8, 0, True), (1.5, 15, True)):
+        hu, truth, sp = make_phantom_canal.build(thick, lean, band=band)
+        m = segment.segment(hu, sp)
+        off = segment.guessed(m["fixes"])
+        found = (m["bone"] & ~off) | (off & ((m["fixes"] & segment.FIX_WAS_BONE) != 0))
+        discs = (m["discs"] & ~off) | (off & ((m["fixes"] & segment.FIX_WAS_DISC) != 0))
+        deep = ndi.binary_erosion(truth == 2, every, iterations=2)
+        canal = ndi.binary_erosion(truth == 4, np.ones((1, 3, 3), bool), iterations=2)
+        gaps, count = ndi.label(truth == 6, every)
+        assert count == 4
+        for name, bone, disc in (("as found", found, discs), ("with fixes", m["bone"], m["discs"])):
+            sheet = int((bone & canal).sum((1, 2)).max())
+            nerve = (bone & ndi.binary_erosion(truth == 5, every)).sum()
+            # how much of each gap is bone right across, from the one face to the other
+            joint = [float((bone | (gaps != i)).all(1)[(gaps == i).any(1)].mean()) for i in range(1, count + 1)]
+            solid, false = float(bone[deep].mean()), float(disc[deep].mean())
+            if verbose:
+                print(f"{thick} mm slices, leaning {lean}, {'banded' if band else 'even'} marrow, {name}: canal {sheet} "
+                      f"voxels in the worst slice, nerve openings {nerve}, joints {max(joint):.0%} joined, bodies "
+                      f"{solid:.1%} solid, {false:.1%} disc")
+            case = (thick, lean, band, name)
+            assert sheet == 0 and nerve == 0, (case, sheet, nerve)
+            assert max(joint) < 0.5, (case, joint)
+            # (as found, a leaning body keeps shallow pits where its back wall is missing)
+            assert solid > (0.9 if bone is found else 0.97) and false == 0, (case, solid, false)
+
+
+def test_thin_discs_in_dense_bone_are_found():
+    """In dense bone a thin disc blurs to more than 250 HU, and is still a dark line between two end
+    plates: found, in the model as found too, upright or leaning, with nothing found in the bodies."""
+    import make_phantom_canal
+    for thick, lean in ((0.8, 0), (1.0, 12)):
+        hu, truth, sp = make_phantom_canal.build(thick, lean, marrow_hu=340.0, disc_mm=1.2, shell_hu=800.0)
+        m = segment.segment(hu, sp)
+        found = m["discs"] & ~segment.guessed(m["fixes"])
+        lab, n = ndi.label(truth == 3, np.ones((3, 3, 3), bool))
+        assert n == 2
+        share = [float(found[lab == i].mean()) for i in (1, 2)]
+        assert min(share) > 0.5, (thick, lean, share)
+        assert not (m["discs"] & ndi.binary_erosion(truth == 2, iterations=4)).any(), (thick, lean)
+
+
+def _halves(discs):
+    lab, n = ndi.label(discs, np.ones((3, 3, 3), bool))
+    assert n == 2
+    return [lab == 1, lab == 2]
+
+
+def test_dark_lines_of_thin_discs():
+    """A disc thinner than a slice looks fainter: found if its end plates are clear, and a band of
+    marrow just as dark, without them, isn't. On thick slices a line shows how wide a disc found
+    there is, but makes no joint of its own unless its end plates are clear. A dark layer with fat in
+    it is a gap between two bones, whatever lies above and below it."""
+    import make_phantom_canal
+    from ribprint import spine
+
+    def joints(thick, plate, line, patch=False, fat=None):
+        """The upper of two discs as one dark slice between two end plates."""
+        hu, truth, sp = make_phantom_canal.build(thick, 0)
+        bone = np.isin(truth, (1, 2, 3))
+        body = bone & np.isin(truth, (2, 3)).any(0)            # end plates included: they are made below
+        hu = np.where(body, 160.0, np.where(bone, 480.0, 40.0))
+        low, high = (int(np.median(np.nonzero(p)[0])) for p in _halves(truth == 3))
+        discs = np.zeros_like(bone)
+        for z in (low, high):
+            hu[z - 1:z + 2][body[z - 1:z + 2]] = 260
+            hu[z][body[z]] = 60
+        discs[low] = body[low]
+        hu[high - 1:high + 2][body[high - 1:high + 2]] = plate
+        hu[high][body[high]] = line
+        if patch:
+            _, y, x = (int(np.median(i)) for i in np.nonzero(body[high:high + 1]))
+            discs[high, y - 8:y + 9, x - 8:x + 9] = body[high, y - 8:y + 9, x - 8:x + 9]
+        layers = np.zeros_like(bone)
+        if fat is not None:                                   # a layer over the whole body, a strip of it fat
+            layers[high] = discs[high] = body[high]
+            y = int(np.median(np.nonzero(body[high])[0]))
+            hu[high, y - 3:y + 4][body[high, y - 3:y + 4]] = fat
+        lines = np.zeros_like(bone)
+        found = spine.find_joints(hu.astype(np.float32), bone & ~discs, discs, sp, layers=layers, lines=lines)[2]
+        at = [j for j in found if abs(j["voxel"][0] - high) <= 1]
+        return len(at), float(lines[high][body[high]].mean()), discs[high].sum() / body[high].sum()
+
+    assert joints(2.0, 260, 175)[0] == 1                      # 85 darker than its end plates, which are clear
+    assert joints(2.0, 160, 75)[0] == 0                       # as dark, with no end plates: marrow
+    assert joints(3.0, 195, 80)[0] == 0                       # thick slices, weak end plates: no joint...
+    n, wide, before = joints(3.0, 195, 80, patch=True)        # ...but a disc found there is seen in full
+    assert n == 1 and before < 0.4 and wide > 0.7, (n, before, wide)
+    assert joints(1.5, 260, 60, fat=60)[0] == 1               # the same layer without the fat
+    assert joints(1.5, 260, 60, fat=-80)[0] == 0
+    assert joints(1.5, 260, 60, fat=-700)[0] == 1             # gas in a worn disc
+
+
+def test_a_joint_gap_is_no_pinhole():
+    """Sealing pinholes: a gap between two thick faces of bone is told from a hole or a crack in
+    a thin wall, level or slanting, at any slice thickness."""
+    for sp in ((0.8, 0.8, 0.8), (1.5, 0.8, 0.8), (3.0, 0.8, 0.8)):
+        z, y, x = np.ogrid[-9:10, -16:17, -16:17]
+        z, y, x = z * sp[0], y * 0.8, x * 0.8
+        for slant in (0, 1):
+            layer = (np.abs(y - slant * x) <= 0.8 * (1 + slant)) & (np.abs(z) <= 5) & (np.abs(x) <= 5)
+            assert segment._joint_gaps(layer, sp)[layer].mean() > 0.9, (sp, slant)
+        for hole in ((np.abs(y) <= 1.6) & (np.abs(z) <= 1.0) & (np.abs(x) <= 1.0),              # a pinhole
+                     (np.abs(y) <= 0.8) & (np.abs(z) <= 0.8) & (np.abs(x) <= 8)):   # a crack along a wall
+            hole = np.broadcast_to(hole, (19, 33, 33))
+            assert not segment._joint_gaps(hole, sp).any(), sp
+
+
+def test_dim_walls():
+    """Where a fill's outer rim shows a dim wall on the scan (50-90 HU beside the lung), that part
+    counts as seen and the marrow behind it stays in the model as found. With no wall to see, or
+    beside cartilage, it stays a guess. Grain in the cartilage that fills an open rib end never
+    passes for a wall."""
+    sp = (0.8, 0.8, 0.8)
+    z, y, x = np.ogrid[-16:17, -18:35, -38:20]
+    z, y, x = z * 0.8, y * 0.8, x * 0.8
+    away = np.hypot(z, y)
+    tube = (away <= 7.2) & (x >= -26) & (x <= 0)
+    core = (away <= 5.7) & (x >= -24) & (x < -1.6)
+    patch = tube & ~core & (z < -3) & (np.abs(x + 12) <= 5)            # the wall no search found
+    bone, none = tube, np.zeros(tube.shape, bool)
+    fixes = np.where(core | patch, segment.FIX_FILLED, 0).astype(np.uint8)
+    below = (z < 0) & ~tube & (np.abs(x + 12) <= 9)
+    for wall, under, cart, closed in ((75, -850, none, True), (75, -90, none, True), (-20, -850, none, False),
+                                      (45, 45, none, False), (75, -90, below, False)):
+        hu = np.where(tube & ~core, 420.0, np.where(core, -20.0, np.where(below, under, 45.0)))
+        hu[patch] = wall
+        hu += np.random.default_rng(3).normal(0, 4, hu.shape)
+        line = segment.dim_walls(hu, bone, cart, fixes, sp, 0.0)
+        assert not (line & ~(core | patch)).any()                      # never outside the fill
+        marked = np.where(line, segment.FIX_WALL, fixes).astype(np.uint8)
+        keep, _ = segment.walled_in_marrow(bone, marked, none, sp)
+        share = keep[core].mean()
+        assert share > 0.9 if closed else share < 0.3, (wall, under, share)
+    # an open end 8 mm wide, full of cartilage, through the whole search
+    port = (away <= 4) & (x >= -1.6) & (x <= 0)
+    plug = port | (away <= 6.8) & (x > 0) & (x <= 13)
+    marrow = (away <= 4.8) & (x >= -22) & (x < -1.6)
+    hu = np.where(plug, 115.0, np.where(marrow, -20.0, np.where(tube, 420.0, 45.0)))
+    deep = marrow & (away < 4) & (x > -20) & (x < -4)
+    for seed in (41, 42, 43):
+        m = segment.segment(_noisy(hu, sp, seed), sp)
+        found = m["bone"] & ~segment.guessed(m["fixes"])
+        assert m["bone"][deep].mean() > 0.95 and found[deep].mean() < 0.1, (seed, found[deep].mean())
+
+
+def test_wall_on_the_lung():
+    """A rib's thin wall right on the lung is found on a grainy scan, at a slant, though it is
+    half blurred into the lung, and the rib is solid as found. With only soft tissue there the
+    rib stays open, and no bone is ever drawn in the lung."""
+    sp = (0.8, 0.8, 0.8)
+    grid = np.ogrid[-22:23, -24:40, -70:16]
+    for tilt, thick, wall, closed in ((0.35, 1.6, 150, True), (0.35, 1.2, 250, True), (0.8, 1.6, 200, True),
+                                      (0.8, 1.2, 300, True), (0.35, 1.6, 45, False), (0.8, 1.6, 45, False)):
+        hu = 0.0
+        for dz in (-0.27, 0, 0.27):                        # voxels average what lies in them
+            for dy in (-0.27, 0, 0.27):
+                z, y, x = grid[0] * 0.8 + dz, grid[1] * 0.8 + dy, grid[2] * 0.8
+                up, side = (z + tilt * y) / np.hypot(1, tilt), (y - tilt * z) / np.hypot(1, tilt)
+                rest = (x >= -54) & (x < -34) & (np.abs(y) <= 17) & (np.abs(z) <= 15)      # the skeleton
+                rib = (x >= -36) & (x <= 0) & ((up / 6.4) ** 2 + (side / 8.8) ** 2 <= 1) & (up >= -4.4)
+                marrow = (x >= -34) & (x < -1.7) & ((up / 4.7) ** 2 + (side / 7.1) ** 2 <= 1) & (up > thick - 4.4)
+                low = rib & (up <= thick - 4.4) & (x > -31) & (x < -4) & (np.abs(side) < 5)
+                lung = (up < -4.4) & (x > -34)
+                hu = hu + np.where(low, wall, np.where(marrow, -20.0, np.where(rest | rib, 420.0, np.where(lung, -850.0, 45.0)))) / 9
+        m = segment.segment(_noisy(hu, sp, 7, 26.0), sp)
+        found = m["bone"] & ~segment.guessed(m["fixes"])
+        deep = (np.abs(up) < 2) & (np.abs(side) < 4) & (x > -28) & (x < -6)
+        share = found[deep].mean()
+        assert share > 0.95 if closed else share < 0.05, (tilt, thick, wall, share)
+        assert not (m["bone"] & (up < -5.2) & (x > -30)).any(), (tilt, thick, wall)
+
+
+def test_walls_without_marrow_are_dropped():
+    """A wall followed along itself stays only where marrow lies behind it. A band in soft tissue
+    (muscle, a tendon, faint cartilage) goes again, with the filling round it; bone never does."""
+    bone, fixes, followed = np.zeros((20, 30, 60), bool), np.zeros((20, 30, 60), np.uint8), np.zeros((20, 30, 60), bool)
+    bone[5:15, 8:20, 5:30] = True                          # a rib
+    fixes[6:14, 9:19, 6:29] = segment.FIX_FILLED           # its marrow
+    followed[5, 8:20, 5:30] = True                         # its lower wall, followed
+    fixes[5, 8:20, 5:30] = segment.FIX_WALL
+    band = (slice(9, 11), slice(12, 16), slice(30, 50))    # a band going on from its end
+    bone[band] = followed[band] = True
+    fixes[band] = segment.FIX_WALL
+    bone[11, 13, 38:48] = True                             # a notch in it smoothed over
+    fixes[11, 13, 38:48] = segment.FIX_FILLED
+    bone[2:4, 12:16, 40:50] = True                         # other bone close by, seen
+    before = fixes.copy()
+    drop = segment.unbacked_walls(bone, fixes, followed)
+    assert drop[9:11, 12:16, 35:50].all() and drop[11, 13, 38:48].all()
+    assert not drop[:, :, :30].any() and not drop[2:4].any()
+    assert (drop <= bone).all() and np.array_equal(fixes, before)
+    assert not segment.unbacked_walls(bone, fixes, np.zeros_like(bone)).any()
+
+
+def test_walls_taken_out_become_cartilage_only_on_the_scan():
+    """Thin wall taken out again is cartilage only where the scan reads as cartilage. A dark gap with
+    cartilage all round it stays a gap, and two pieces of cartilage are never tied together."""
+    sp = (0.8, 0.8, 0.8)
+    cart, bone, hu = np.zeros((20, 30, 60), bool), np.zeros((20, 30, 60), bool), np.full((20, 30, 60), 40, np.float32)
+    cart[4:16, 6:24, 4:56] = True
+    hu[cart] = 115
+    drop = np.zeros_like(cart)
+    drop[9:11, 14, 10:16] = drop[9:11, 14, 40:46] = True
+    cart[drop] = False
+    hu[9:11, 13:16, 40:46] = 30                                      # the second one lies in a dark gap
+    def back(cart):
+        return segment.cartilage_under_walls(drop, cart, bone, hu, sp, 85, 190)
+    out = back(cart)
+    assert out[9:11, 14, 10:16].all() and out.sum() == 12
+    hu[drop] = 115
+    apart = cart.copy()
+    apart[:, 14] = False                                             # now each lies between two pieces
+    assert not back(apart).any()
+    assert not segment.cartilage_under_walls(drop, cart, bone, np.full_like(hu, 300), sp, 85, 190).any()
+
+
+def test_dark_marrow_in_closed_rings_is_filled_everywhere():
+    """Dark marrow behind the front half is filled where the scan shows its bone closed round it in two views
+    at least. A ring in one view (the spinal canal, a nerve opening), a gap between two bones and a space that
+    touches cartilage stay open."""
+    sp = (0.8, 0.8, 0.8)
+    zz, yy, xx = np.meshgrid(*[np.arange(n) * 0.8 for n in (60, 60, 60)], indexing="ij")
+    r = np.hypot(yy - 24, xx - 24)
+    long = (zz > 8) & (zz < 40)
+    def fill(bone, other=None):
+        hu = np.where(bone, 400.0, np.where(r < 5, -20.0, 45.0)).astype(np.float32)
+        body, fixes = np.ones_like(bone), np.zeros(bone.shape, np.uint8)
+        other, closed = np.zeros_like(bone) if other is None else other, np.zeros_like(bone)
+        new = segment.closed_shells(hu, bone, fixes, other, body, sp, 6.0, closed)
+        return segment.ring_marrow(closed, bone | new, bone | new, other, hu, sp, 6.0, 16.0)
+    tube = (r <= 6) & (zz > 6) & (zz < 42)
+    marrow = (r <= 4.2) & long
+    out = fill(tube & ~marrow)
+    inside = marrow & (zz > 12) & (zz < 36)                   # (a ring is judged averaged over three slices)
+    assert out[inside].all() and not (out & ~marrow).any()
+    through = tube & ~(r <= 4.2)                              # open at both ends: a ring in one view only
+    assert not fill(through).any()
+    cart = np.zeros_like(tube)
+    cart[(r <= 4.2) & (zz > 36) & (zz < 38)] = True
+    assert not fill(tube & ~marrow, cart).any()
+    # a spinal canal, open at the back between the arches, where the views were misled beside those openings
+    canal = (r <= 9.5) & (r > 6.4) & ~((zz % 16 < 5) & (np.abs(xx - 24) < 3) & (yy > 24))
+    beside = (r <= 6.4) & (np.abs(xx - 24) > 3)
+    hu = np.where(canal, 400.0, 45.0).astype(np.float32)
+    none = np.zeros_like(canal)
+    assert not segment.ring_marrow(beside, canal, canal, none, hu, sp, 6.0, 16.0).any()
+    split = tube & ~marrow & (np.abs(xx - 24) > 1.0)          # two half shells: the marrow lies between two bones
+    assert not fill(split).any()
+
+
+def test_metal_and_calcium_are_no_bone():
+    """Metal round marrow proves no marrow, and a plate over two bones doesn't make them one."""
+    sp = (0.8, 0.8, 0.8)
+    outer, inner = np.zeros((30, 30, 60), bool), np.zeros((30, 30, 60), bool)
+    outer[5:25, 5:25, 5:55], inner[7:23, 7:23, 7:53] = True, True
+    fixes = np.where(inner, segment.FIX_FILLED, 0).astype(np.uint8)
+    none = np.zeros_like(outer)
+    keep, info = segment.walled_in_marrow(outer, fixes, none, sp, 0.05)
+    assert keep[inner].all() and info["inferred_ml"] == round(inner.sum() * 0.512 / 1000, 2)
+    keep, _ = segment.walled_in_marrow(inner, fixes, outer & ~inner, sp, 0.05)
+    assert not keep.any()
+    # two closed bones 2.4 mm apart, filled in between, with a plate along both
+    halves = outer.copy()
+    halves[:, :, 28:31] = False
+    marrow = inner & halves & ~np.isin(np.arange(60), (26, 27, 31, 32))
+    between = inner & ~halves
+    fixes = np.where(marrow | between, segment.FIX_FILLED, 0).astype(np.uint8)
+    plate = none.copy()
+    plate[5:25, 2:5, 15:45] = plate[5:25, 25:28, 15:45] = True
+    keep, _ = segment.walled_in_marrow(halves | between, fixes, plate, sp, 0.05)
+    lab, _ = ndi.label((halves & ~marrow) | keep, structure=np.ones((3, 3, 3), bool))
+    assert not np.intersect1d(np.unique(lab[:, :, :27][halves[:, :, :27]]), np.unique(lab[:, :, 32:][halves[:, :, 32:]])).any()
+
+
+def test_wall_across_a_break_is_no_bone():
+    """Two ends of a broken bone blur into each other. A wall traced across the break isn't what the
+    scan shows, so the model as found keeps it open. A dim place in a whole wall stays."""
+    sp = (0.8, 0.8, 0.8)
+    bone, fixes = np.zeros((20, 30, 60), bool), np.zeros((20, 30, 60), np.uint8)
+    hu = np.full(bone.shape, 40, np.float32)
+    bone[6:14, 8:20, 5:28] = bone[6:14, 8:20, 31:55] = True          # two halves, 2.4 mm apart
+    hu[bone] = 300
+    across = (slice(9, 11), slice(10, 18), slice(28, 31))            # a wall traced from one to the other
+    bone[across], fixes[across], hu[across] = True, segment.FIX_WALL, 110
+    dim = (slice(6, 7), slice(12, 14), slice(15, 17))                # a dim place in the side of one half
+    fixes[dim], hu[dim] = segment.FIX_WALL, 110
+    taken = segment.walls_in_breaks(hu, bone, fixes, sp, 0.0)
+    assert taken[across].all() and taken.sum() == taken[across].sum()
+    bone[6:14, 8:10, 28:31] = True                                   # not broken right through
+    hu[6:14, 8:10, 28:31] = 300
+    assert not segment.walls_in_breaks(hu, bone, fixes, sp, 0.0).any()
+
+
+def test_walls_of_ribs_at_the_back():
+    """The last ribs end at the side or the back. Their thin walls are traced there too, to the
+    first slice of the scan, but not on the spine, and not where no marrow lies behind them."""
+    sp = (0.8, 0.8, 0.8)
+    z, y, x = (g * 0.8 for g in np.ogrid[0:50, 0:170, -90:91])
+    hu = np.where(((x / 70) ** 2 + ((y - 68) / 64) ** 2) <= 1, 45.0, -1000.0) + np.zeros((50, 1, 1))
+    spine = (np.abs(x) <= 16) & (np.abs(y - 108) <= 14)
+    hu[np.broadcast_to(spine, hu.shape)] = 420
+    # a rib at the back: thick and bright above, a faint thin shell round marrow in the lowest 15 mm
+    oval = np.hypot((x - 52) / 8, (y - 95) / 5)
+    inner = np.hypot((x - 52) / 6.6, (y - 95) / 3.6)
+    rib, core = np.broadcast_to(oval <= 1, hu.shape), np.broadcast_to(inner <= 1, hu.shape)
+    hu[rib] = 420
+    hu[rib & (z < 15)] = 200
+    hu[rib & (z < 15) & (np.abs(x - 52) > 6)] = 420                    # its two edges are bright right down
+    hu[core] = 10
+    band = np.broadcast_to((np.abs(x + 52) <= 8) & (np.abs(y - 95) <= 0.8), hu.shape)     # bright and thin, no marrow
+    knob = np.broadcast_to((np.abs(x + 41) <= 3) & (np.abs(y - 95) <= 3), hu.shape)
+    hu[band] = 160
+    hu[knob] = 420
+    joint = np.broadcast_to((np.abs(y - 95) <= 2) & (np.abs(x) < 46), hu.shape) & (z > 34)   # both hang on the spine
+    hu[joint] = 420
+    m = segment.segment(_noisy(hu, sp, 5, 12.0), sp)
+    found = m["bone"] & ~segment.guessed(m["fixes"])
+    low = rib & ~core & (z < 13)
+    assert found[low].mean() > 0.8, found[low].mean()          # its outermost voxels are half blurred away
+    assert found[:3][low[:3]].mean() > 0.8, found[:3][low[:3]].mean()
+    assert m["bone"][band & (x < -48)].mean() < 0.05
+
+
+def test_faint_closed_shells_are_found_everywhere():
+    """A bone's thin shell little brighter than its marrow is found wherever it lies in the body, if
+    the scan shows it closed. A real opening in it stays open, the outside of a wall that is whole
+    isn't thickened, and two bones that nearly touch stay two."""
+    sp = (0.8, 0.8, 0.8)
+    z, y, x = (g * 0.8 for g in np.ogrid[0:50, 0:170, -90:91])
+    shape = (50, 170, 181)
+    body = np.broadcast_to(((x / 70) ** 2 + ((y - 68) / 64) ** 2) <= 1, shape)
+    clean = np.where(body, 45.0, -1000.0)
+    clean[np.broadcast_to((np.abs(x) <= 16) & (np.abs(y - 108) <= 14), shape)] = 420       # the spine
+    places = {"front": (-30, 30), "side": (52, 85), "beside the spine": (-27, 108)}
+    shells, cores = {}, {}
+    for name, (cx, cy) in places.items():
+        shell = np.broadcast_to(np.hypot((x - cx) / 8, (y - cy) / 4.4) <= 1, shape)
+        core = np.broadcast_to(np.hypot((x - cx) / 6.7, (y - cy) / 3.1) <= 1, shape)
+        low = shell & (z < 20)
+        clean[shell] = 420
+        clean[low] = 150
+        clean[low & (np.abs(x - cx) > 6.2)] = 420          # only its two edges are bright
+        clean[core] = 40
+        shells[name], cores[name] = low & ~core & (z > 1) & (z < 18), core
+    m = segment.segment(_noisy(clean, sp, 9, 10.0), sp)
+    for name in places:
+        found = m["bone"] & ~segment.guessed(m["fixes"])
+        assert found[shells[name]].mean() > 0.7, (name, found[shells[name]].mean())
+
+    # the step on its own: what was found of a shell before, and what it adds
+    def add(hu, bone):
+        none = np.zeros(bone.shape, bool)
+        return segment.closed_shells(hu, bone, np.zeros(bone.shape, np.uint8), none, np.ones(bone.shape, bool), sp, 6.0)
+    zz, yy, xx = np.meshgrid(np.arange(40) * 0.8, np.arange(-30, 31) * 0.8, np.arange(-40, 41) * 0.8, indexing="ij")
+    shell = (np.hypot(xx / 8, yy / 4.4) <= 1) & (np.hypot(xx / 6.7, yy / 3.1) > 1)
+    core = np.hypot(xx / 6.7, yy / 3.1) <= 1
+    seen = shell & (np.abs(xx) > 4)
+    hu = np.where(shell, 150.0, 45.0)
+    hu[seen] = 420
+    new = add(_noisy(hu, sp, 3, 8.0), seen)
+    assert (new | seen)[shell].mean() > 0.8 and not (new & core & (np.hypot(xx / 5.5, yy / 2) <= 1)).any()
+    # open all along one side: nothing is closed over
+    slot = shell & (np.abs(xx) < 2.4) & (yy > 0)
+    hu[slot] = 45
+    assert not add(_noisy(hu, sp, 3, 8.0), seen).any()
+    # whole already: its blurred outside isn't bone (a corner of a shell one voxel thin may fill inside)
+    new = add(_noisy(np.where(shell, 420.0, 45.0), sp, 3, 8.0), shell)
+    assert not (new & ~core).any() and new.sum() < 0.03 * shell.sum()
+    thick = (np.hypot(xx / 8, yy / 4.4) <= 1) & (np.hypot(xx / 5.6, yy / 2.2) > 1)
+    assert not add(_noisy(np.where(thick, 420.0, 45.0), sp, 3, 8.0), thick).any()
+    # a hole 2 mm wide in a wall that is whole: blurred, it is as bright as a thin wall, but it stays open
+    for size in (2.0, 3.0):
+        hole = thick & (np.hypot(xx, zz - 16) <= size / 2) & (yy > 0)
+        hu = np.where(thick & ~hole, 200.0, 45.0)
+        blurred = _noisy(hu, sp, 3, 8.0)
+        assert not add(blurred, thick & ~hole & (blurred > 150)).any(), size
+    # two of them, one to three pixels apart
+    for gap in (0.8, 1.6, 2.4):
+        c = 4.4 + gap / 2
+        up, down = (np.hypot(xx / 8, (yy - w) / 4.4) <= 1 for w in (c, -c))
+        cup, cdown = (np.hypot(xx / 6.7, (yy - w) / 3.1) <= 1 for w in (c, -c))
+        both = (up & ~cup) | (down & ~cdown)
+        seen = both & (np.abs(xx) > 3.5)
+        hu = np.where(both, 160.0, 45.0)
+        hu[seen] = 420
+        new = add(_noisy(hu, sp, 3, 8.0), seen)
+        assert (new | seen)[both].mean() > seen[both].mean() + 0.1, gap
+        parts, _ = ndi.label(new | seen | cup | cdown, structure=np.ones((3, 3, 3), bool))
+        assert not np.intersect1d(np.unique(parts[cup]), np.unique(parts[cdown])).size, gap
+
+
+def test_one_bad_spot_does_not_leave_a_big_bone_open():
+    """Where sealing would make a ring of bone, the seal is turned down. In a big bone the marrow
+    that lies in bone is filled all the same, and the ring stays open."""
+    before = np.zeros((30, 40, 60), bool)
+    before[4:26, 5:35, 5:45] = True
+    slot = np.zeros_like(before)
+    slot[6:24, 7:33, 20] = True                            # a slot through the marrow
+    before[slot] = False
+    before[10:20, 10, 45:55] = before[10:20, 30, 45:55] = True     # two arms: closing them makes a ring
+    ring = np.zeros_like(before)
+    ring[14:16, 11:30, 53] = True
+    assert not segment._seal_fits(before, ring) and not segment._seal_fits(before, slot | ring)
+    out = segment._enclosed_parts(before, slot | ring, 5)
+    assert out[slot].all() and not out[ring].any()
+
+
+def test_missed_cartilage_is_not_sealed_as_bone():
+    """A dimmer spot the search missed in the cartilage right by a rib end isn't painted as
+    bone when the rib end is made solid. The rib end itself still closes, over dark marrow."""
+    z, y, x = np.mgrid[0:40, 0:60, 0:90].astype(float)
+    away = np.hypot(z - 20, y - 20)
+    rib = (away <= 8) & (x <= 45)
+    marrow = (away <= 6) & (x > 5) & (x <= 45)             # no front wall: a cup open to its cartilage
+    wall = rib & ~marrow
+    cart = (away <= 8) & (x > 45) & (x <= 75)
+    # bone reaches into the cartilage on two sides, so the closing step spans the spot between
+    chip = (x > 45) & (x <= 54) & (away <= 8) & ((y < 14) | (y > 26))
+    spot = cart & ~chip & (np.hypot(z - 20, x - 50) <= 4) & (np.abs(y - 20) <= 5)
+    hu = np.full(z.shape, 45.0, np.float32)
+    hu[cart], hu[spot], hu[marrow], hu[wall | chip] = 115, 85, -20, 400
+    bone, found_cart = wall | chip, cart & ~chip & ~spot
+    body, sp, s = np.ones(z.shape, bool), (1.0, 1.0, 1.0), segment.Settings()
+    body[:, 59:] = True
+    before = segment.seal_rib_ends(bone, found_cart, hu, body, sp, s)
+    after = segment.seal_rib_ends(bone, found_cart, hu, body, sp, s, hu)
+    deep = spot & ~ndi.binary_dilation(marrow)
+    assert before[deep].mean() > 0.5, before[deep].mean()     # what went wrong
+    assert after[deep].mean() < 0.1, after[deep].mean()
+    assert not (after & ~before).any() and not (before & ~after & ~spot).any()     # nothing else moves
+    assert np.array_equal(after[marrow], before[marrow]) and after[marrow & (x > 25)].mean() > 0.95
+
+
 def test_shoulders_and_dye_left_out(verbose=False):
     """The model is the rib cage, spine and breastbone: shoulder blades and collar bones
     are left out (make_phantom_real.py, shoulders=True: joined to the breastbone at a
@@ -359,10 +1094,250 @@ def test_contrast_blood_left_out(verbose=False):
     # the same chest without dye: nothing at all is taken for blood, and dye costs no bone
     plain = segment.segment(R.build(seed=2, noise_sd=18), sp)
     assert plain["left_out"]["contrast_ml"] == 0
+    assert [sum("real bone beside it" in w for w in x["warnings"]) for x in (m, plain)] == [1, 0]
     assert r["blood_left"] < 0.03
     assert r["rib_found"] > 0.92 and r["rib_found"] >= (plain["bone"] & rib).sum() / rib.sum() - 0.002
     assert r["spine_found"] > 0.98
     assert r["cart_found"] > 0.8 and r["cart_precision"] > 0.75
+
+
+def _dye_block(dye=True, blurred_shell=False, noise=15.0, soft_bone=False, seed=5):
+    """A small made-up block of body: a vertebra, a rib and a solid (marrow-less) bit of rib; with dye also
+    a kidney lying against the rib and an aorta lying against the vertebra. Returns (hu, parts, spacing)."""
+    from scipy import ndimage as ndi
+    sp = (2.0, 1.0, 1.0)
+    rng = np.random.default_rng(seed)
+    z, y, x = np.meshgrid(np.arange(60) * 2.0, np.arange(120.0), np.arange(170.0), indexing="ij", sparse=True)
+    shape = (60, 120, 170)
+    hu = np.full(shape, 50.0, np.float32)
+    parts = np.zeros(shape, np.uint8)
+    mottle = ndi.gaussian_filter(rng.normal(0, 1, shape), 0.8)
+    mottle *= 45.0 / mottle.std()
+
+    def bone(r, number, radius):
+        inside = np.broadcast_to(r <= radius, shape)
+        parts[inside] = number
+        hu[inside] = 150.0 if soft_bone else (190.0 + mottle)[inside]
+        hu[inside & (r > radius - 2.0)] = 250.0 if soft_bone else 560.0
+    organs = []
+    if dye:
+        kidney = ((x - 120) / 26) ** 2 + ((y - 60) / 22) ** 2 + ((z - 60) / 46) ** 2
+        organs = [(np.broadcast_to(kidney <= 1, shape), 4, 215.0), (np.broadcast_to(kidney <= 0.3, shape), 4, 190.0),
+                  (np.broadcast_to(np.hypot(x - 45, y - 24) <= 11, shape), 5, 180.0)]
+    for where, number, level in organs:
+        parts[where], hu[where] = number, level
+    bone(np.hypot(x - 45, y - 54), 1, 20.0)             # the vertebra
+    bone(np.hypot(y - 88, z - 60), 2, 7.0)              # a rib across the block, under the kidney
+    solid = np.broadcast_to(np.hypot(x - 88, y - 25) <= 6, shape)
+    parts[solid], hu[solid] = 3, 250.0 if soft_bone else 600.0
+    if blurred_shell:                                   # thick slices and streaks: shell and mottling fade
+        hu = ndi.gaussian_filter(hu, (1.0, 2.0, 2.0))
+    grain = ndi.gaussian_filter(rng.normal(0, 1, shape), 0.6)
+    return (hu + grain * (noise / grain.std())).astype(np.float32), parts, sp
+
+
+def test_strong_dye_leaves_the_spine_and_ribs():
+    """Much dye, and a spine whose inside is nearly as bright as it. The scan blurs the outermost voxels of
+    the vertebrae darker than their middle, as at the edge of blood, but their hard shell shows a little
+    deeper. The spine stays, and so do a rib that touches nothing else, a breastbone that is one part with
+    the heart, and the round head of a joint, whose thin shell is all in the blur. The heart and aorta go, and
+    so do a big vein with undiluted dye and the one that arches from it to the spine. Like the search,
+    this gives the step a copy with what is as bright as metal filled in, and the scan itself as `raw`."""
+    from scipy import ndimage as ndi
+    sp, shape = (1.5, 1.5, 1.5), (60, 100, 130)
+    rng = np.random.default_rng(7)
+    z, y, x = np.meshgrid(*[np.arange(n) * v for n, v in zip(shape, sp)], indexing="ij", sparse=True)
+    hu, parts = np.full(shape, 50.0, np.float32), np.zeros(shape, np.uint8)
+    lung = (np.abs(x - 97.0) > 32) & (np.abs(x - 97.0) < 85) & (np.abs(y - 75.0) < 55) & (z >= 0)
+    hu[lung] = -850.0
+
+    def put(where, number, value):
+        parts[where], hu[where] = number, value
+    r = np.hypot(y - 108.0, x - 97.0) + 0 * z                         # the spine
+    put(r < 16, 1, 650.0)
+    put(r < 13, 1, 345.0)
+    rib = np.hypot(y - 112.0, (z - 45.0) * 0.8) + 0 * x                 # a rib that touches only the spine
+    put((rib < 5) & (x > 111) & (x < 175) & (parts == 0), 2, 700.0)
+    put((rib < 2) & (x > 116) & (x < 172) & (parts == 2), 2, 350.0)
+    put((np.hypot(y - 81.0, x - 101.0) + 0 * z < 11.5) & (parts == 0), 3, 390.0)      # the aorta, against the spine
+    put((((z - 45) / 32) ** 2 + ((y - 40) / 25) ** 2 + ((x - 97) / 29) ** 2 < 1) & (parts == 0), 4, 380.0)
+    plate = (np.abs(y - 13.0) < 5.5) & (np.abs(x - 97.0) < 13) & (z >= 0)             # the breastbone, against the heart
+    put(plate & (parts != 4), 5, 1100.0)
+    put((np.abs(y - 13.0) < 3.5) & (np.abs(x - 97.0) < 11) & (z >= 0) & (parts == 5), 5, 270.0)
+    ball = np.sqrt((z - 45.0) ** 2 + (y - 30.0) ** 2 + (x - 16.0) ** 2)                # the head of a joint
+    put(ball < 13, 6, 1000.0)
+    put(ball < 11.5, 6, 345.0)
+    vein = np.hypot(y - 48.0, x - 130.0) + 0 * z                                       # undiluted dye, beside the heart
+    put((vein < 6.5) & (parts == 0), 7, 800.0)
+    put((vein < 4) & (parts == 7), 7, 3500.0)
+    along = np.clip(((y - 48.0) * 50 - (x - 130.0) * 18) / (50 ** 2 + 18 ** 2), 0, 1)       # ...arching back to the spine
+    arch = np.sqrt((y - 48.0 - 50 * along) ** 2 + (x - 130.0 + 18 * along) ** 2 + (z - 80.0) ** 2)
+    put((arch < np.where((along > 0.2) & (along < 0.75), 5.0, 2.5)) & (parts == 0), 8, 2800.0)
+    hu += (parts == 1) * ndi.gaussian_filter(rng.normal(0, 1, shape), 0.8) * 90.0      # spongy bone is mottled
+    hu = ndi.gaussian_filter(hu, 0.9)
+    grain = ndi.gaussian_filter(rng.normal(0, 1, shape), 0.6)
+    hu = (hu + grain * (12.0 / grain.std())).astype(np.float32)
+    bone = ndi.binary_dilation(parts > 0)              # the bone mask reaches into the blurred edge
+    seen = segment.fill_in_metal(hu, hu > 2000, sp, 1.5)
+    gone = segment.contrast_blood(bone, seen, (lung, (0, shape[0])), sp, segment.Settings(), noise=12.0, raw=hu)
+    share = {k: round(float(gone[bone & (parts == n)].mean()), 3)
+             for n, k in ((1, "spine"), (2, "rib"), (3, "aorta"), (4, "heart"),
+                          (5, "breastbone"), (6, "joint"), (7, "vein"), (8, "arch"))}
+    assert share["spine"] < 0.01 and share["rib"] < 0.01, share
+    assert share["breastbone"] < 0.1 and share["joint"] < 0.05, share
+    assert share["vein"] > 0.9 and share["arch"] > 0.9, share
+    assert share["heart"] > 0.95 and share["aorta"] > 0.9, share
+
+
+def test_dye_filled_organs_are_no_bone():
+    """Dye that makes the kidneys and blood only about as bright as the inside of a bone: they go, and
+    the bones they lie against stay whole, solid ones too. Without dye nothing goes, not even a
+    vertebra whose shell the scan has blurred away, nor when the noise hides what tells them apart."""
+    s = segment.Settings()
+    hu, parts, sp = _dye_block()
+    gone = segment.dye_filled_parts(parts > 0, hu, sp, s, 15.0)
+    for number, name in ((4, "kidney"), (5, "aorta")):
+        assert gone[parts == number].mean() > 0.9, name     # (they share a skin with the bone)
+    for number, name in ((1, "vertebra"), (2, "rib"), (3, "solid bone")):
+        assert gone[parts == number].mean() < 0.01, name
+    for blurred in (False, True):
+        hu, parts, sp = _dye_block(dye=False, blurred_shell=blurred)
+        info = {}
+        assert not segment.dye_filled_parts(parts > 0, hu, sp, s, 15.0, info=info).any() and info == {}
+    # soft old bone, its shell hardly brighter than the kidney against it: when in doubt, everything stays
+    hu, parts, sp = _dye_block(soft_bone=True)
+    gone = segment.dye_filled_parts(parts > 0, hu, sp, s, 15.0)
+    assert gone[(parts > 0) & (parts < 4)].mean() < 0.01
+    # ...and that is said, though little or nothing was left out
+    info = {}
+    segment.dye_filled_parts(parts > 0, hu, sp, s, 15.0, info=info)
+    assert info == {"proven": True, "soft_bone": True}
+    assert any("whole ones can show as bone" in w for w in segment.dye_warnings(True))
+    # real bone can go with the dye: said in the general warning whenever anything was taken out, and only then
+    for soft in (False, True):
+        said, kept = segment.dye_warnings(soft, took_out=True), segment.dye_warnings(soft)
+        assert len(said) == len(kept) == 1 + soft and said[1:] == kept[1:] and said[0].startswith(kept[0])
+        assert "real bone beside it (ribs, spine, breastbone) can be missing" in said[0] and "Paint" in said[0]
+        assert not any("bone beside it" in w for w in kept)
+    hu, parts, sp = _dye_block(noise=60.0)
+    assert not segment.dye_filled_parts(parts > 0, hu, sp, s, 60.0).any()
+
+
+def test_weak_dye_whole_body(verbose=False):
+    """A whole made-up chest with weak, late dye (make_phantom_dye.py): heart, aorta, kidneys and thyroid
+    hardly brighter than the inside of a bone, one kidney against a rib and one against the spine."""
+    import make_phantom_dye as D
+    vol, truth, organs = D.build("late", touch=True, seed=1)
+    outline, real = {}, segment.deep_in_cage
+
+    def spy(ring, *rest):
+        outline["kidneys"] = ring[organs == D.ORGANS["kidneys"]].mean()
+        return real(ring, *rest)
+    segment.deep_in_cage = spy
+    try:
+        m = segment.segment(vol, D.SPACING)
+    finally:
+        segment.deep_in_cage = real
+    # organs taken out of the bone still count for the outline no cartilage is looked for inside. Without them
+    # it shrinks, and the liver around them passes for cartilage
+    assert outline["kidneys"] > 0.8, outline
+    b, bone = m["bone"], np.isin(truth, (1, 3))
+    ml = float(np.prod(D.SPACING)) / 1000.0
+    kept = {k: float((b & (organs == n) & ~bone).sum() * ml) for k, n in D.ORGANS.items()}
+    rib, spine = b[truth == 1].mean(), b[truth == 3].mean()
+    if verbose:
+        print("weak dye, ml left as bone: " + ", ".join(f"{k} {v:.1f}" for k, v in kept.items())
+              + f"; rib {rib:.3f}, spine {spine:.3f}")
+    # (of about 330 ml of blood; where the aorta is one part with a vertebra it stays, as anything in doubt)
+    assert kept["kidneys"] < 5 and kept["arteries"] < 80
+    assert rib > 0.98 and spine > 0.96
+    assert m["left_out"]["contrast_ml"] > 300
+    # organs can still show, and real bone can be gone: never without a word
+    said = [w for w in m["warnings"] if "still be in the model" in w and "real bone beside it" in w]
+    assert len(said) == 1, m["warnings"]
+    # dye seen, but nothing taken out: the warning says no bone was, and the steps that follow faint walls
+    # keep off the scan all the same (a bright vessel beside a rib looks like its wall)
+    used, names = [], ("contrast_blood", "dye_filled_parts", "closed_shells")
+    before = {n: getattr(segment, n) for n in names}
+    trace = segment.ribtrace.mark_walls
+
+    def seen_only(bone, *a, info=None, **k):
+        info["proven"] = True
+        return np.zeros_like(bone)
+    segment.contrast_blood = lambda bone, *a, **k: np.zeros_like(bone)
+    segment.dye_filled_parts = seen_only
+    segment.closed_shells = lambda *a, **k: used.append("closed_shells") or before["closed_shells"](*a, **k)
+    segment.ribtrace.mark_walls = lambda *a: used.append(("dye", a[7]))
+    try:
+        m = segment.segment(vol, D.SPACING)
+    finally:
+        segment.ribtrace.mark_walls = trace
+        for n, f in before.items():
+            setattr(segment, n, f)
+    assert used == [("dye", True)] and m["left_out"]["contrast_ml"] == 0, used
+    said = [w for w in m["warnings"] if "still be in the model" in w]
+    assert len(said) == 1 and "real bone beside it" not in said[0], m["warnings"]
+
+
+def test_only_the_rib_cage_shapes_its_outline():
+    """No cartilage is looked for deep inside the outline of the rib cage. A hand on the belly, an elbow
+    beside the body and the front of the hips are bone too, but not part of that outline (cage_bone)."""
+    sp = (3.0, 2.0, 2.0)
+    Z, Y, X = np.ogrid[:110, :150, :200]
+    r = np.sqrt(((X - 100) / 65.0) ** 2 + ((Y - 90) / 45.0) ** 2) + np.zeros((110, 1, 1))
+    ring = (r > 0.94) & (r <= 1.0)
+    ribs = ring & (Z >= 15) & (Z < 100) & (Z % 5 < 2) & (Y > 60)          # open in front, as ribs are
+    spine = (np.abs(X - 100) <= 8) & (np.abs(Y - 128) <= 9) & (Z >= 0)
+    front = (np.abs(X - 100) <= 9) & (np.abs(Y - 47) <= 3) & (Z >= 60) & (Z < 95)      # the breastbone
+    cage = ribs | spine | front
+    lung = (r < 0.9) & (Z >= 40) & (Z < 100) & (np.abs(X - 100) > 20)
+    hand = (np.abs(Y - 14) <= 3) & (X > 60) & (X < 110) & (X % 10 < 5) & (Z >= 25) & (Z < 45)
+    elbow = ((X - 12) ** 2 + (Y - 70) ** 2 <= 100) & (Z >= 20) & (Z < 60)
+    hips = (Z < 12) & (np.abs(X - 100) > 30) & (np.abs(X - 100) < 75) & (np.abs(Y - 40 - np.abs(X - 100) * 0.3) <= 4)
+    lungs, limits = (lung, (40, 100)), (0, 105, 25, 175)
+    got = segment.cage_bone(cage | hand | elbow | hips, lungs, sp)
+    assert (got & cage).sum() == cage.sum() and not (got & (hand | elbow)).any()
+    assert np.array_equal(segment.cage_bone(cage, lungs, sp), cage)
+    # the wall of the belly, where the lowest cartilage lies, is as far from "deep inside" as without them
+    wall = ring & (Y < 60) & (Z >= 25) & (Z < 45)
+    deep = [segment.deep_in_cage(m, limits, sp, 30.0) for m in (cage, cage | hand | elbow, got)]
+    assert not (deep[0] & wall).any() and (deep[1] & wall).any(), "the made-up hand must matter without cage_bone"
+    assert np.array_equal(deep[2][20:], deep[0][20:]) and deep[0].any()
+    # a lung that is full of fluid: its ribs still count, and organs inside them stay inside
+    one = (lung & (X > 100), (40, 100))
+    assert np.array_equal(segment.cage_bone(cage | hand | elbow, one, sp), cage)
+    # too little lung to tell where the rib cage is: nothing is left out of the outline
+    few = (lung & (Z < 60), (40, 60))
+    for unsure in (few, (None, None), None):
+        assert np.array_equal(segment.cage_bone(cage | hand, unsure, sp), cage | hand)
+
+
+def test_a_hand_on_the_belly_takes_no_cartilage(verbose=False):
+    """A whole made-up chest scanned with a hand resting on the upper belly: the cartilage in the wall
+    behind the hand is found all the same."""
+    import make_phantom_real as R
+    vol, truth = R.build(return_truth=True, noise_sd=12)
+    sp, front = (R.SZ, R.SY, R.SX), 40
+    vol = np.pad(vol, ((0, 0), (front, 0), (0, 0)), constant_values=-1000.0)       # room for the hand
+    truth = np.pad(truth, ((0, 0), (front, 0), (0, 0)))
+    Z, Y, X = np.ogrid[:vol.shape[0], :vol.shape[1], :vol.shape[2]]
+    y0 = front + 2                                                                 # the skin is at front + 13
+    flesh = (np.abs(Y - y0) <= 11) & (Z >= 40) & (Z < 68) & (X >= 90) & (X < 212)
+    bones = (np.abs(Y - y0) <= 4) & (Z >= 42) & (Z < 66) & (X >= 95) & (X < 207) & (X % 20 < 9)
+    vol[flesh & (vol < -300)] = 45.0
+    vol[bones] = 600.0
+    cart = truth == 2
+    lungs = segment.find_lungs(vol, segment.body_mask(vol), sp)
+    limits = segment.rib_cage_limits(vol, None, sp, lungs=lungs)
+    at_risk = cart & segment.deep_in_cage(np.isin(truth, (1, 3)) | bones, limits, sp, 30.0)
+    m = segment.segment(vol, sp)
+    ml = float(np.prod(sp)) / 1000.0
+    found = (m["cartilage"] & at_risk).sum() / at_risk.sum()
+    if verbose:
+        print(f"hand on the belly: {at_risk.sum() * ml:.1f} ml of cartilage behind it, {found:.2f} of it found; "
+              f"all cartilage {(m['cartilage'] & cart).sum() / cart.sum():.2f}")
+    assert at_risk.sum() * ml > 2 and m["bone"][bones].mean() > 0.9, "the made-up hand must be bone and matter"
+    assert found > 0.7
 
 
 def test_warnings_and_series_choice():
@@ -563,6 +1538,8 @@ def test_metal_found_as_its_own_part(verbose=False):
         assert rep["parts"]["metal"]["watertight"] and rep["metal"]["pieces"] == 2
         assert rep["print_3mf"]["parts"][-1] == "metal" and {"bone", "cartilage", "calcium"} <= set(rep["print_3mf"]["parts"])
         assert "PEEK" in rep["metal_note"]
+        # viewer.html is often passed on by itself, so it carries the warnings
+        assert "Metal was found" in open(os.path.join(out, "viewer.html"), encoding="utf-8").read()
         assert viewer.SLOTS["metal"] == 4
         assert abs(rep["parts"]["metal"]["volume_ml"] - implant.sum() * np.prod(SP) / 1000) < 0.6
 
@@ -760,7 +1737,7 @@ def test_sealed_hollows_filled(verbose=False):
     left, _ = segment.fill_sealed_hollows(bone, other, vol, (R.SZ, R.SY, R.SX), st.fill_sealed_ml,
                                           flat_max_mm=st.disc_max_height_mm, flat_min_hu=st.disc_keep_hu)
     assert not left.any()                 # nothing more to fill: the model with the fixes is solid
-    found = bone & ((fixes & segment.FIX_KIND) == 0)
+    found = bone & ~segment.guessed(fixes)
     again, _ = segment.fill_sealed_hollows(found, other, vol, (R.SZ, R.SY, R.SX), segment.Settings().fill_sealed_ml)
     if verbose:
         print(f"sealed hollows: filled {m['sealed_hollows']}, left in the model as found "
@@ -774,11 +1751,31 @@ def test_sealed_hollows_filled(verbose=False):
     off = segment.Settings(fill_sealed_ml=0)
     m0 = segment.segment(vol, (R.SZ, R.SY, R.SX), off)
     added = m["bone"] & ~m0["bone"]
-    assert ((fixes[added] & segment.FIX_KIND) == segment.FIX_FILLED).all()
+    # (its outer rim can be wall the scan shows: dim_walls)
+    assert np.isin(fixes[added] & segment.FIX_KIND, (segment.FIX_FILLED, segment.FIX_INSIDE, segment.FIX_WALL)).all()
     assert not (m0["bone"] & ~m["bone"]).any()
     for k in ("cartilage", "discs", "calcium"):
         assert (m[k] == m0[k]).all(), k
-    assert (found == (m0["bone"] & ((m0["fixes"] & segment.FIX_KIND) == 0))).all()   # as found: unchanged
+    # The whole model as found. Without this fill nothing in it goes missing, and all it has more is marrow
+    # space inside seen bone, or that marrow's own dim wall.
+    found0 = m0["bone"] & ~segment.guessed(m0["fixes"])
+    assert not (found0 & ~found).any()
+    assert np.isin(fixes[found & ~found0] & segment.FIX_KIND, (segment.FIX_INSIDE, segment.FIX_WALL)).all()
+    kind = fixes & segment.FIX_KIND
+    assert np.isin(kind[found], (0, segment.FIX_WALL, segment.FIX_INSIDE)).all()
+    assert not (other & found).any()
+    # each kind of it is bone in the phantom too, not only the total: within a voxel of it for what is
+    # blurred, and marrow space (inferred) truly inside
+    real = np.isin(truth, (1, 3, 7))
+    close = ndi.binary_dilation(real, structure=np.ones((3, 3, 3), bool))
+    share = {name: close[found & (kind == k)].mean() for name, k in (("bone", 0), ("wall", segment.FIX_WALL))}
+    share["marrow"] = real[found & (kind == segment.FIX_INSIDE)].mean()
+    if verbose:
+        print("as found, share that is bone in the phantom:", {k: round(float(v), 4) for k, v in share.items()})
+    assert share["bone"] > 0.99 and share["wall"] > 0.95 and share["marrow"] > 0.99, share
+    # measured on this phantom: 0.930 in 0.3.32, 0.941 since the walls at the rib ends are bone
+    near_cart = ndi.binary_dilation(np.isin(truth, (2, 6)), iterations=2)[m["cartilage"]].mean()
+    assert near_cart > 0.935, near_cart
 
 
 def test_possible_skin_markers(verbose=False):
@@ -927,6 +1924,29 @@ if __name__ == "__main__":
     test_smoothing_and_seed_revert()
     test_faint_cartilage_rejection_is_local()
     test_anterior_wall_guard()
+    test_openings_in_a_wall_stay_open(verbose=True)
+    test_passages_and_gaps_stay_open_as_found()
+    test_canal_joints_and_bodies_of_the_spine(verbose=True)
+    test_thin_discs_in_dense_bone_are_found()
+    test_dark_lines_of_thin_discs()
+    test_a_joint_gap_is_no_pinhole()
+    test_dim_walls()
+    test_wall_on_the_lung()
+    test_walls_without_marrow_are_dropped()
+    test_wall_across_a_break_is_no_bone()
+    test_walls_taken_out_become_cartilage_only_on_the_scan()
+    test_dark_marrow_in_closed_rings_is_filled_everywhere()
+    test_metal_and_calcium_are_no_bone()
+    test_walls_of_ribs_at_the_back()
+    test_faint_closed_shells_are_found_everywhere()
+    test_one_bad_spot_does_not_leave_a_big_bone_open()
+    test_missed_cartilage_is_not_sealed_as_bone()
+    test_tapering_cartilage_is_followed_to_its_tip()
+    test_muscle_beside_a_cartilage_tip_is_not_taken()
+    test_a_followed_tip_does_not_join_the_next_cartilage()
+    test_what_passes_for_thin_cartilage()
+    test_a_small_clump_on_cartilage_is_not_a_tip_in_a_grainy_scan()
+    test_rib_ends_as_found(verbose=True)
     test_sealed_hollows_filled(verbose=True)
     test_bone_cut_by_the_scan_edge_is_filled()
     test_cartilage_gap_to_the_nearer_bone_only()
@@ -937,6 +1957,9 @@ if __name__ == "__main__":
     test_possible_skin_markers(verbose=True)
     test_slipping_rib_gaps(verbose=True)
     test_contrast_blood_left_out(verbose=True)
+    test_strong_dye_leaves_the_spine_and_ribs()
+    test_dye_filled_organs_are_no_bone()
+    test_weak_dye_whole_body(verbose=True)
     test_joins_meet_flush(verbose=True)
     test_small_loose_pieces_keep_their_size(verbose=True)
     test_thin_loose_piece_is_not_left_blocky()

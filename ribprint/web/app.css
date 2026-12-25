@@ -41,7 +41,7 @@ aside h2 { font-size:14px; margin:6px 0 8px; }
 #fitStatus.err { color:var(--err); }
 .tools, .labels { display:grid; grid-template-columns: 1fr 1fr; gap:5px; margin-bottom:6px; }
 .tools button.on, .labels button.on { outline:2px solid var(--accent); background:var(--on); }
-.labels i, #legend i { display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
+.labels i, #legend i, #fixKey i { display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
 .row2 { display:flex; gap:6px; margin-top:6px; }
 .row2 button { flex:1; }
 #views { position:relative; display:grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap:4px; padding:4px; min-height:0; }
@@ -51,11 +51,31 @@ aside h2 { font-size:14px; margin:6px 0 8px; }
 .view .vt span { color:#aaa; margin-left:6px; }
 .vbtn { float:right; pointer-events:auto; }
 .vbtn button { font-size:11px; padding:2px 6px; background:rgba(255,255,255,.85); }
-footer { background:var(--panel); border-top:1px solid var(--line); padding:6px 12px; display:flex; gap:16px; align-items:center; }
+/* a slice view's title bar sits above its picture, so its buttons never cover a spot to paint */
+.view[data-axis] .vt { left:0; right:0; top:0; height:26px; padding:0 4px 0 8px; display:flex; align-items:center;
+  white-space:nowrap; pointer-events:auto; user-select:none; -webkit-user-select:none; cursor:default; }
+.view[data-axis] canvas { top:26px; height:calc(100% - 26px); }
+.view[data-axis] .vt > span { min-width:0; overflow:hidden; text-overflow:ellipsis; }   /* a narrow window cuts this, never the buttons */
+.view[data-axis] .vbtn { flex:none; margin-left:auto; padding-left:8px; display:flex; gap:4px; }
+.view[data-axis] .vbtn .on { background:var(--accent); border-color:var(--accent); color:#fff; }
+/* one slice view enlarged over all four (display only) */
+.vbtn .pick { display:none; }
+#views.big { grid-template-columns:minmax(0, 1fr); grid-template-rows:minmax(0, 1fr); }
+#views.big .view:not(.chosen) { display:none; }
+#views.big .vbtn .pick { display:flex; gap:4px; margin-right:8px; }
+#views.big #notice { top:36px; }
+#views.big #work.live .card { width:min(300px, calc(50% - 16px)); }
+footer { background:var(--panel); border-top:1px solid var(--line); padding:6px 12px; display:flex; flex-wrap:wrap; gap:4px 16px; align-items:center; }
 #legend { font-size:12px; white-space:nowrap; }
 #legend label { margin-left:10px; }
+/* a row of its own, so the messages next to the key above always have room */
+#fixKey { flex:1 0 100%; font-size:12px; line-height:1.5; }
+#fixKey[hidden] { display:none; }
+#fixKey i { box-shadow:0 0 0 1px var(--muted); }     /* the deep blue would sink into the dark look */
+#fixKey span { margin-right:12px; }
 #log { font-size:12px; color:var(--label); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
 #log.err { color:var(--err); }
+.hint.pick { margin:-3px 0 7px 21px; }      /* under a choice, in line with its words */
 .hint.warnline { color:var(--note-ink); background:var(--note-bg); border:1px solid var(--note-line); border-radius:6px; padding:5px 7px; }
 #dialog { position:fixed; inset:0; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; z-index:10; }
 #dialog[hidden] { display:none; }
@@ -102,10 +122,6 @@ button.nudge:not(:disabled) { outline:2px solid var(--accent); background:var(--
 .vbtn button { color:#202329; }
 .vbtn button:not(.on):hover:not(:disabled) { background:#fff; }
 
-#c3dLoop { pointer-events:none; z-index:1; }
-#v3d.lasso #c3d { cursor:crosshair; }
-.vbtn select { font-size:11px; padding:1px 4px; margin-right:8px; color:#202329; background:rgba(255,255,255,.85); }
-
 /* ---------- two pages: "Scan" (slices and settings) and "3D model" (the model fills the window) ---------- */
 .pages { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; margin-right:6px; }
 .pages button { border:0; border-radius:0; padding:6px 12px; }
@@ -117,7 +133,7 @@ body.page-view main { grid-template-columns:minmax(0, 1fr); position:relative; }
 body.page-view #views { grid-template-columns:minmax(0, 1fr); grid-template-rows:minmax(0, 1fr); padding:0; }
 body.page-view .view[data-axis] { display:none; }
 body.page-view #v3d { border-radius:0; }
-body.page-view #btnFull, body.page-view #legend label, body.page-view #fixKey { display:none; }
+body.page-view #btnFull, body.page-view #legend label, body.page-view #fixKey, body.page-view #otherKey { display:none; }
 /* the side panel becomes a small card floating over the model, with only what works on the 3D model */
 body.page-view aside { position:absolute; right:12px; top:44px; z-index:3; width:270px; max-height:calc(100% - 56px);
   border:1px solid var(--line); border-radius:10px; box-shadow:0 8px 28px rgba(0,0,0,.45); padding:8px 12px 10px; }
@@ -133,7 +149,7 @@ body.page-view aside.folded #viewHead { border-bottom:0; padding-bottom:0; }
 body.page-view #v3d .vt { right:296px; }
 body.page-view #v3d.folded-card .vt { right:8px; }
 body.page-view #v3d .vt { font-size:13px; top:8px; }
-body.page-view .vbtn button, body.page-view .vbtn select { font-size:12.5px; padding:4px 9px; }
+body.page-view .vbtn button { font-size:12.5px; padding:4px 9px; }
 /* About box: safety note and licenses */
 #btnAbout { font-size:12px; padding:3px 8px; white-space:nowrap; }
 #about { position:fixed; inset:0; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; z-index:11; }
@@ -176,7 +192,7 @@ button.linkish:hover:not(:disabled) { background:none; color:var(--accent-hover)
 #series { max-width:min(460px, 100%); }
 #searchAdvice { margin:9px 0; padding:8px; font-size:12px; line-height:1.4; background:var(--on); border-radius:7px; }
 #searchFacts { margin-top:2px; font-variant-numeric:tabular-nums; }
-#searchTip { margin:5px 0 0; }
+#searchTip, #gapWhy { margin:5px 0 0; }
 .tune { display:grid; grid-template-columns:1fr auto; align-items:center; column-gap:6px; margin:11px 0; }
 .tune label { font-size:12.5px; font-weight:500; }
 .tune b { justify-self:end; font-size:12px; font-variant-numeric:tabular-nums; background:var(--on);

@@ -51,6 +51,8 @@ jobs:
           pip install -r requirements.txt -c packaging/constraints.txt
       - name: Converter tests
         run: python tests/test_phantom.py
+      - name: Rib tracing tests
+        run: python tests/test_ribtrace.py
       - name: 3MF print file tests
         run: python tests/test_threemf.py
       - name: Desktop app tests
