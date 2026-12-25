@@ -39,15 +39,14 @@ def wait(s, seen=None, live=None):
     assert not s.job["error"], s.job["log"]
 
 
-def check_lasso_and_specks(s, parts):
-    """Lasso delete on the 3D preview: a loop drawn on the screen removes only the chosen
-    kind inside it, where the preview draws it, in one undo step. Loose cartilage specks
-    go in one step too, and cartilage touching bone stays."""
+def check_slice_map_and_specks(s, parts):
+    """The map from the 3D preview to the slices puts each voxel where the preview draws it.
+    Loose cartilage specks go in one undo step, and cartilage touching bone stays."""
     import base64, gzip, struct
     lab0 = s.labels().copy()
     lo, hi = s.z_range
     off, shift = s._screen
-    # a click on the 3D model finds its slices with the same map the lasso uses
+    # a click on the 3D model finds its slices with this map
     assert s.preview_info["slice_map"] == {"offset_zyx": off.tolist(), "shift_xyz": shift.tolist()}
 
     def drawn_at(mask):          # where the preview draws these voxels, mm
@@ -56,34 +55,11 @@ def check_lasso_and_specks(s, parts):
     # the mapping agrees with the preview's own cartilage surface
     raw = gzip.decompress(base64.b64decode(parts["cartilage"]["data"]))
     box = np.array(struct.unpack("<II6f", raw[:32])[2:]).reshape(2, 3)
-    cart = lab0 == 2
-    cart[:lo] = False
-    cart[hi:] = False
     soft = (lab0 == 2) | (lab0 == 3)          # the preview's cartilage part holds the discs too
     soft[:lo] = False
     soft[hi:] = False
     mm = drawn_at(soft)
     assert np.abs(mm.min(0) - box[0]).max() < 3 and np.abs(mm.max(0) - box[1]).max() < 3, (mm.min(0), box)
-    # a camera looking straight at the front, the screen spanning the model (x across, z up)
-    x0, x1 = mm[:, 0].min() - 5, mm[:, 0].max() + 5
-    z0, z1 = mm[:, 2].min() - 5, mm[:, 2].max() + 5
-    m = np.zeros((4, 4))
-    m[0, 0], m[0, 3] = 2 / (x1 - x0), -1 - 2 * x0 / (x1 - x0)
-    m[1, 2], m[1, 3] = 2 / (z1 - z0), -1 - 2 * z0 / (z1 - z0)
-    m[3, 3] = 1
-    mvp = m.T.reshape(-1).tolist()                 # column by column, as WebGL has it
-    loop = [[-1.0, -1.0], [0.0, -1.0], [0.0, 1.0], [-1.0, 1.0]]   # the left half of the screen
-    want = cart.copy()
-    want[cart] = drawn_at(cart)[:, 0] < (x0 + x1) / 2
-    dry = s.lasso(mvp, loop, [2])
-    assert dry["deleted"] == 0 and (s.labels() == lab0).all()
-    assert abs(dry["voxels"] - want.sum()) <= 0.002 * want.sum() + 5, (dry, want.sum())
-    r = s.lasso(mvp, loop, [2], apply=True)
-    now = s.labels()
-    gone = (lab0 != 0) & (now == 0)
-    assert (lab0[gone] == 2).all() and (gone & ~want).sum() <= 5 and r["deleted"] == gone.sum() > 0
-    assert ((now == 1) == (lab0 == 1)).all()                            # no bone touched
-    assert s.undo() and (s.labels() == lab0).all()
     # loose specks: a little blob of cartilage painted away from any bone goes; the rest stays
     n = s.paint("z", 70, [[40, 60]], 2.0, 2, depth=1)
     assert n > 0
@@ -109,6 +85,7 @@ def test_app_flow():
         s.find_tissues({"bone_hu": 200, "cart_lo_hu": 85}); wait(s, seen, live)
         # while it searched, the slices showed bone (then more) before it was done
         assert live and any(1 in x for x in live) and s.live is None, live[:3]
+        assert s.model == "found" and s.set_model("fixed")["changed"]       # the rest is about the whole result
         lab = s.labels()
         # showing the search on the slices is for show only: the model is exactly what
         # the search finds with nothing watching
@@ -210,7 +187,7 @@ def test_app_flow():
         r = s.delete_piece(some_rib, s.preview_info["gen"])
         assert r["deleted"] > 0 and r["gen"] == s.preview_info["gen"]
         assert s.undo()
-        check_lasso_and_specks(s, got["parts"])
+        check_slice_map_and_specks(s, got["parts"])
         where = os.path.join(tmp, "out")
         s.export(where, "Test", 1.0); wait(s)
         # each export goes into a new folder of its own, named from the title and time
@@ -227,7 +204,7 @@ def test_app_flow():
         steps = [h["action"] for h in s.history]
         assert steps[0] == "opened a scan" and "found bone and cartilage" in steps, steps
         assert {"painted cartilage", "deleted a piece of cartilage", "deleted a piece of bone", "undo",
-                "lasso delete", "built the 3D preview", "exported the print files"} <= set(steps), steps
+                "built the 3D preview", "exported the print files"} <= set(steps), steps
         assert "by a click on the top-down slice" in log and "by a click on the 3D model" in log, log
         for bad in ("DOE", "JANE", "FAKE12345", "Fake Hospital", tmp, "scan"):
             assert bad not in log.replace("opened a scan", "").replace("Scan:", ""), bad
@@ -781,7 +758,8 @@ def test_stop_frees_the_app_at_once():
             first, second = os.path.join(tmp, "a"), os.path.join(tmp, "b")
             selftest.write_dicom(selftest.fake_chest(), first)
             selftest.write_dicom(selftest.fake_chest(seed=9)[:-4], second)
-            for step, body in (("open", {"folder": first}), ("find", {"settings": {}}), ("preview", {})):
+            # compared with the whole result of a search below, so with the fixes chosen
+            for step, body in (("open", {"folder": first}), ("find", {"settings": {}}), ("model", {"model": "fixed"}), ("preview", {})):
                 _api(base, key, step, body)
                 _wait_http(base, key)
             before = now()
@@ -991,6 +969,7 @@ def _slab_session():
     lab[8:11, 17:20, 17:20] = 2
     fixes[4:16, 5:12, 18:22] = seg.FIX_BRIDGED
     s.auto = s.auto_fixed = lab
+    s.model = "fixed"                       # these checks are about the fixes
     s.fixes, s.edits, s.z_range = fixes, np.full(shape, 255, np.uint8), (0, 20)
     s.extra = {"bone_joins": [{"gap_mm": 4.0, "to": "bone", "from_voxel": [10, 8, 17], "to_voxel": [10, 8, 22]}]}
     s.preview(lambda parts: None)
@@ -1000,7 +979,7 @@ def _slab_session():
 
 def test_no_big_work_beside_a_stopped_step():
     """A stopped step's thread still holds its memory: until it has ended, work on the whole scan
-    that a click starts (the lasso, loose specks, the other model, a fix turned down, telling the
+    that a click starts (loose specks, the other model, a fix turned down, telling the
     bones apart, a delete in a big model) says to try again, and changes nothing. Small edits go
     on working."""
     from unittest.mock import patch
@@ -1015,10 +994,7 @@ def test_no_big_work_beside_a_stopped_step():
     s._find = find
     s.find_tissues({})
     assert at.wait(20) and s.stop()
-    loop = [[-1, -1], [1, -1], [1, 1], [-1, 1]]
-    eye = [.01, 0, 0, 0, 0, .01, 0, 0, 0, 0, .01, 0, 0, 0, 0, 1]
-    big = {"lasso": lambda: s.lasso(eye, loop, [2]), "lasso, applied": lambda: s.lasso(eye, loop, [2], apply=True),
-           "specks": lambda: s.remove_specks(), "specks, applied": lambda: s.remove_specks(apply=True),
+    big = {"specks": lambda: s.remove_specks(), "specks, applied": lambda: s.remove_specks(apply=True),
            "model": lambda: s.set_model("found"), "fix": lambda: s.set_fix_keep({"bridged": 0}), "split": lambda: s.delete_blob("z", 10, 20, 30, force=True)}
 
     def small():
@@ -1048,7 +1024,7 @@ def test_no_big_work_beside_a_stopped_step():
     assert before == (s.labels().tobytes(), s.model, len(s.history), s.model_version, len(s.undo_stack))
     go.set()
     threads_ended(s)
-    assert big["lasso"]()["voxels"] and big["specks"]()["pieces"] == 1 and big["specks, applied"]()["deleted"]
+    assert big["specks"]()["pieces"] == 1 and big["specks, applied"]()["deleted"]
     assert big["fix"]()["kinds"]["bridged"]["kept"] == 0 and s.labels()[10, 8, 20] == 0
     assert big["model"]()["changed"] and big["split"]()["deleted"]
 
@@ -1242,13 +1218,14 @@ def test_a_stopped_steps_record_is_closed():
 
     def is_closed(record):
         assert {k: record[k] for k in closed} == closed, record
-    said, own = [], s._own
+    said, own, pressers = [], s._own, []
 
     def find(scan, st, peek):
         def own_then_stop():
             s._own = own
             record = own()
             presser = threading.Thread(target=lambda: said.append(s.stop()))      # just as progress() is about to write
+            pressers.append(presser)
             presser.start()
             presser.join(0.3)
             return record
@@ -1257,6 +1234,8 @@ def test_a_stopped_steps_record_is_closed():
             s.progress(0.5, "halfway")
         finally:
             s._own = own
+            for presser in pressers:      # a step that has ended can't be stopped, so the press lands first
+                presser.join(20)
     s._find = find
     s.find_tissues({})
     first = s.job
@@ -1313,6 +1292,47 @@ def test_page_after_stop():
     r = subprocess.run([node, os.path.join(here, "page_stop.js"), os.path.join(here, "..", "ribprint", "web", "app.js")],
                        capture_output=True, text=True, encoding="utf-8", timeout=120)
     assert r.returncode == 0 and "page checks passed" in r.stdout, r.stdout + r.stderr
+    print(" ", r.stdout.strip())
+
+
+def test_gaps_and_marrow_are_told_the_same_everywhere():
+    """People can take the lowest ribs, apart in the model, for an injury: the app, its 3D model page,
+    viewer.html (every one, with nothing else to say too) and the README all say why they shouldn't. And
+    all say the same about the model as found: walls are followed, the marrow space is colored in."""
+    import re
+    from pathlib import Path
+    from ribprint import viewer
+    from ribprint.app import session as mod
+    root = Path(viewer.__file__).parent.parent
+    text = {n: (root / n).read_text(encoding="utf-8") for n in
+            ("README.md", "ribprint/web/app.js", "ribprint/web/app.html")}
+    text["ribprint/web/app.js"] = re.sub(r'" \+\s*"', "", text["ribprint/web/app.js"])      # one text over many lines
+    with tempfile.TemporaryDirectory() as tmp:
+        viewer.build_viewer({}, os.path.join(tmp, "v.html"))
+        text["viewer.html"] = Path(tmp, "v.html").read_text(encoding="utf-8")
+    text = {n: " ".join(t.split()) for n, t in text.items()}
+    why = viewer.GAP_NOTE.split(" A gap can also be real")[0]
+    assert why.endswith("not a sign of an injury by itself.")
+    for n, t in text.items():
+        assert why in t, n
+    for n, t in {**text, "session": mod.AS_FOUND_NOTE}.items():
+        if n != "viewer.html":
+            assert "followed on the scan, and the marrow space inside them is colored in by the program" in t, n
+        assert "Seen on the scan, so in both" not in t and "the scan shows them, so" not in t, n
+
+
+def test_page_enlarge():
+    """The page's own code for "Enlarge" on a slice view, run with Node.js: the same spot is the
+    same voxel in both sizes, and it is never left enlarged. Every color code is drawn on the
+    slices, one the page doesn't know too. See page_enlarge.js."""
+    node = shutil.which("node")
+    if not node:
+        print("  (Node.js not installed: enlarge checks skipped)")
+        return
+    here = os.path.dirname(os.path.abspath(__file__))
+    r = subprocess.run([node, os.path.join(here, "page_enlarge.js"), os.path.join(here, "..", "ribprint", "web", "app.js")],
+                       capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert r.returncode == 0 and "enlarge checks passed" in r.stdout, r.stdout + r.stderr
     print(" ", r.stdout.strip())
 
 
@@ -1900,7 +1920,7 @@ def test_switching_back_shows_the_kept_3d_model():
     lab[15:25, 15:25, 26:50] = 2                      # cartilage, 6 voxels away
     fixes = np.zeros(shape, np.uint8)
     fixes[14:26, 14:26, 9:16] = seg.FIX_FILLED        # its inside was filled by the fixes
-    s.auto_fixed, s.fixes = lab, fixes
+    s.auto_fixed, s.fixes, s.model = lab, fixes, "fixed"
     s.auto = s._model_labels()
     s.edits = np.full(shape, NO_EDIT, np.uint8)
     s.z_range, s.settings, s.extra = (0, 40), seg.Settings(), {}
@@ -1996,8 +2016,65 @@ def test_switching_back_shows_the_kept_3d_model():
         httpd.shutdown()
 
 
+def test_every_scan_starts_as_found():
+    """A new scan starts with the model as found, for everyone, and so does the next scan opened
+    after switching to the automatic fixes. Every export says which of the two it is, and
+    the one as found warns that it can print badly."""
+    import re
+    from pathlib import Path
+    from ribprint.app import selftest, server as srv
+    from ribprint.app.session import AS_FOUND_NOTE, MODELS
+    s = Session()
+    assert s.model == "found"
+    # the page lists it first and starts on it, and says what each one is
+    page = (srv.WEB / "app.html").read_text(encoding="utf-8")
+    radios = re.findall(r'<input type="radio" name="model" value="(\w+)"([^>]*)>', page)
+    assert [(v, "checked" in more) for v, more in radios] == [("found", True), ("fixed", False)], radios
+
+    def segment(hu, *a, **k):               # stands in for the search: a bone with a guess in it
+        none = np.zeros(hu.shape, bool)
+        bone, fixes = none.copy(), np.zeros(hu.shape, np.uint8)
+        bone[4:16, 10:30, 10:30] = True
+        fixes[4:16, 15:25, 15:25] = seg.FIX_FILLED
+        fixes[4:16, 10:12, 10:12] = seg.FIX_WALL
+        return {**dict.fromkeys(("cartilage", "discs", "calcium", "metal"), none), "bone": bone, "fixes": fixes,
+                "metal_info": {}, "repairs": {"bone": []}, "loose_cartilage": [], "left_out": {}, "warnings": [],
+                "chest_range": (0, hu.shape[0])}
+    real, seg.segment = seg.segment, segment
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            scans = [os.path.join(tmp, n) for n in ("one", "two")]
+            for folder in scans:
+                selftest.write_dicom(selftest.fake_chest(), folder)
+            for folder in scans:                # the second one after the fixes were chosen for the first
+                s.open(folder); wait(s)
+                assert s.model == "found" and s.info()["model"] == "found"
+                s.find_tissues({}); wait(s)
+                assert s.model == "found" and s.info()["model"] == "found"
+                lab = s.labels()
+                assert lab[10, 20, 20] == 0 and lab[10, 10, 10] == 1 and lab[10, 28, 28] == 1
+                got = {}
+                for model in ("found", "fixed"):
+                    if model == "fixed":
+                        assert s.set_model("fixed")["changed"] and s.labels()[10, 20, 20] == 1
+                    s.export(os.path.join(tmp, "out"), "Test"); wait(s)
+                    out = Path(s.job["result"]["folder"])
+                    rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+                    assert s.job["result"]["model"] == model and rep["model"] == MODELS[model], rep["model"]
+                    warned = any(AS_FOUND_NOTE in line for line in s.job["log"])
+                    page = (out / "viewer.html").read_text(encoding="utf-8")
+                    assert warned == ("can print badly" in page) == ("model_note" in rep) == (model == "found"), model
+                    got[model] = sum(p["volume_ml"] for p in rep["parts"].values())
+                assert got["found"] < got["fixed"], got
+                # a new search of this scan keeps the choice made for it
+                s.find_tissues({}); wait(s)
+                assert s.model == "fixed" and s.labels()[10, 20, 20] == 1
+    finally:
+        seg.segment = real
+
+
 def test_delete_in_the_model_as_found_takes_its_hidden_fixes():
-    """A bone deleted (or lassoed) in the model as found stays deleted in the model with the
+    """A bone deleted in the model as found stays deleted in the model with the
     fixes: its filled inside, hidden in the model as found, goes with it instead of coming
     back as loose bits. Other bones keep their fixes."""
     from ribprint import scan_io
@@ -2011,7 +2088,7 @@ def test_delete_in_the_model_as_found_takes_its_hidden_fixes():
     fixes = np.zeros(shape, np.uint8)
     fixes[13:27, 13:27, 8:17] = seg.FIX_FILLED        # both have a filled inside
     fixes[13:27, 13:27, 38:47] = seg.FIX_FILLED
-    s.auto_fixed, s.fixes = lab, fixes
+    s.auto_fixed, s.fixes, s.model = lab, fixes, "fixed"
     s.auto = s._model_labels()
     s.edits = np.full(shape, NO_EDIT, np.uint8)
     s.z_range, s.settings, s.extra = (0, 40), seg.Settings(), {}
@@ -2028,8 +2105,8 @@ def test_delete_in_the_model_as_found_takes_its_hidden_fixes():
 
 
 def test_one_search_two_models():
-    """One search gives both models: with the automatic fixes (the default, best for
-    printing) and as found, with everything a fix added taken back out. Switching needs
+    """One search gives both models: as found (what every scan starts with), with everything a
+    fix added taken back out, and with the automatic fixes. Switching needs
     no new search, keeps hand edits on top, and comes back to exactly the same model.
     Showing the fixes on the slices is for show only, and the print files and report
     say plainly which model they are."""
@@ -2042,15 +2119,20 @@ def test_one_search_two_models():
     s.edits = np.full(vol.shape, NO_EDIT, np.uint8)
     s.z_range = (0, vol.shape[0])
     s.find_tissues({}); wait(s)
-    assert s.model == "fixed" and s.auto is s.auto_fixed and s.info()["model"] == "fixed"
+    # as found first: nothing a fix guessed is in it
+    assert s.model == "found" and s.info()["model"] == "found"
+    first = s.labels().copy()
+    assert not (first == 1)[seg.guessed(s.fixes) & (s.fixes & seg.FIX_WAS_BONE == 0)].any()
+    assert s.set_model("fixed")["changed"] and s.auto is s.auto_fixed and s.info()["model"] == "fixed"
     fixed = s.labels().copy()
+    assert (fixed == 1).sum() > (first == 1).sum()
     kind = s.fixes & seg.FIX_KIND
     was_cart = (s.fixes & seg.FIX_WAS_CARTILAGE) != 0
     # every mark sits on the tissue its fix added, in the model with the fixes
     assert (fixed[np.isin(kind, (seg.FIX_FILLED, seg.FIX_BRIDGED, seg.FIX_SEALED))] == 1).all()
     assert (kind[was_cart] == seg.FIX_BRIDGED).all()
     ml = s.extra["fixes_ml"]
-    assert ml["filled"] > 5 and ml["sealed"] > 1 and ml["bridged"] > 0 and "joined" not in ml, ml
+    assert ml["filled"] > 1 and ml["filled"] + ml["inside"] > 5 and ml["sealed"] > 1 and ml["bridged"] > 0 and "joined" not in ml, ml
     assert len(s.extra["bone_joins"]) == s.extra["gaps_repaired"]["bone"] > 0
 
     # paint cartilage by hand where a fix filled bone: it stays on top of either model
@@ -2071,7 +2153,11 @@ def test_one_search_two_models():
     assert s.history[-1]["action"] == "chose the model " + MODELS["found"]
     found = s.labels().copy()
     assert (s.auto_fixed == before).all()        # the model with the fixes is kept as it was
-    gone = (kind != 0) & ~edited
+    gone = seg.guessed(s.fixes) & ~edited
+    # what the scan shows is in both models: traced thin walls, and marrow behind seen bone
+    seen = (kind != 0) & ~seg.guessed(s.fixes)
+    assert set(np.unique(kind[seen]).tolist()) <= {seg.FIX_WALL, seg.FIX_INSIDE} and ml["inside"] > 5
+    assert (found[seen & ~edited] == 1).all()
     restored = np.zeros_like(found)
     for flag, label in ((seg.FIX_WAS_CARTILAGE, 2), (seg.FIX_WAS_BONE, 1), (seg.FIX_WAS_DISC, 3)):
         restored[(s.fixes & flag) != 0] = label
@@ -2098,9 +2184,12 @@ def test_one_search_two_models():
     assert (s.labels() == with_edit).all()
 
     # the print files and the report say which model they are
+    s.extra = {**s.extra, "warnings": [*s.extra["warnings"], "A made-up warning from the search."]}
     with tempfile.TemporaryDirectory() as tmp:
         s.export(tmp, "with fixes"); wait(s)
         a = s.job["result"]["folder"]
+        # viewer.html is often passed on by itself, so it carries the search's warnings
+        assert "A made-up warning from the search." in open(os.path.join(a, "viewer.html"), encoding="utf-8").read()
         assert s.set_model("found")["changed"]
         s.export(tmp, "as found"); wait(s)
         b = s.job["result"]["folder"]
@@ -2359,9 +2448,17 @@ def test_fix_sliders():
     s.edits = np.full(vol.shape, NO_EDIT, np.uint8)
     s.z_range = (0, vol.shape[0])
     s.find_tissues({}); wait(s)
+    s.set_model("fixed")                    # the sliders are for the model with the fixes
     st = s.info()["fix_sliders"]
     assert st["auto"] and s.joins_off() == {"bone_joins": []}
     kinds = st["kinds"]
+    # only guesses have a slider: thin walls and walled-in marrow are seen on the scan
+    assert not {"wall", "inside"} & set(kinds) and s.extra["fixes_ml"]["inside"] > 0
+    try:
+        s.set_fix_keep({"wall": 0})
+        raise AssertionError("a wall seen on the scan was turned down")
+    except ValueError:
+        pass
     assert all(kinds[n]["total"] > 0 for n in ("filled", "bridged", "sealed")) and "joined" not in kinds
     assert all(k["kept"] == k["total"] for k in kinds.values()), kinds
     for name, k in kinds.items():
@@ -2466,8 +2563,9 @@ def test_fix_sliders():
         va, vb = (sum(trimesh.load(os.path.join(d, f)).volume for f in ("bone.stl", "spine.stl")
                       if os.path.exists(os.path.join(d, f))) for d in (a, b))
         assert vb < va, (va, vb)
-    # a new search starts with every fix as set automatically
+    # a new search of the same scan keeps the model chosen, with every fix as set automatically
     s.find_tissues({}); wait(s)
+    assert s.model == "fixed"
     assert s.fix_keep == {} and s.info()["fix_sliders"]["auto"] and s.auto is s.auto_fixed
 
 
@@ -2485,7 +2583,7 @@ def test_delete_with_a_fix_turned_down_takes_its_hidden_fixes():
     fixes = np.zeros(shape, np.uint8)
     fixes[13:27, 13:27, 8:17] = seg.FIX_FILLED
     fixes[13:27, 13:27, 38:47] = seg.FIX_FILLED
-    s.auto_fixed, s.fixes = lab, fixes
+    s.auto_fixed, s.fixes, s.model = lab, fixes, "fixed"
     s.auto = s._model_labels()
     s.edits = np.full(shape, NO_EDIT, np.uint8)
     s.z_range, s.settings, s.extra = (0, 40), seg.Settings(), {}
@@ -2618,7 +2716,9 @@ def test_fix_provenance_and_export_selection():
     s.auto_fixed[0, 0] = [1, 3, 3, 1, 1, 1]
     s.fixes[0, 0] = [seg.FIX_WALL, seg.FIX_PAD | seg.FIX_WAS_BONE, seg.FIX_PAD,
                      seg.FIX_MARROW | seg.FIX_WAS_DISC, seg.FIX_BRIDGED | seg.FIX_WAS_CARTILAGE, seg.FIX_BRIDGED]
+    s.model = "fixed"
     s.auto = s._model_labels()
+    assert s.inspect_voxel(0, 0, 4)["fix"] and not s.inspect_voxel(0, 0, 4)["fix_left_out"]
 
     def exported(z=(0, 2)):
         return seg.export_fixes(s.fixes, z, s.auto, s.edits, NO_EDIT, s.model == "found")
@@ -2632,12 +2732,21 @@ def test_fix_provenance_and_export_selection():
     s.edits[0, 0, 5] = 0
     assert not exported()["bridge_materials"]
     s.set_model("found")
-    assert not any(exported()["exported_fix_voxels"].values())
-    assert s.labels()[0, 0].tolist() == [0, 1, 0, 3, 0, 0]
+    # as found: the wall traced on the scan stays, and is said; every guess is out
+    assert exported()["exported_fix_voxels"] == {n: int(n == "wall") for n in seg.FIX_NAMES.values()}
+    assert "thin bone walls" in exported()["repair_note"] and "corrections" not in exported()["repair_note"]
+    assert s.labels()[0, 0].tolist() == [1, 1, 0, 3, 0, 0]
     probe = s.inspect_voxel(0, 0, 4)
     assert probe["automatic"] == "cartilage" and probe["edit"] == "nothing" and probe["fix"]
+    # a guess is said to be left out of this model; a wall followed on the scan is in it
+    assert probe["fix_left_out"] is True and s.inspect_voxel(0, 0, 0)["fix_left_out"] is False
     s.edits.fill(NO_EDIT)
-    assert s.labels()[0, 0].tolist() == [0, 1, 0, 3, 2, 0]
+    assert s.labels()[0, 0].tolist() == [1, 1, 0, 3, 2, 0]
+    # a pad drawn over a traced wall gives it back as found; walled-in marrow stays too
+    s.fixes[0, 0, 1], s.fixes[0, 0, 5] = seg.FIX_PAD, seg.FIX_INSIDE
+    s.auto = s._model_labels()
+    assert s.labels()[0, 0].tolist() == [1, 0, 0, 3, 2, 1]
+    assert exported()["exported_fix_voxels"]["inside"] == 1 and s.inspect_voxel(0, 0, 5)["fix"]
 
 
 def _tiny_series(folder, heights, uid, first=0, **tags):
@@ -2868,10 +2977,13 @@ if __name__ == "__main__":
     test_stop_between_counting_discs_and_calcium()
     test_a_stopped_steps_record_is_closed()
     test_page_after_stop()
+    test_page_enlarge()
+    test_gaps_and_marrow_are_told_the_same_everywhere()
     test_stop_while_reading_files()
     test_metal_is_its_own_part()
     test_skin_metal_shows_and_prints_only_if_chosen()
     test_possible_skin_markers_show_and_print_only_if_chosen()
+    test_every_scan_starts_as_found()
     test_one_search_two_models()
     test_fix_pieces_shortest_first()
     test_fix_sliders()

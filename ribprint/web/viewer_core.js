@@ -283,8 +283,7 @@ void main(){
       draw();
     }
     function setHidden(ids) { hidden = new Set(ids); refreshPieces(); }
-    function highlight(id) { id = id || 0; if (lit === -1 && !id) return;   // a lasso mark stays until cleared
-      if (id !== lit) { lit = id; refreshPieces(); } }
+    function highlight(id) { id = id || 0; if (id !== lit) { lit = id; refreshPieces(); } }
     // Reject blocks of adjacent faces before the triangle tests. Keep the
     // original order, including ties and per-face IDs after hiding a piece.
     const blockSize = 256;
@@ -443,7 +442,7 @@ void main(){
       cam.target[0] += (-dx * rx + dy * up[0]) * k; cam.target[1] += (-dx * ry + dy * up[1]) * k; cam.target[2] += dy * up[2] * k;
     }
     canvas.addEventListener("contextmenu", e => e.preventDefault());
-    let down = null, onClick = null, locked = false;   // a press and release without dragging is a click
+    let down = null, onClick = null;   // a press and release without dragging is a click
     canvas.addEventListener("pointerdown", e => { try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic events */ } ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, b: e.button, shift: e.shiftKey }); last = null;
       down = ptrs.size === 1 && e.button === 0 ? { x: e.clientX, y: e.clientY, t: Date.now() } : null; });
     canvas.addEventListener("pointerup", e => { ptrs.delete(e.pointerId); last = null;
@@ -455,7 +454,6 @@ void main(){
       const p = ptrs.get(e.pointerId), dx = e.clientX - p.x, dy = e.clientY - p.y;
       p.x = e.clientX; p.y = e.clientY;
       if (ptrs.size === 1) {
-        if (locked && p.b === 0 && !p.shift) return;     // the app is using left-drags (lasso)
         if (p.b === 2 || p.b === 1 || p.shift) pan(dx, dy);
         else { cam.yaw -= dx * 0.008; cam.pitch = Math.max(-1.55, Math.min(1.55, cam.pitch + dy * 0.008)); }
       } else if (ptrs.size === 2) {
@@ -470,51 +468,8 @@ void main(){
     window.addEventListener("resize", draw);
     if (typeof ResizeObserver !== "undefined") new ResizeObserver(draw).observe(canvas);
 
-    // the camera as drawn: 16 numbers, column by column (screen x, y from -1 to 1 after dividing by w)
-    function mvp() {
-      const asp = Math.max(1, canvas.clientWidth) / Math.max(1, canvas.clientHeight);
-      return Array.from(mul(persp(0.7, asp, cam.radius * 0.05, cam.dist + cam.radius * 4), lookAt(eye(), cam.target, [0, 0, 1])));
-    }
-    // client pixels to screen coordinates from -1 to 1
-    function toScreen(clientX, clientY) {
-      const r = canvas.getBoundingClientRect();
-      return [((clientX - r.left) / r.width) * 2 - 1, 1 - ((clientY - r.top) / r.height) * 2];
-    }
-    function inside(pt, loop) {
-      let c = false;
-      for (let i = 0, j = loop.length - 1; i < loop.length; j = i++) {
-        const [xi, yi] = loop[i], [xj, yj] = loop[j];
-        if ((yi > pt[1]) !== (yj > pt[1]) && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi) c = !c;
-      }
-      return c;
-    }
-    // draw in red every triangle the loop (screen coordinates) holds, for the parts and pieces keep(name, id) allows
-    function markLoop(loop, keep) {
-      const m = mvp();
-      for (const p of parts) {
-        const { pos, idx, nf } = p.mesh, ids = p.ids, out = new Uint32Array(nf * 3);
-        let n = 0;
-        if (p.visible) for (let t = 0; t < nf; t++) {
-          if (ids && hidden.size && hidden.has(ids[t])) continue;
-          if (!keep(p.name, ids ? ids[t] : 0)) continue;
-          let x = 0, y = 0, z = 0;
-          for (let k = 0; k < 3; k++) { const j = idx[3 * t + k] * 3; x += pos[j]; y += pos[j + 1]; z += pos[j + 2]; }
-          x /= 3; y /= 3; z /= 3;
-          const w = m[3] * x + m[7] * y + m[11] * z + m[15];
-          if (w <= 0) continue;
-          const sx = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w, sy = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w;
-          if (inside([sx, sy], loop)) { out[n++] = idx[3 * t]; out[n++] = idx[3 * t + 1]; out[n++] = idx[3 * t + 2]; }
-        }
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, p.gpu.hb); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, out.subarray(0, n), gl.STATIC_DRAW);
-        p.gpu.hcount = n;
-      }
-      lit = -1; draw();
-    }
-    function clearMark() { lit = 0; for (const p of parts) p.gpu.hcount = 0; refreshPieces(); }
-
     return { setParts, setView, draw, pick, setHidden, highlight, get parts() { return parts; }, cam,
-      set onClick(fn) { onClick = fn; }, get hidden() { return hidden; },
-      mvp, toScreen, markLoop, clearMark, set locked(v) { locked = !!v; } };
+      set onClick(fn) { onClick = fn; }, get hidden() { return hidden; } };
   }
 
   // a packed part (as in viewer.html) back to a mesh, without drawing it

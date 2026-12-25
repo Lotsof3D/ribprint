@@ -1,4 +1,30 @@
-### New in this version (since 0.3.31)
+### New in this version (since 0.3.32)
+
+**If you made a model from a scan with contrast dye, please make it again.** Dye can make blood as bright as bone. When ribprint took that blood out, real bone could go with it, without a warning. In one public test scan with very strong dye, four whole ribs and a large part of the spine were missing. In this version all of them are found. When the app notices dye, it now also says that a missing or cut-off bone can be a mistake of the app and not something in your body. It can miss dye, so compare the model with the slices.
+
+**Better detection of bone, discs and cartilage.** This is about the model **as found**, before the automatic fixes:
+
+* The inside of ribs, vertebrae and other bones is found far more often, so fewer bones look hollow.
+* Thin bone walls at the rib ends are followed on the scan.
+* More discs are found between the vertebrae, and fewer false ones.
+* More of the faint, thin tips of rib cartilage are found, also behind a hand resting on the belly.
+* On most scans with dye, less of the heart, blood vessels and kidneys is taken for bone.
+
+We compared both versions on eight public test scans with labeled bones. On average, the share of labeled bone and cartilage that was found went up like this: ribs from 86% to 92%, vertebrae from 77% to 90%, breastbone from 55% to 77%, and rib cartilage from 77% to 79%. Some of these scans were also used while making the changes, so your scan can do better or worse.
+
+**What it still can't do.** Where a scan shows no bone wall, the opening stays open in the model as found. One exception: a passage less than 10 mm wide that runs through every slice you keep looks just like the inside of a bone, so it can be colored in. Keep more of the height if you see that. On scans with dye, part of the liver, the kidneys or other organs can still show as bone or cartilage. Thick slices and grainy scans still give rougher models.
+
+**New: every scan now starts with the model as found.** Before, the app started with the automatic fixes on. The model as found is what was found on the scan, and the program doesn't guess at missing bone. It can have hollow bones, open rib ends, gaps and loose parts, and those can print badly. They are not a sign of an injury by themselves. To switch back, choose **With the automatic fixes** in step 4: the program then also fills and closes what it guesses is bone, which usually prints more reliably. You don't need a new search, but you choose it again for each scan you open. The command line still makes the model with the fixes.
+
+**New: Enlarge.** Press **Enlarge** above a slice view, or double-click its title bar, to make it as big as all four views together. That makes painting easier. Esc goes back.
+
+**Clearer about gaps.** The lowest front ribs often end free in the model, because a CT can't tell the soft tissue that holds ribs together from muscle. A gap in the model is not a sign of an injury by itself. It can also be real, so compare it with the slices and ask your doctor.
+
+**Removed: Lasso delete.** To take something away, use **Click to delete** on the 3D model or **Delete piece** on a slice for a whole bone or piece, **Erase** for part of one, and **Remove loose cartilage specks** for tiny loose bits. Undo works for all of them.
+
+As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
+
+### Earlier changes (0.3.32)
 
 **Stop now works right away.** Before, Stop waited for the current part of the work to finish, which could take a minute or more on a big scan. Now the app is ready again within about a second, and everything is as it was before the step you stopped, including your 3D model. The stopped work can take a little longer to end in the background. If you start something new before it has, the box says it is waiting for that first. Making the print files still can't be stopped once it has begun.
 

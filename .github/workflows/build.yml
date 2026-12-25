@@ -33,9 +33,13 @@ env:
 
 jobs:
   test:
-    name: Tests on fake scans
+    name: Tests on fake scans (${{ matrix.part }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [converter, app]      # side by side: one after the other they take over half an hour
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -50,18 +54,26 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -c packaging/constraints.txt
       - name: Converter tests
+        if: matrix.part == 'converter'
         run: python tests/test_phantom.py
+      - name: Rib tracing tests
+        if: matrix.part == 'converter'
+        run: python tests/test_ribtrace.py
       - name: 3MF print file tests
+        if: matrix.part == 'app'
         run: python tests/test_threemf.py
       - name: Desktop app tests
+        if: matrix.part == 'app'
         run: python tests/test_app.py
       # The NVIDIA graphics card option, with a stand-in for the card (the robot has none).
       - name: Graphics card option tests
+        if: matrix.part == 'app'
         run: python tests/test_acceleration.py
       # The compiled kernels (ribprint/filters.ptx) can't be read by eye, so they are built
       # again from their source and compared byte for byte. NVIDIA's compiler (from 2017,
       # checked against its SHA-256) is only used here; it is not packed into the app.
       - name: Check the compiled kernels against their source
+        if: matrix.part == 'app'
         run: |
           python packaging/compile_filters.py --fetch
           python packaging/compile_filters.py --check

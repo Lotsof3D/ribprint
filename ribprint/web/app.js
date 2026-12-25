@@ -22,16 +22,31 @@ async function api(path, body) {
 // ---------- state ----------
 const COLORS = { 1: [79, 163, 255], 2: [242, 201, 76], 3: [242, 153, 74], 4: [224, 49, 49], 5: [236, 72, 153],
   6: [0, 232, 255], // faint cartilage on the original slice, for review only
-  // what the automatic fixes added, when "show automatic fixes" is checked (10 + the fix's code):
-  // filled insides of bones, bone joined across a gap, sealed rib ends
-  11: [168, 85, 247], 12: [34, 197, 94], 14: [0, 229, 192],
+  // what the automatic steps added, when "show automatic fixes" is checked (10 + the step's code, seg.FIX_*):
+  // filled insides of bones, bone joined across a gap, marrow space inside found bone, sealed rib ends,
+  // thin bone walls, fitted discs, spine marrow. 13 and 15 are in both models: walls (15) are followed on the
+  // scan, and the marrow space inside found bone (13) is colored in by the program.
+  // 13 is deep blue: lime ran into cartilage and fitted discs with red-green color blindness, and they meet at the rib ends
+  11: [168, 85, 247], 12: [34, 197, 94], 13: [0, 0, 160], 14: [0, 229, 192],
   15: [244, 114, 182], 16: [255, 176, 32], 17: [167, 139, 250] };
+// a code this page has no color for: still drawn, never hidden, and named in the key under the slices
+const OTHER_COLOR = [150, 90, 40];
 // found on the skin, never part of the model: metal (purple) and possible markers that aren't metal (teal)
 const SKIN_NAMES = ["skin_metal", "skin_markers"];
-const AS_FOUND_WHY = "hollow bones, open rib ends and gaps here can come from the scan itself " +
-  "(faint bone or cartilage, noise), not from an injury. Your hand edits stay on top of either model.";
+// every scan starts with the model as found. It can print badly and look broken: said in step 4 and again at the export button
+const AS_FOUND_PRINT = "Before you print: this model can have hollow bones, open rib ends, gaps and loose parts, and those can print badly. " +
+  "They can come from the scan itself (faint bone or cartilage, noise). They are not a sign of an injury by themselves.";
+const AS_FOUND_MORE = "Found bone and thin bone walls are followed on the scan, and the marrow space inside them is " +
+  "colored in by the program. Your hand edits stay on top of either model.";
+const AS_FOUND_SLIDERS = " The sliders that turn each fix up or down are not shown here, because this model has none of the fixes. " +
+  "Choose “With the automatic fixes” to use them.";
+const AS_FOUND_EXPORT = "You are saving the model as found. Hollow bones, open rib ends and loose parts in it can print badly. " +
+  "They are not a sign of an injury by themselves. “With the automatic fixes” above usually prints more reliably.";
+// said wherever gaps are counted. The same words are in app.html (3D model page), viewer.py (GAP_NOTE) and the README
+const GAP_WHY = "A CT can't tell the soft tissue that holds ribs together from muscle, so the model doesn't show it. " +
+  "The lowest front ribs often end free in the model. A gap in the model is not a sign of an injury by itself.";
 const st = { info: null, pos: { x: 0, y: 0, z: 0 }, tool: "look", label: 2, hasLabels: false, z_range: [0, 0],
-  busy: false, task: "", stale3d: false, summary: "", page: "scan", goView: false, fixRebuild: false };
+  busy: false, task: "", stale3d: false, summary: "", page: "scan", big: "", goView: false, fixRebuild: false };
 let viewer3d = null, had3d = false;
 let pieces3d = { gen: -1, names: [], ml: [] };   // the separate bones of the 3D preview, by number
 // life-size X, Y, Z of the print in mm, only while it matches the model: { mm (without the metal at the skin),
@@ -48,11 +63,14 @@ function fixWords() {
   const f = st.info && st.info.extra && st.info.extra.fixes_ml;
   if (!f) return "";
   const parts = [[f.filled, "filling bones"], [f.sealed, "sealing rib ends"], [f.bridged, "joining bone across gaps"],
-    [f.wall, "tracing thin walls"], [f.pad, "fitting disc pads"], [f.marrow, "reclassifying discs as marrow"]].filter(([v]) => v > 0);
-  if (!parts.length) return "Check the fix sliders for changes smaller than 0.01 ml.";
+    [f.pad, "fitting disc pads"], [f.marrow, "turning false discs back into bone"]].filter(([v]) => v > 0);
+  // not among the fixes that guess, so the model as found has them too
+  const seen = (f.wall || 0) + (f.inside || 0);
+  const both = seen > 0 ? ` In both models: ${fmtMl(seen)} of thin bone walls, followed on the scan, and marrow space inside found bone, colored in by the program.` : "";
+  if (!parts.length) return "Check the fix sliders for changes smaller than 0.01 ml." + both;
   const total = parts.reduce((a, [v]) => a + v, 0);
   return `The automatic fixes added ${fmtMl(total)}: ${parts.map(([v, w]) => fmtMl(v) + " " + w).join(", ")}. ` +
-    "Check “show automatic fixes” under the slices to see where.";
+    "Check “show automatic fixes” under the slices to see where." + both;
 }
 const TURNED_DOWN_WHY = "Gaps and hollow spots those fixes would have closed can come from the scan itself " +
   "(faint bone or cartilage, noise), not from an injury.";
@@ -65,7 +83,7 @@ const asFound = () => !!(st.hasLabels && st.info && st.info.model === "found");
 // the model has changed: the 3D preview and the print size shown no longer match it
 function markStale() { st.stale3d = true; dropSize(); }
 function setModelPick() {
-  const m = (st.info && st.info.model) || "fixed";
+  const m = (st.info && st.info.model) || "found";
   for (const r of $$("input[name=model]")) r.checked = r.value === m;
 }
 function enable() {
@@ -73,16 +91,20 @@ function enable() {
   $("#modelPick").hidden = !lab;
   for (const r of $$("input[name=model]")) r.disabled = !idle;
   const down = turnedDown();
-  $("#fixHint").textContent = !lab ? "" : asFound() ? "As found: " + AS_FOUND_WHY
+  $("#fixHint").textContent = !lab ? "" : asFound() ? AS_FOUND_PRINT
     : down.length ? "Turned down by hand: " + down.join(", ") + ". " + TURNED_DOWN_WHY : fixWords();
   $("#fixHint").classList.toggle("warnline", asFound() || down.length > 0);
   // the fix sliders: only for the model with the fixes, and usable while the 3D model rebuilds
   const fx = fixInfo(), fixBusy = st.busy && st.task !== "building the 3D preview";
-  $("#fixSliders").hidden = !lab || asFound() || !fx || !Object.values(fx.kinds).some(k => k.total);
+  const anyFix = !!fx && Object.values(fx.kinds).some(k => k.total);
+  $("#fixSliders").hidden = !lab || asFound() || !anyFix;
+  $("#foundMore").hidden = $("#exportHint").hidden = !asFound();
+  $("#foundMore").textContent = asFound() ? AS_FOUND_MORE + (anyFix ? AS_FOUND_SLIDERS : "") : "";
+  $("#exportHint").textContent = asFound() ? AS_FOUND_EXPORT : "";
   for (const r of $$("#fixRows input")) r.disabled = fixBusy;
   $("#btnFixAuto").hidden = !fx || fx.auto;
   $("#btnFixAuto").disabled = fixBusy;
-  $("#btnExport").textContent = asFound() ? "Export print files (as found)…" : "Export print files…";
+  $("#btnExport").textContent = !lab ? "Export print files…" : asFound() ? "Export print files (as found)…" : "Export print files (with the fixes)…";
   $("#c_fixes").disabled = !lab;
   $("#c_faint").disabled = !lab || st.info?.modality !== "CT";
   $("#faintHint").hidden = $("#c_faint").disabled || !$("#c_faint").checked;
@@ -107,15 +129,15 @@ function enable() {
   $("#tabView").disabled = !had3d;
   $("#tabView").title = had3d ? "The 3D model, full screen" : "Turns on once the 3D model has been built";
   $("#btnFull").disabled = !had3d;
+  for (const v of views) v.enlarge.disabled = !open && !st.big;
   $("#btnPreview").classList.toggle("nudge", lab && idle && (st.stale3d || !had3d));
   $("#previewHint").textContent = !open ? "" : !lab ? "Turns on once step 1 has found bone and cartilage." :
     !had3d ? "Press it to see the model in 3D." : st.stale3d ? "The 3D model is out of date. Press this to show your latest changes. Until then a click on the old model still finds that spot on the slices." :
     "";
   $("#t3d").textContent = had3d
-    ? (st.stale3d ? (st.tool === "blob" || st.tool === "lasso" ? "out of date · press “Update 3D preview” before deleting"
+    ? (st.stale3d ? (st.tool === "blob" ? "out of date · press “Update 3D preview” before deleting"
         : "out of date · press “Update 3D preview” to show your latest changes · a click still finds that spot on the slices")
       : st.tool === "blob" ? "click a bone to delete it (it turns red first) · drag to turn · Ctrl+Z undoes"
-      : st.tool === "lasso" ? "draw a loop around what to remove · Shift+drag or right-drag moves, scroll zooms · turn with the Front/Back/Left/Right buttons"
       : "click the model to see that spot on the slices · drag to turn · scroll to zoom")
     : !open ? "the 3D model appears here once a scan is open"
     : st.busy ? "the 3D model appears here when the work is done"
@@ -414,7 +436,7 @@ async function afterJob(s) {
     const x = st.info.extra || {};
     const out = x.left_out || {}, gone = [];
     if (out.shoulders_ml > 0) gone.push("the shoulder blades, collar bones and arms");
-    if (out.contrast_ml > 0) gone.push(`blood made bright by contrast dye (heart and big blood vessels, ${Math.round(out.contrast_ml)} ml)`);
+    if (out.contrast_ml > 0) gone.push(`blood and organs made bright by contrast dye (such as the heart, big blood vessels and kidneys, ${Math.round(out.contrast_ml)} ml)`);
     if (out.dye_ml > 0) gone.push("contrast dye in the bowel");
     const metal = x.metal || {};
     const skinText = metal.skin_pieces > 0 ? ` ${metal.skin_pieces} piece(s) of metal on the skin (skin markers, ECG leads ` +
@@ -431,7 +453,7 @@ async function afterJob(s) {
     const gaps = (open ? ` ${open} short cartilage gap(s) were left open.` : "") +
       (joined ? ` ${joined} bone gap(s) were joined` + (asFound() ? " in the model with the automatic fixes, and are open in this one." :
         " (green on the slices with “show automatic fixes” checked).") : "") +
-      (open || joined ? " A gap can be real, or faint tissue the scan didn't show, so compare the model with the slices." : "");
+      (open || joined ? " A gap can be real, or faint tissue the scan didn't show, so compare the model with the slices. " + GAP_WHY : "");
     const nj = (x.spine_joints || []).length, thinDiscs = (x.spine_joints || []).filter(j => j.seen === "line").length;
     const spineNote = (nj ? ` Found ${nj} joint(s) between vertebrae` +
       (thinDiscs ? `, ${thinDiscs} of them with a disc too thin to show as a gap (drawn from its dark line on the scan)` : "") + "." : "") +
@@ -451,7 +473,7 @@ async function afterJob(s) {
     setLog((st.summary ? st.summary + " " : "") + (st.stale3d && (rebuild3d || rebuildTimer)
       ? "Updating the 3D model to match the fix sliders…"
       : !st.stale3d
-      ? "Preview built. Check thin walls and gaps on the original slices before printing." + (r.left_out ? " " + r.left_out : "")
+      ? `3D model built, ${asFound() ? "as found" : "with the automatic fixes"}. Check thin walls and gaps on the original slices before printing.` + (r.left_out ? " " + r.left_out : "")
       : "The model changed while the 3D preview was being built, so it doesn't show your latest changes. Press “Update 3D preview” again."));
     st.summary = "";
   } else if (s.task === "making an anonymous copy") {
@@ -466,10 +488,12 @@ async function afterJob(s) {
       printSize = res.size_covers === "both" ? { mm, skinMm: mm, preview: false }
         : res.size_covers === "with_skin_metal" ? { skinMm: mm, preview: false } : { mm, preview: false };
     }
-    if (res.print_warnings && res.print_warnings.length) showNotice(res.print_warnings);
-    setLog((s.result && s.result.model === "found" ? "Saved the model as found, before the automatic fixes. " : "") +
-           (s.result && s.result.turned_down && s.result.turned_down.length
-             ? "Saved with some automatic fixes turned down (" + s.result.turned_down.join(", ") + "). " : "") +
+    // with the warnings about the scan, which the box may still be showing
+    if (res.print_warnings && res.print_warnings.length) showNotice([...res.print_warnings, ...((st.info && st.info.extra || {}).warnings || [])]);
+    setLog((res.model === "found" ? "Saved the model as found, before the automatic fixes. "
+             : res.turned_down && res.turned_down.length
+             ? "Saved the model with the automatic fixes, some of them turned down (" + res.turned_down.join(", ") + "). "
+             : "Saved the model with the automatic fixes. ") +
            "Saved print_model.3mf (ribs, spine, cartilage, calcium and any metal as separate colored parts for your slicer), " +
            "the STL files and viewer.html in a new folder of their own: " + (s.result ? s.result.folder : "inside the chosen folder") + ".");
     showExportDone(res);
@@ -487,9 +511,10 @@ function showExportDone(res) {
   const files = res.files || [];
   if (!res.folder || !files.length) { $("#exportDone").hidden = true; return; }
   const has3mf = files.includes("print_model.3mf");
-  $("#exportDoneText").textContent = has3mf
-    ? "Print files saved in a new folder: print_model.3mf for your slicer, plus report.json, the STLs and viewer.html."
-    : "Print files saved in a new folder (the STLs and viewer.html).";
+  const which = res.model === "found" ? "The model as found is saved in a new folder" : "The model with the automatic fixes is saved in a new folder";
+  $("#exportDoneText").textContent = which + (has3mf
+    ? ": print_model.3mf for your slicer, plus report.json, the STLs and viewer.html."
+    : " (the STLs and viewer.html).");
   if (res.hollows_filled) $("#exportDoneText").textContent += " " + res.hollows_filled.note;
   $("#printService").hidden = !(has3mf && printService.available);
   $("#exportDone").hidden = false;
@@ -578,13 +603,14 @@ async function openSeries(scan) {
   $("#searchAdvice").hidden = true;
   for (const v of views) {
     v.asked = (v.asked || 0) + 1;
-    v.img = v.meta = v.fit = null;
+    v.img = v.meta = v.fit = null; v.other = false;
     v.title.textContent = "";
     drawView(v);
   }
+  $("#otherKey").hidden = true;
   st.hasLabels = false; st.stale3d = false; st.summary = ""; showNotice([]);
   if (viewer3d && had3d) await viewer3d.setParts([], false);
-  had3d = false; setPage("scan"); st.goView = true;
+  had3d = false; setPage("scan"); setBig(""); st.goView = true;
   chain = [["find", findSettings], ["preview", {}]];
   await start("open", { folder, series_uid: entry.uid });
 }
@@ -619,6 +645,7 @@ function showSearchAdvice() {
     tip = "If tips look incomplete, highlight faint cartilage in Touch up and check the original slices.";
   }
   $("#searchTip").textContent = tip;
+  $("#gapWhy").textContent = GAP_WHY;
 }
 
 async function loadInfo(resetPos) {
@@ -665,16 +692,19 @@ async function loadSlice(v) {
   const g = new Uint8Array(buf, 12, w * h), lab = new Uint8Array(buf, 12 + w * h, w * h);
   const c = v.img || document.createElement("canvas"); c.width = w; c.height = h;
   const ctx = c.getContext("2d"), im = ctx.createImageData(w, h), d = im.data, show = $("#c_overlay").checked;
+  v.other = false;
   for (let i = 0; i < w * h; i++) {
     let r = g[i], gg = g[i], b = g[i]; const L = lab[i];
     if (show && L) {
-      const col = COLORS[L], a = L > 10 ? 0.8 : 0.5;     // what the fixes added stands out
+      const col = COLORS[L] || OTHER_COLOR, a = L > 10 ? 0.8 : 0.5;     // what the automatic steps added stands out
+      if (!COLORS[L]) v.other = true;
       r += (col[0] - r) * a; gg += (col[1] - gg) * a; b += (col[2] - b) * a;
     }
     d[4 * i] = r; d[4 * i + 1] = gg; d[4 * i + 2] = b; d[4 * i + 3] = 255;
   }
   ctx.putImageData(im, 0, 0);
   v.img = c; v.meta = { w, h, rowmm, colmm };
+  $("#otherKey").hidden = !views.some(o => o.other);
   drawView(v);
 }
 function drawView(v) {
@@ -738,7 +768,7 @@ $("#btnInspect").onclick = async () => {
     const value = p.value == null ? "Value unavailable" : `${p.value} ${p.unit}`;
     let text = `Original scan ${value}. Before hand edits the selected model shows ${p.automatic}.`;
     if (p.edit) text += ` Hand edit shows ${p.edit}.`;
-    if (p.fix) text += ` Fix recorded here — ${p.fix}.`;
+    if (p.fix) text += ` Automatic step here: ${p.fix}` + (p.fix_left_out ? " (only in the model with the automatic fixes)." : ".");
     if (p.automatic === "nothing") text += p.enclosed.length
       ? ` Bone surrounds this point in the ${p.enclosed.join(" and ")} view. The filling rules also check size and brightness.`
       : " The blue bone outline is open in all three slice views here. A continuous rim in 3D can still have a hole.";
@@ -774,7 +804,7 @@ for (const v of views) {
     loadSlice(v); for (const o of views) if (o !== v) drawView(o);
   }, { passive: false });
   cv.addEventListener("pointerdown", async e => {
-    if (!st.info || !v.fit) return;
+    if (!st.info || !v.fit || justResized()) return;
     holdSweep();
     try { cv.setPointerCapture(e.pointerId); } catch (_) { /* synthetic events */ }
     const p = toImage(v, e);
@@ -817,6 +847,57 @@ for (const v of views) {
   cv.addEventListener("pointercancel", finish);
 }
 window.addEventListener("resize", redrawAll);
+
+// ---------- one slice view enlarged over all four. Display only: the same slice, drawn again at the new
+// size, and toImage works from that drawing, so a click lands on the same voxel in either size ----------
+const VIEW_NAMES = { y: "Front", x: "Side", z: "Top-down" };
+let resizedAt = -1e9;
+// The second half of a double click on "Enlarge" lands on whatever is under it by then. It must not paint,
+// delete a piece or press another button.
+const justResized = () => performance.now() - resizedAt < 400;
+function setBig(axis) {         // "": back to all four
+  const had = document.activeElement, from = views.find(v => v.el.contains(had));
+  st.big = axis;
+  $("#views").classList.toggle("big", !!axis);
+  for (const v of views) {
+    const on = v.axis === axis;
+    v.el.classList.toggle("chosen", on);
+    v.enlarge.textContent = on ? "Back to four views" : "Enlarge";
+    v.enlarge.title = on ? "Show all the views again (Esc)" : "Make this view fill the page, for finer painting";
+    v.enlarge.setAttribute("aria-label", on ? "Back to four views" : `Enlarge the ${VIEW_NAMES[v.axis]} view`);
+    v.cursor = null; v.looking = false;      // both were of the old size
+  }
+  // the button in use may have just been hidden: keep the keyboard where it was
+  if (from) {
+    const to = axis ? views.find(v => v.axis === axis) : from;
+    if (from !== to || !axis) (axis && had.dataset.go ? to.go[axis] : to.enlarge).focus();
+  }
+  redrawAll();
+}
+const drawing = () => views.some(v => v.stroke || v.looking);     // the view must not change size under a stroke
+function toggleBig(v) {
+  if (justResized() || drawing() || v.enlarge.disabled) return;
+  resizedAt = performance.now();
+  setBig(st.big ? "" : v.axis);
+}
+for (const v of views) {
+  const bar = v.el.querySelector(".vt"), box = v.el.querySelector(".vbtn"), pick = document.createElement("div");
+  const button = text => { const b = document.createElement("button"); b.textContent = text; return b; };
+  pick.className = "pick"; pick.setAttribute("role", "group"); pick.setAttribute("aria-label", "Slice view shown");
+  v.go = {};
+  for (const [axis, name] of Object.entries(VIEW_NAMES)) {
+    const b = v.go[axis] = button(name);
+    b.dataset.go = axis; b.title = `Show the ${name} view here`;
+    b.setAttribute("aria-pressed", String(axis === v.axis)); b.classList.toggle("on", axis === v.axis);
+    b.onclick = () => { if (!justResized() && !drawing() && axis !== st.big) setBig(axis); };
+    pick.append(b);
+  }
+  v.enlarge = button("Enlarge");
+  v.enlarge.onclick = () => toggleBig(v);
+  box.append(pick, v.enlarge);
+  bar.addEventListener("dblclick", e => { if (!box.contains(e.target)) toggleBig(v); });
+}
+setBig("");
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(redrawAll).observe($("#views"));
 
 // ---------- deleting separate bones (click a slice or the 3D model with "Delete piece") ----------
@@ -879,7 +960,6 @@ function hover3d(e) {
 }
 async function click3d(e) {
   if (st.busy || !had3d) return;
-  if (st.tool === "lasso") return;
   const hit = viewer3d.pick(e.clientX, e.clientY);
   if (!hit) return;
   if (st.tool !== "blob") {
@@ -923,85 +1003,12 @@ async function click3d(e) {
 function pickTool(name) {
   $$("#tools button").forEach(x => x.classList.toggle("on", x.dataset.tool === name)); st.tool = name;
   $("#btnCut3d").classList.toggle("on", name === "blob");
-  $("#btnLasso").classList.toggle("on", name === "lasso");
-  $("#lassoWhat").hidden = name !== "lasso";
-  $("#v3d").classList.toggle("lasso", name === "lasso");
-  if (viewer3d) viewer3d.locked = name === "lasso";
   enable();
   if (name !== "blob" && viewer3d) viewer3d.highlight(0);
   $("#c3d").style.cursor = name === "blob" ? "crosshair" : "";
   redrawAll();
 }
 $("#btnCut3d").onclick = () => pickTool(st.tool === "blob" ? "look" : "blob");
-$("#btnLasso").onclick = () => {
-  if (st.tool !== "lasso" && !had3d) { setLog("The lasso works on the 3D model: build it first (“Update 3D preview”)."); return; }
-  pickTool(st.tool === "lasso" ? "look" : "lasso");
-};
-
-// ---------- lasso: draw a loop on the 3D model, remove everything of one kind inside it ----------
-const LASSO_KIND = { "1": ["bone", "spine", "vertebra"], "2": ["cartilage"], "3": ["disc"], "4": ["calcium"], "5": ["metal"] };
-const LASSO_WORDS = { "2": "cartilage", "1": "bone", "1,2": "bone and cartilage", "5": "metal",
-  "1,2,3,4,5": "bone, cartilage, discs, calcium and metal" };
-let loopPts = null;
-function drawLoop() {
-  const cv = $("#c3dLoop"), dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.floor(cv.clientWidth * dpr), h = Math.floor(cv.clientHeight * dpr);
-  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
-  const ctx = cv.getContext("2d"); ctx.clearRect(0, 0, w, h);
-  if (!loopPts || loopPts.length < 2) return;
-  const r = cv.getBoundingClientRect();
-  ctx.beginPath();
-  loopPts.forEach(([x, y], i) => { if (i) ctx.lineTo((x - r.left) * dpr, (y - r.top) * dpr); else ctx.moveTo((x - r.left) * dpr, (y - r.top) * dpr); });
-  ctx.closePath(); ctx.fillStyle = "rgba(224,49,49,0.15)"; ctx.fill();
-  ctx.setLineDash([6 * dpr, 4 * dpr]); ctx.lineWidth = 2 * dpr; ctx.strokeStyle = "#ff6b6b"; ctx.stroke();
-}
-function lassoKeep(labels) {
-  const names = new Set(labels.split(",").flatMap(k => LASSO_KIND[k] || []));
-  return (part, id) => {
-    const n = pieces3d.names[id];
-    if (n) return names.has(n);
-    return ((part === "bone" || part === "spine") && names.has("bone")) || (part === "calcium" && names.has("calcium")) ||
-      (part === "metal" && names.has("metal")) ||
-      (part === "cartilage" && (names.has("cartilage") || names.has("disc")));
-  };
-}
-async function finishLasso() {
-  const pts = loopPts; loopPts = null; drawLoop();
-  if (!pts || pts.length < 3 || st.busy || !had3d) return;
-  if (changing()) { setLog(CHANGING); return; }
-  if (st.stale3d) { setLog("The 3D model is out of date. Press “Update 3D preview” first, then draw the loop again."); return; }
-  // a loop of up to about 200 points is plenty
-  const every = Math.max(1, Math.floor(pts.length / 200));
-  const loop = pts.filter((_, i) => i % every === 0).map(([x, y]) => viewer3d.toScreen(x, y));
-  const labels = $("#lassoWhat").value, what = LASSO_WORDS[labels] || "tissue";
-  const body = { mvp: viewer3d.mvp(), loop, labels: labels.split(",").map(Number) };
-  viewer3d.markLoop(loop, lassoKeep(labels));
-  try {
-    const r = await api("lasso", body);
-    if (!r.voxels) { viewer3d.clearMark(); setLog(`No ${what} inside that loop.`); return; }
-    const ok = await ask(`Remove ${r.ml < 1 ? r.ml.toFixed(2) : r.ml.toFixed(0)} ml of ${what} inside the loop (shown red)? ` +
-      "Everything of that kind inside the loop goes, front to back, so turn the model first if something you want to keep " +
-      "is behind it. Undo (Ctrl+Z) brings it back.", "", false);
-    if (!ok) { viewer3d.clearMark(); setLog("Nothing removed."); return; }
-    if (changing() || st.stale3d) { viewer3d.clearMark(); setLog("Nothing removed: the model changed meanwhile. Update the 3D preview, then draw the loop again."); return; }
-    body.apply = true;
-    const done = await api("lasso", body);
-    setLog(`Removed ${done.ml} ml of ${what}. Press Undo (Ctrl+Z) to bring it back.`);
-    markStale(); enable(); refreshAll();
-    start("preview", {});
-  } catch (err) { viewer3d.clearMark(); setLog(err.message, true); }
-}
-$("#c3d").addEventListener("pointerdown", e => {
-  if (st.tool !== "lasso" || e.button !== 0 || e.shiftKey || !had3d || st.busy) return;
-  loopPts = [[e.clientX, e.clientY]]; viewer3d.clearMark(); drawLoop();
-});
-$("#c3d").addEventListener("pointermove", e => {
-  if (!loopPts) return;
-  const [lx, ly] = loopPts[loopPts.length - 1];
-  if (Math.hypot(e.clientX - lx, e.clientY - ly) >= 3) { loopPts.push([e.clientX, e.clientY]); drawLoop(); }
-});
-$("#c3d").addEventListener("pointerup", () => { if (loopPts) finishLasso(); });
-$("#c3d").addEventListener("pointercancel", () => { loopPts = null; drawLoop(); });
 
 $("#btnSpecks").onclick = async () => {
   if (st.busy) return;
@@ -1127,8 +1134,8 @@ for (const radio of $$("input[name=model]")) radio.onchange = async () => {
     if (!r.changed) return;
     dropSize();
     setLog(r.model === "found"
-      ? "Showing the model as found, before the automatic fixes: " + AS_FOUND_WHY
-      : "Showing the model with the automatic fixes (best for printing).");
+      ? "Showing the model as found, before the automatic fixes. " + AS_FOUND_PRINT
+      : "Showing the model with the automatic fixes. The program also fills and closes what it guesses is bone, so check it against the slices.");
     markStale(); enable(); refreshAll();
     if (r.kept) {
       await sendChanges();
@@ -1143,11 +1150,12 @@ for (const radio of $$("input[name=model]")) radio.onchange = async () => {
   } catch (err) { setModelPick(); setLog(err.message, true); }
 };
 // ---------- one slider per kind of automatic fix ----------
+// Thin walls (followed on the scan) and the marrow space inside found bone have none: they are in both models.
 // Each starts at all of its pieces (as set automatically). Sliding left takes the biggest pieces
 // out first. The same search: the slices change at once, and the 3D model is rebuilt by itself
 // (shown as out of date until then, never as the model).
 const FIX_ROWS = [["filled", "Filled bone insides and pinholes", 11], ["sealed", "Sealed rib ends", 14],
-  ["bridged", "Bone joined across gaps", 12], ["wall", "Thin bone walls", 15], ["pad", "Fitted disc pads", 16], ["marrow", "Discs reclassified as marrow", 17]];
+  ["bridged", "Bone joined across gaps", 12], ["pad", "Fitted disc pads", 16], ["marrow", "False discs turned back into bone", 17]];
 // beforeFix: how things stood before a change the app hasn't taken yet, for when it says no
 let beforeFix = null, fixNote = "";
 let fixSend = null, fixInFlight = false, fixSending = null, fixGen = 0, rebuild3d = false, rebuildTimer = 0;
@@ -1331,6 +1339,7 @@ function setPage(name) {
   if (name === "view" && !had3d) name = "scan";
   if (name === st.page) return;
   st.page = name;
+  setBig("");
   document.body.classList.toggle("page-view", name === "view");
   $("#tabScan").classList.toggle("on", name === "scan");
   $("#tabView").classList.toggle("on", name === "view");
@@ -1338,7 +1347,7 @@ function setPage(name) {
   // delete mode chosen on one page must never carry over to the other, where a click meant to
   // move around (or turn the model) would delete whatever is under it
   if (st.tool !== "look") pickTool("look");
-  requestAnimationFrame(() => { redrawAll(); drawLoop(); });
+  requestAnimationFrame(redrawAll);
 }
 $("#tabScan").onclick = () => setPage("scan");
 $("#tabView").onclick = () => setPage("view");
@@ -1350,8 +1359,15 @@ $("#btnFold").onclick = () => {
   $("#btnFold").textContent = folded ? "Show panel" : "Hide panel";
 };
 document.addEventListener("keydown", e => {
-  if (e.key !== "Escape" || st.page !== "view" || !$("#dialog").hidden || loopPts || e.target.tagName === "INPUT") return;
-  if (st.tool === "lasso" || st.tool === "blob") pickTool("look"); else setPage("scan");
+  if (e.key !== "Escape" || st.page !== "view" || !$("#dialog").hidden || e.target.tagName === "INPUT") return;
+  if (st.tool === "blob") pickTool("look"); else setPage("scan");
+});
+// Esc on the Scan page: from an enlarged slice view back to all four. The boxes that Esc closes come first,
+// and so does a text box or a list.
+document.addEventListener("keydown", e => {
+  const t = e.target, typing = t.tagName === "SELECT" || t.tagName === "TEXTAREA" || (t.tagName === "INPUT" && !/^(range|checkbox|radio)$/.test(t.type));
+  if (e.key !== "Escape" || !st.big || !$("#dialog").hidden || typing || drawing()) return;
+  setBig("");
 });
 
 // ---------- light / dark look ----------

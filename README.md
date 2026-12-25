@@ -56,7 +56,7 @@ Linux `~/.cache/ribprint/ribprint-log.txt`.
 ## Reporting a problem
 ribprint keeps a troubleshooting log on your computer. It records the app version, the
 kind of computer (system, processor, memory), the scan's size and spacing, the settings,
-how long each step took and how much memory it used, every paint, erase, delete, lasso
+how long each step took and how much memory it used, every paint, erase, delete
 and undo with how much bone and cartilage it changed, warnings, and errors with their
 details. It is capped at about 6 MB (the oldest part is dropped first). If ribprint
 crashes in a way Python can't catch, it records what it can and offers a report the next
@@ -98,7 +98,8 @@ to look for in the slicer preview. `report.json` lists the same for each file
 size.
 
 **Sealed hollows** are closed pockets inside the model that can't be seen from
-outside, mostly marrow space the automatic fixes weren't sure enough to fill. They
+outside, mostly marrow space that wasn't filled. The model as found can have more of
+them than the model with the automatic fixes. They
 are part of what the scan showed, so ribprint leaves them in. A slicer prints them
 as empty spaces, and a resin printer can trap liquid resin in them. If you'd rather
 have them solid, check **Fill sealed hollows in the one-color model** before you
@@ -161,6 +162,11 @@ the scan itself does.
 
 ## What it fixes automatically
 
+Bone is only filled, closed and joined like this in the model **with the automatic
+fixes**. The app starts with the model **as found**, which leaves out what the fixes
+guess (see [See what the fixes did](#see-what-the-fixes-did)). The rest of this list is
+about both models.
+
 - **Holes from scan noise** in vertebrae and ribs: the soft inside of bones is
   filled, pinholes are sealed, and real openings (like the spinal canal) are kept.
 - **Thin bone walls**: the breastbone and the front ends of the ribs often have a
@@ -168,7 +174,8 @@ the scan itself does.
   bone is kept, and the marrow inside is filled, so they print solid instead of
   turning into cartilage or holes. On scans too noisy for this, the step is skipped.
 - **Gaps in ribs and cartilage** are counted after the search. Gaps in cartilage
-  always stay open. Short gaps in bone are joined, and you can undo that in step 4.
+  always stay open. Short gaps in bone are joined in the model with the automatic
+  fixes, and you can undo that in step 4.
 - **Smooth joins**: bone and cartilage (and the discs) share the face where they
   touch and are smoothed as one surface, so a rib runs straight into its cartilage
   with no rounded ends or groove, and the parts fit together exactly in a
@@ -189,21 +196,32 @@ the scan itself does.
 
 ### See what the fixes did
 
-One search gives two models. The model **with the automatic fixes** is the one meant
-for printing. The model **as found** is the same search with everything the fixes
-added taken back out: filled bone insides (including dark, fatty marrow sealed inside
-a rib or vertebra) and sealed pinholes, rib ends made solid
-where they meet their cartilage, traced thin walls and any gap bridges. Fitted
-disc pads and marrow corrections revert to their earlier tissue labels. What was
-left out (dye, shoulder blades, loose bits in the belly) stays out of both.
+One search gives two models, and the app starts every scan with the first one:
+
+- **As found**: what was found on the scan. The program doesn't guess at missing bone.
+  This model can have hollow bones, open rib ends, gaps and loose parts, and those can
+  print badly. They are not a sign of an injury by themselves.
+- **With the automatic fixes**: the program also fills and closes what it guesses is
+  bone. That usually prints more reliably, but a guess can be wrong or hide a real gap.
+
+You choose in step 4, and the next scan you open starts as found again. The
+[command line](#use-from-the-command-line-developers) always makes the model with the
+automatic fixes. In both models, found bone and thin bone walls are followed on the scan, and the marrow
+space inside them is colored in by the program. The model as found leaves out bone
+insides filled where the found bone is open, rib ends made solid where they meet their
+cartilage, and any gap bridges. Fitted disc pads go back to
+what they were before, and places where a false disc was turned back into bone are left
+open. What was left out (dye, shoulder blades, loose bits in the belly) stays out of both.
 
 In the app, check **show automatic fixes** under the slices to color what the fixes
-added (purple: filled, teal: sealed rib end, green: bone joined across a gap). To see the
-model without them, pick **As found, before the fixes** in step 4, then preview or
-export it as usual. Switching needs no new search, and your hand edits stay on top of
+add (purple: filled, teal: sealed rib end, green: bone joined across a gap). It works with
+either model chosen, but only the model with the fixes has those parts in it. Pink (thin
+bone wall) and deep blue (marrow space inside found bone) are in both models. To use the
+fixes, pick **With the automatic fixes** in step 4, then preview or export as usual; pick
+**As found** to go back. Switching needs no new search, and your hand edits stay on top of
 either model. Each model's 3D view is kept, so switching back to one you have already
 seen is instant, also after deleting bones with a click (they stay hidden). After
-painting, a lasso or a height change it is built again, so it never shows an old model.
+painting or a height change it is built again, so it never shows an old model.
 Deleting a bone in the model as found also deletes what the fixes had added to it. `report.json` says which model was exported and how much each fix added
 (`fixes_ml`, in ml). Hollow bones, open rib ends and gaps in the model as found often
 come from the scan itself (faint bone or cartilage, noise), not from an injury, so
@@ -211,8 +229,10 @@ compare it with the slices before reading anything into it.
 
 ### Turn each fix up or down
 
-Step 4 has separate sliders for filled bone insides and pinholes, sealed rib ends,
-bone bridges, thin walls, fitted disc pads and vertebral marrow.
+When you choose **With the automatic fixes**, step 4 has separate sliders for filled bone
+insides and pinholes, sealed rib ends, bone bridges, fitted disc pads and false discs
+turned back into bone. The model as found has none of these, so it shows no sliders. Thin bone walls and
+the marrow space inside found bone have no slider: they are in both models.
 Only fixes found in the scan appear. Bone bridges show how much cartilage they cover. Each starts where the search set it (all of its pieces). Sliding one left
 takes that fix's biggest pieces out first, so the small pinholes stay filled longest;
 the label says how many pieces are kept, how much they add and the longest one kept.
@@ -298,7 +318,7 @@ above). There is nothing to install first. Then:
    search is stopped or fails, the slices go back to the last real result. Click or
    scroll a view to look around yourself while it works.
    When the model is ready the app moves to the **3D model** page, where the model
-   fills the window. Click to delete, Lasso delete, Undo, Remove loose cartilage
+   fills the window. Click to delete, Undo, Remove loose cartilage
    specks and Export print files all work there (from the small card on the right,
    which **Hide panel** tucks away). **← Back to scan**, the **Scan** tab or Esc
    brings back the slices and settings; **Full screen** above the small 3D view, or
@@ -317,17 +337,24 @@ above). There is nothing to install first. Then:
    a MIP series).
 3. **Touch up** on the front, side and top-down slices: *Paint* or *Erase* bone,
    cartilage, disc or calcium, or *Delete piece* to remove one bone. Ctrl+Z undoes.
-   Hand edits survive re-running step 2.
+   Hand edits survive re-running step 2. Press **Enlarge** above a slice view (or
+   double-click its title bar) to make it as big as all four views together for finer
+   painting. While enlarged, scroll to change slice, use **Front**, **Side** and
+   **Top-down** in the bar to switch views, and press **Back to four views** or Esc to
+   return.
    **Highlight faint cartilage in cyan** marks automatically detected cartilage
    whose original CT value falls below the clear cartilage threshold used for
    that search. Noise can also cause this. The highlight is a visual check only,
    excludes hand edits, and never prints.
    **Gaps**: after a search, the message at the bottom and **Last search** in step 1 say
-   how many short gaps in the cartilage were left open and how many gaps in bone were
-   joined. A gap can be real, or
-   tissue too faint to find, so compare the model with the slices. Uncheck **show
-   colors** to see the scan itself. Joined bone is green with **show automatic fixes**
-   checked. `report.json` lists each one: how long it is (`gap_mm`), and where it starts
+   how many short gaps in the cartilage were left open and how many gaps in bone the
+   automatic fixes join. A gap can be real, or
+   tissue too faint to find, so compare the model with the slices. A CT can't tell the
+   soft tissue that holds ribs together from muscle, so the model doesn't show it. The
+   lowest front ribs often end free in the model. A gap in the model is not a sign of an
+   injury by itself. Uncheck **show
+   colors** to see the scan itself. Bone is only joined in the model with the automatic
+   fixes; the joins are green with **show automatic fixes** checked. `report.json` lists each one: how long it is (`gap_mm`), and where it starts
    and ends (`from_voxel` and `to_voxel`: slice, row and column, counted from 0). For a
    cartilage gap it also gives the typical brightness in the middle of the gap
    (`median_hu`) and the width of any dark stretch in it (`dark_span_mm`), which makes a
@@ -345,23 +372,19 @@ above). There is nothing to install first. Then:
    **Save a log of what was done** (step 4) writes a text file listing every step
    (open, find, paint, erase, delete, undo) with sizes and slice numbers and no
    patient details. Attach it when you report a problem.
-   **Lasso delete**: press **Lasso delete**, pick what to remove (cartilage, bone,
-   both, or everything), and draw a loop around it in the 3D view. It is shown in red
-   and you are asked before anything goes; it removes everything of that kind inside
-   the loop, front to back. Ctrl+Z brings it back. **Remove loose cartilage specks**
-   clears tiny cartilage bits that touch no bone.
+   **Remove loose cartilage specks** clears tiny cartilage bits that touch no bone.
 4. **Keep this height**: trim the top and bottom of the print. A whole-body scan
    starts as just the chest; drag the sliders to take in more.
-5. **Update 3D preview** to see your touch-ups in 3D (after a lasso or a speck
+5. **Update 3D preview** to see your touch-ups in 3D (after a speck
    clean-up it updates by itself), then **Export print files**
    (`print_model.3mf` with the four colored parts, the STLs and viewer.html). Each
    export goes into a new folder of its own inside the folder you pick, named after the
    title and the date and time (for example `3D model from CT scan 2026-12-13 19-30`),
    so several exports never mix or overwrite each other. Or save a copy of the scan without patient details to send to someone.
-   Above the preview button you choose the model: **With the automatic fixes (best
-   for printing)** or **As found, before the fixes** (see
-   [See what the fixes did](#see-what-the-fixes-did)). The export button and
-   `report.json` say which one you export.
+   Above the preview button you choose the model: **As found**, which every scan starts
+   with, or **With the automatic fixes**, which usually prints more reliably (see
+   [See what the fixes did](#see-what-the-fixes-did)). The export button, the message
+   after an export and `report.json` say which one you export.
    Once the 3D preview is built, the print's size shows under **Print size** (width ×
    depth × height in mm). Open **Check it fits my printer** and type your printer's
    build space: it says whether the model fits as it stands, and if it doesn't,
@@ -402,6 +425,9 @@ On Linux the app's own window needs GTK and WebKit (`pip install pywebview[gtk]`
 python -m ribprint SCAN_FOLDER OUTPUT_FOLDER
 ```
 
+This makes the model **with the automatic fixes**. For the model as found, which the app
+starts with, use the app (see [See what the fixes did](#see-what-the-fixes-did)).
+
 `SCAN_FOLDER` is the folder of DICOM files (for example copied off the scan CD),
 or a single `.nrrd`, `.nii.gz` or `.mha` file. If a folder holds several series,
 ribprint starts with the plain CT series with the most slices, preferring it to
@@ -436,7 +462,7 @@ used anywhere.
 | Fake CT scans made by the tests (`tests/`) | Every build is checked on them: bone holes, cartilage, discs, calcium, metal implants, thin rib ends, shoulders, bowel dye, joins and patient details. |
 | A public research whole-body CT (3.3 mm slices, arms up, dye in the bowel), the one used in the embodi3d "CT to 3D print" tutorial | Rib cage, cartilage and discs come out well; arms, shoulders and bowel dye are left out. |
 | A volunteer's chest CT, three series from the same scan: thin 0.8 mm, 2 mm, and a sharpened "lung" series | The thin and 2 mm series give nearly the same model (the 2 mm one finds fewer discs). The lung series finds far too much cartilage, so the app warns about it. Vertebrae: the thin series finds the joints between the vertebrae down most of the chest, thin upper-back discs included; the 2 mm series finds most of them and names the stretch where its slices are too thick to see the thinnest discs. |
-| A 1 mm chest CT with a sharpened "lung" filter and no dye | Grainy: false cartilage in the side and belly wall muscle. The app warns; clean up with *Lasso delete*. |
+| A 1 mm chest CT with a sharpened "lung" filter and no dye | Grainy: false cartilage in the side and belly wall muscle. The app warns; clean up with *Remove loose cartilage specks*, *Click to delete* or *Erase*. |
 | A 4 mm MIP chest CT with dye in the blood | The dye-filled heart is left out and the spine kept, but some belly organs come out as bone. The app warns about MIP series. |
 | A CT angiogram (dye in the blood, checking for a clot), with a side-view copy | The heart, the lung artery and the aorta (about 750 ml of dye-filled blood) are left out; ribs, cartilage and spine kept. |
 
@@ -502,7 +528,7 @@ other cartilage (grainy scans skip this, as their noise would look like cartilag
 The front ends of the ribs are hollow, with a wall that can be a pixel thick and
 barely brighter than cartilage, so they used to print as open cups. ribprint keeps
 a pixel that is clearly brighter than the tissue on both sides of it (a thin wall),
-then closes and fills each rib end where it meets its cartilage, never making a ring
+then (in the model with the automatic fixes) closes and fills each rib end where it meets its cartilage, never making a ring
 of bone or joining two bones. Thin walls and thin cartilage only count next to the
 skeleton, not next to small loose bright bits such as contrast dye in the bowel.
 Calcium is a bright spot inside cartilage or a disc that isn't part of a rib or
@@ -561,15 +587,22 @@ themselves, and each part is given back the small volume the smoothing took.
 - A disc squashed thinner than about 2 mm can be missed even on a thin-slice scan:
   the two vertebrae then stay joined in the model, and the report names that stretch
   of spine so you can check the slices there.
+- A passage through bone less than 10 mm wide that runs through every slice kept looks
+  just like the inside of a bone cut off at both ends, so it can be colored in, in the
+  model as found too. Keep more of the height, so that its openings show.
+- On scans with contrast dye in the blood, real bone beside that blood (ribs, spine,
+  breastbone) can be left out with it where both are about as bright, and organs can
+  still show as bone or cartilage. The app says so when it notices the dye, but it can
+  miss dye, so compare the model with the slices.
 - Contrast dye in the bowel is left out when it lies deep in the belly; dye close
-  under the skin or right against a bone can stay. Use *Click to delete* or *Lasso
-  delete* to remove it.
+  under the skin or right against a bone can stay. Use *Click to delete* or *Erase*
+  to remove it.
 - If fluid around a lung keeps it away from the ribs, check that no rib piece in the
   upper back went out with the shoulder blades (check the shoulders box to compare).
 - Sharpened "lung" series and MIP (maximum intensity) series give too much
   cartilage, and on a MIP the belly organs can come out as bone. The app warns about
   both. Use the plain soft-tissue series when there is one, or clean up with
-  *Lasso delete*.
+  *Remove loose cartilage specks*, *Click to delete* or *Erase*.
 - Very thin slices (under 1 mm) over the whole chest need a lot of memory: about
   6 GB while bone and cartilage are found, and 4 to 11 minutes. A computer with 8 GB
   may struggle; a 2 mm series of the same scan is quicker and gives nearly the same model.
@@ -580,9 +613,14 @@ themselves, and each part is given back the small volume the smoothing took.
 - **Gaps in the cartilage can go either way.** A gap can be a real separation, and it is
   never joined. Faint, thin cartilage can also be missed, which can make a healthy rib
   tip look detached. Gaps are not marked in 3D: the app says how many it found after a
-  search, and `report.json` lists where each one is. Short gaps in bone are joined, which
-  can hide a real one: they are green on the slices with **show automatic fixes** checked.
+  search, and `report.json` lists where each one is. The model with the automatic fixes
+  joins short gaps in bone, which can hide a real one: they are green on the slices with
+  **show automatic fixes** checked. The model as found leaves them open.
   Compare the model with the slices.
+- **Ribs that look apart in the model may be held together in the body.** A CT can't tell
+  the soft tissue that holds ribs together from muscle, so the model doesn't show it. The
+  lowest front ribs often end free in the model. A gap in the model is not a sign of an
+  injury by itself.
 - MRI is not supported yet.
 - Not a medical device. For understanding and education, not diagnosis.
 
@@ -590,13 +628,14 @@ themselves, and each part is given back the small volume the smoothing took.
 
 ```
 python tests/test_phantom.py
+python tests/test_ribtrace.py
 python tests/test_threemf.py
 python tests/test_app.py
 python tests/test_acceleration.py
 ```
 
 Builds fake chest CTs and checks bone holes, cartilage, discs, calcium, watertight
-STLs, joins that meet flush, the 3MF file, the app's delete, lasso and undo, opening
+STLs, joins that meet flush, the 3MF file, the app's delete and undo, opening
 `.nrrd` files and that no patient details leak. `make_phantom.py` is
 a simple cage (normal and very noisy, with faint spots); `make_phantom_real.py` is
 shaped like a normal adult rib cage (flat curved ribs, costal margin, breastbone,

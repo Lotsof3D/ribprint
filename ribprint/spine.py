@@ -43,7 +43,10 @@ BLUR_MM = 1.5          # in-slice blur before scoring (the scan's own grain woul
 SLAB_MM = 6.0          # the spine's middle is judged on a slab this wide, side to side
 MIN_DARK_HU = 90.0     # a joint's line is on average at least this much darker than the end
                        #    plates on both sides of it (spongy bone and noise score ~0-60)
-MAX_LINE_HU = 250.0    # ...and itself no brighter than this on average (disc, not bone)
+FAINT_DARK_HU = 75.0   # ...or this much, if its end plates stand out by FAINT_PLATE_HU: a disc thinner than a
+FAINT_PLATE_HU = 60.0  #    slice blurs with them, and a band of dark marrow in a vertebra has none (~20 or less)
+MAX_LINE_HU = 250.0    # ...and itself no brighter than this on average (disc, not bone), or than the middle
+                       #    of this spine's own bone where that is denser: a thin line blurs with it
 MIN_COVER = 0.6        # ...and runs across at least this share of the vertebral body
 MAX_TILT_DEG = 40.0    # ...tilted no more than this from level
 MAX_SPREAD_MM = 2.5    # ...and flat: its points lie this close to one tilted plane
@@ -54,6 +57,13 @@ PLATE_SLICE_MM = 2.0   # end plates can only be told apart from the bone behind 
                        #    thin or thinner. On thicker slices thin discs are left to segment's
                        #    dark_disc_layers
 SAME_JOINT_MM = 3.0    # lines closer than this (at the spine's middle) are the same joint
+LEVEL_FILL = 0.3       # a disc fills this share of its upright box (as segment's disc_min_fill), or it leans
+FAT_HU = (-150.0, 0.0) # fat is this dark (gas, in a worn disc, is far darker). A gap between two bones holds some...
+FAT_SHARE = 0.05       # ...a disc none: a line, or a piece that needs end plates, with more than this is no disc
+LEAN_PLATE_HU = 75.0   # ...and then its end plates stand out this much (real ones: about 90 or more)
+SQUASHED_HU = 15.0     # marrow of a squashed vertebra is this much brighter than the discs beside it...
+SQUASHED_SHARE = 1.25  # ...which are at most this many times a usual vertebra apart...
+SQUASHED_MM = 30.0     # ...or this far, with too few others to compare with
 SHORT_MM = 10.0        # two joints closer than this are worth a look (thinnest vertebrae, in the
                        #    neck, are about 12-15 mm from one disc to the next)
 LONG_SHARE = 1.7       # a stretch this many times longer than the usual vertebra nearby, with no
@@ -101,8 +111,11 @@ def _body_outline(bone, discs, line, spacing):
     return out_f, out_b
 
 
-def find_joints(hu, bone, discs, spacing, log=None):
-    """The joints between vertebral bodies, from the bottom of the scan up.
+def find_joints(hu, bone, discs, spacing, log=None, layers=None, lines=None):
+    """The joints between vertebral bodies, from the bottom of the scan up. layers: the part of
+    `discs` that was bone until its dark layer was seen (segment.dark_disc_layers).
+    lines: a mask to mark the dark lines themselves in, voxel by voxel as the scan shows them,
+    where `thin` is a smooth pad fitted to each.
 
     Returns (thin, marrow, joints, notes):
       thin    mask of disc tissue found at joints that had been taken for bone
@@ -153,6 +166,8 @@ def find_joints(hu, bone, discs, spacing, log=None):
     if not body.any():
         return thin, np.zeros_like(bone), [], []
     img = ndi.gaussian_filter(hu[box].astype(np.float32), [0, BLUR_MM / sy, BLUR_MM / sx])
+    usual = float(np.median(img[body]))
+    most = max(MAX_LINE_HU, usual)
     h = max(2, int(round(LOOK_MM / sz)))
     up = np.full(img.shape, -1e4, np.float32)
     down = np.full(img.shape, -1e4, np.float32)
@@ -170,8 +185,6 @@ def find_joints(hu, bone, discs, spacing, log=None):
     dark[-edge:] = 0
     plates_seen = sz <= PLATE_SLICE_MM
     cand = ndi.binary_opening(dark >= MIN_DARK_HU / 2, np.ones((1, 2, 2), bool))
-    if not plates_seen:
-        cand[:] = False
     lab, n = ndi.label(cand, np.ones((3, 3, 3), bool))
     area = body.sum((1, 2))
     found = []          # (z at the middle, plane coefficients, voxels, seen)
@@ -196,13 +209,18 @@ def find_joints(hu, bone, discs, spacing, log=None):
         tilt = float(np.degrees(np.arctan(np.hypot(coef[1], coef[2]))))
         mean_dark = float(dark[zz, yy_, xx_].mean())
         mean_hu = float(img[zz, yy_, xx_].mean())
-        if (mean_dark < MIN_DARK_HU or mean_hu > MAX_LINE_HU or tilt > MAX_TILT_DEG
+        if (mean_dark < FAINT_DARK_HU or mean_hu > most or tilt > MAX_TILT_DEG or _has_fat(img[zz, yy_, xx_])
                 or spread > MAX_SPREAD_MM):
             continue
         score = _end_plates(m, sl, img, body, spacing)
-        if score is None or score[1] < MIN_PLATE_HU:
-            continue            # no end plates right against it: a dark band inside a vertebra
-        found.append((zz, yy_, xx_, coef, tilt))
+        # On thick slices most end plates can't be told apart: there a line only stands for a joint of
+        # its own if they are clear, and else shows how far a disc found at the same place goes.
+        clear = mean_dark >= MIN_DARK_HU and plates_seen
+        if score is not None and score[1] >= (MIN_PLATE_HU if clear else FAINT_PLATE_HU):
+            found.append((zz, yy_, xx_, coef, tilt))
+        elif score is not None and score[1] >= MIN_PLATE_HU and not plates_seen and mean_dark >= MIN_DARK_HU:
+            found.append((zz, yy_, xx_, coef, tilt, "part"))
+        # (no end plates right against it: a dark band inside a vertebra)
     del lab, cand
     # discs found as gaps are joints too, if they are one: a real disc has the bright end
     # plates of two vertebrae right above and below it. Spongy bone can be dark enough in
@@ -227,7 +245,18 @@ def find_joints(hu, bone, discs, spacing, log=None):
         score = _end_plates(piece, sl, img, body, spacing)
         # Only its darkness is checked: a disc that shows as a gap is never taken away for
         # want of clear end plates (dense bone, or a scan too soft to show them).
-        if score is not None and score[0] < MIN_DARK_HU / 2:
+        # A dark layer inside bone never showed as a gap, so it needs them, like a thin line does:
+        # a dark band across a vertebra has none.
+        # A piece that only counts as flat along its own leaning plane (segment._flat_shape) has less
+        # to show for itself, so it needs clear ones: the marrow of a squashed vertebra has weak ones,
+        # and near the first and last slice, where they can't be judged, a gap between two arches passes.
+        size, need = np.count_nonzero(piece), -np.inf
+        if plates_seen and size < LEVEL_FILL * piece.size:
+            need = LEAN_PLATE_HU
+        elif plates_seen and layers is not None and 2 * np.count_nonzero(piece & layers[box][sl]) > size:
+            need = MIN_PLATE_HU
+        dull = (need == LEAN_PLATE_HU) if score is None else (score[0] < MIN_DARK_HU / 2 or score[1] < need)
+        if dull or (need > 0 and _has_fat(img[sl][piece])):
             not_disc[sl] |= piece
             continue
         a = np.c_[np.ones(len(zz)), yy_ * sy, xx_ * sx]
@@ -248,14 +277,20 @@ def find_joints(hu, bone, discs, spacing, log=None):
         zm = mid_z(coef, zc)
         joints.append({"z_mm": zm, "coef": coef, "tilt": tilt, "seen": seen, "vox": (zz, yy_, xx_)})
     joints.sort(key=lambda j: j["z_mm"])
-    # one joint can show as a disc and as dark lines along its edges: keep one
+    # one joint can show as a disc and as dark lines along its edges: keep one, and the lines with it
     merged = []
+    rank = {"part": 0, "line": 1, "disc": 2}
     for j in joints:
+        j["lines"] = [j["vox"]] if j["seen"] != "disc" else []
         if merged and j["z_mm"] - merged[-1]["z_mm"] < SAME_JOINT_MM:
-            if merged[-1]["seen"] != "disc" and j["seen"] == "disc":
+            both = merged[-1]["lines"] + j["lines"]
+            if rank[j["seen"]] > rank[merged[-1]["seen"]]:
                 merged[-1] = j
+            merged[-1]["lines"] = both
             continue
         merged.append(j)
+    merged = [j for j in merged if j["seen"] != "part"]
+    merged = _without_squashed(merged, img)
     # make the thin joints' dark lines into disc: one smooth pad, where the line is
     t3 = np.zeros(b3.shape, bool)
     out = []
@@ -263,6 +298,11 @@ def find_joints(hu, bone, discs, spacing, log=None):
         zz, yy_, xx_ = j["vox"]
         if j["seen"] == "line":
             t3 |= _pad(yy_, xx_, j["coef"], body, spacing)
+        for at in j["lines"] if lines is not None else ():
+            if j["seen"] == "line":
+                lines[box][at] = True
+            elif not plates_seen:       # on thick slices a disc can show as a patch of its line
+                lines[box][at] = img[at] < usual        # (no brighter than this spine's bone usually is)
         zc = int(np.clip(round(j["z_mm"] / sz), 0, nz - 1))
         c = j["coef"]
         out.append({"z_mm": round(j["z_mm"], 1),
@@ -282,6 +322,33 @@ def find_joints(hu, bone, discs, spacing, log=None):
         log(f"{ndi.label(not_disc, np.ones((3, 3, 3), bool))[1]} 'disc(s)' in the middle of a vertebra were dark "
             "spongy bone, not disc: given back to the bone")
     return thin, marrow, out, notes
+
+
+def _without_squashed(joints, img):
+    """Leave out dark lines that are the marrow of a vertebra squashed flat: it has end plates
+    close above and below too. Told from a disc by two things together: it is clearly brighter
+    than the discs on both sides of it, and without it those two are one vertebra apart."""
+    out = list(joints)
+    hu = {id(j): float(img[j["vox"]].mean()) for j in joints}
+    for j in joints:
+        i = next(k for k, o in enumerate(out) if o is j)
+        if j["seen"] != "line" or not 0 < i < len(out) - 1:
+            continue
+        below, above = out[i - 1], out[i + 1]
+        apart = above["z_mm"] - below["z_mm"]
+        zs = [o["z_mm"] for o in out]
+        usual = [b - a for k, (a, b) in enumerate(zip(zs, zs[1:])) if k not in (i - 1, i) and b - a >= SHORT_MM]
+        most = SQUASHED_SHARE * float(np.median(usual)) if len(usual) >= 2 else SQUASHED_MM
+        if apart <= most and hu[id(j)] >= max(hu[id(below)], hu[id(above)]) + SQUASHED_HU:
+            out.pop(i)
+    return out
+
+
+def _has_fat(values):
+    """Is more than FAT_SHARE of a dark layer as dark as fat? Then it is a gap between two bones.
+    (Beside gas, the blurred edge of the gas is that dark too.)"""
+    gas = float((values <= FAT_HU[0]).mean())
+    return float((values < FAT_HU[1]).mean()) - gas > max(FAT_SHARE, 2 * gas)
 
 
 def _end_plates(piece, sl, img, body, spacing):
