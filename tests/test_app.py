@@ -1218,13 +1218,14 @@ def test_a_stopped_steps_record_is_closed():
 
     def is_closed(record):
         assert {k: record[k] for k in closed} == closed, record
-    said, own = [], s._own
+    said, own, pressers = [], s._own, []
 
     def find(scan, st, peek):
         def own_then_stop():
             s._own = own
             record = own()
             presser = threading.Thread(target=lambda: said.append(s.stop()))      # just as progress() is about to write
+            pressers.append(presser)
             presser.start()
             presser.join(0.3)
             return record
@@ -1233,6 +1234,8 @@ def test_a_stopped_steps_record_is_closed():
             s.progress(0.5, "halfway")
         finally:
             s._own = own
+            for presser in pressers:      # a step that has ended can't be stopped, so the press lands first
+                presser.join(20)
     s._find = find
     s.find_tissues({})
     first = s.job
