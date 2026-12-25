@@ -81,9 +81,9 @@ function newPage(code) {
     addEventListener: (name, fn, first) => { if (name === "keydown") keys[first ? "unshift" : "push"](fn); },
     removeEventListener: (_, fn) => { if (keys.includes(fn)) keys.splice(keys.indexOf(fn), 1); }, body: new El("body", doc), documentElement: new El("html", doc), hidden: false });
   doc.activeElement = doc.body;
-  let skew = 0;
+  let skew = 0;      // the page's clock: moved by the tests alone, so a slow computer is not taken for a slow user
   const page = vm.createContext({ document: doc, window: { addEventListener() {}, devicePixelRatio: DPR }, location: { search: "?k=x" }, URLSearchParams, fetch, console, navigator: {}, screen: {},
-    performance: { now: () => performance.now() + skew }, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout, setInterval: (fn, ms) => setInterval(fn, ms).unref(), clearInterval,
+    performance: { now: () => skew }, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout, setInterval: (fn, ms) => setInterval(fn, ms).unref(), clearInterval,
     requestAnimationFrame: fn => fn(), RibViewer: { create: () => viewer } });
   vm.runInContext(code, page);
   const js = e => vm.runInContext(e, page), V = axis => views.find(v => v.axis === axis);
