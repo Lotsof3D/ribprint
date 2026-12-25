@@ -1,6 +1,6 @@
 ### New in this version (since 0.3.32)
 
-**If you made a model from a scan with contrast dye, please make it again.** Dye can make blood as bright as bone. When ribprint took that blood out, real bone could go with it, without a warning. In one public test scan with very strong dye, four whole ribs and a large part of the spine were missing. In this version all of them are found. On scans with dye in the blood, the app now also says that a missing or cut-off bone can be a mistake of the app and not something in your body. Scans without dye don't have this problem.
+**If you made a model from a scan with contrast dye, please make it again.** Dye can make blood as bright as bone. When ribprint took that blood out, real bone could go with it, without a warning. In one public test scan with very strong dye, four whole ribs and a large part of the spine were missing. In this version all of them are found. When the app notices dye, it now also says that a missing or cut-off bone can be a mistake of the app and not something in your body. It can miss dye, so compare the model with the slices.
 
 **Better detection of bone, discs and cartilage.** This is about the model **as found**, before the automatic fixes:
 

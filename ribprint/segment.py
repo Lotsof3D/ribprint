@@ -401,10 +401,22 @@ DYE_TOUCH_MM2 = 30.0          # with soft bone, a part of dye that shares more t
 DYE_DARK_HU = 100.0           # dyed organs are brighter than this right through; soft marrow is darker
 DYE_BACK_ML = 1.0             # a clearly harder piece this big inside the dye stays, whatever it is
 DYE_PROOF_ML = 5.0            # this much must pass all of it before anything is left out
+DYE_PROOF_TOUCH = 0.02        # ...and of its surface at most this much touches bone (the end of a swollen rib: 0.04)
+# solid, even bone (an ivory vertebra, a swollen rib) looks like dye, but is in line with the skeleton (_in_line)
+DYE_LINE_MM = 18.0            # the next bone above and below is within this (a disc is thinner)...
+DYE_LINE_SHARE = 0.5          # ...and covers at least this share of it (dye: at most 0.12 both ways; bone: 0.7 and up)
+DYE_LINE_CUT = 0.9            # ...where the scan ends on the other side, this share (dye: at most 0.69; bone: 0.96)
+DYE_LINE_ENDS = 0.2           # or bone runs into it from opposite sides, each at least this share of its own
+                              # cross-section (dye: at most 0.06; bone: 0.38)
+DYE_LINE_OPPOSITE = -0.7      # (the cosine between the two directions)
+DYE_MAYBE_RISE = 0.3          # like DYE_SHELL_RISE, for a part that may be dye: only a warning hangs on it
+DYE_LINE_ML = 100.0           # parts of dye that touch are also looked at as one, up to this size
 # dye in the bowel and other bright bits deep in the belly (loose_dye)
 DYE_CART_SHARE = 0.2          # a loose piece this much wrapped in cartilage is calcium in cartilage: keep
 CART_VESSELS_MM = 60.0        # the vessels to the arms lie within this of the top of the cartilage search
                               # (10 mm above the lungs): no thin cartilage is followed there
+LUNGS_CUT_SHARE = 0.75        # ...unless the scan starts further down: the last slice of lung is this much of the
+                              # biggest one (measured: 0.04 to 0.10 at the top of the lungs, at most 0.68 40 mm below)
 CART_UNEVEN = 1.25            # thin cartilage is at most this many times as uneven as the scan's clear cartilage
                               # (measured: up to 1.1 times; blurred rib ends 1.35 to 5 times)
 CART_UNEVEN_MUSCLE = 1.5      # ...nor this many times as uneven as muscle in the scan (measured: up to 1.2 times;
@@ -2369,7 +2381,7 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
                    exclude: np.ndarray | None = None,
                    inside: np.ndarray | None = None,
                    tips: np.ndarray | None = None, grainy: bool = False,
-                   hu: np.ndarray | None = None) -> tuple[np.ndarray, float]:
+                   hu: np.ndarray | None = None, lungs_cut: bool = False) -> tuple[np.ndarray, float]:
     """Cartilage-range tissue that touches bone in the front half of the body,
     plus any piece containing a hand-placed seed point (z, y, x voxel).
     tissue: voxels that may be cartilage at all (not fat or air). The blurred copy
@@ -2385,6 +2397,8 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
     grainy: hu_light has more grain than cart_thin_noise_hu, so a thin piece must also stand out from
     the tissue right around it and lie below the vessels at the top of the chest.
     hu: the scan itself, not blurred, to tell thin cartilage from the blurred end of a rib.
+    lungs_cut: the scan starts well below the top of the lungs (lungs_cut_at_top), so the vessels to
+    the arms aren't in it, and thin cartilage is followed right up to its last slice.
     Returns (mask, level): level is the cut-off used for faint cartilage."""
     log = log or (lambda *a: None)
     out = np.zeros_like(bone)
@@ -2440,7 +2454,7 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
     #     its length, so it never reaches cart_lo_hu and nothing clear joins it. On the
     #     lightly blurred copy it is as bright as any other cartilage.
     thin = np.zeros_like(clear)
-    top = bone.shape[0] if limits is None else max(0, limits[1] - int(round(CART_VESSELS_MM / spacing[0])))
+    top = bone.shape[0] if limits is None or lungs_cut else max(0, limits[1] - int(round(CART_VESSELS_MM / spacing[0])))
     uneven = np.inf
     if hu is not None and hu_light is not None:
         hu = hu[front]
@@ -2790,6 +2804,17 @@ def rib_cage_limits(hu: np.ndarray, body: np.ndarray, spacing, below_mm: float =
     nz, nx = hu.shape[0], hu.shape[2]
     return (max(0, lo - int(round(below_mm / spacing[0]))), min(nz, hi + int(round(above_mm / spacing[0]))),
             max(0, int(xs[0]) - int(round(side_mm / spacing[2]))), min(nx, int(xs[-1]) + 1 + int(round(side_mm / spacing[2]))))
+
+
+def lungs_cut_at_top(lungs: tuple | None) -> bool:
+    """Whether the scan starts partway down the lungs (a scan of the belly, say), well below their top.
+    Lungs narrow to a tip at the top, so where the scan cuts them their last slice is still a wide one. (That
+    they reach the last slice is not enough: a scan can stop at the shoulders, just short of the tip.)"""
+    if lungs is None or lungs[0] is None:
+        return False
+    lung, (lo, hi) = lungs
+    area = np.count_nonzero(lung[lo:hi], axis=(1, 2))
+    return bool(area[-1] >= LUNGS_CUT_SHARE * area.max())
 
 
 def chest_range(lungs: tuple | None, n_slices: int, spacing) -> tuple[int, int]:
@@ -3279,6 +3304,34 @@ def _muscle_unevenness(hu: np.ndarray, bone: np.ndarray, spacing) -> float | Non
     return float(np.median(found)) if found.size >= 1000 else None
 
 
+def _in_line(mine: np.ndarray, others: np.ndarray, sure: np.ndarray, radius: float, sps) -> bool:
+    """Whether a part (`mine`, a coarse mask in a box with DYE_LINE_MM of room) is in line with the
+    skeleton: `others`, the bone that isn't part of it, lies right above and below it, as at a vertebra, or
+    bone runs into it from opposite sides, as at a swollen rib. An organ or a vessel only lies against bone.
+    A vessel does run on into brighter vessels, which were kept as bone, so at the ends only `sure` counts:
+    bone with a shell or marrow. radius: half the part's thickness, in mm, or 0 to leave the ends out. Where the
+    scan ends above or below, the other side alone counts, and has to cover more (DYE_LINE_CUT)."""
+    zs = np.nonzero(mine.any((1, 2)))[0]
+    lo, hi, reach = zs[0], zs[-1] + 1, max(1, int(round(DYE_LINE_MM / sps[0])))
+    seen = mine.any(0)
+    sides = [(others[max(0, lo - reach):lo].any(0) & seen).sum() / seen.sum() if lo > 0 else None,
+             (others[hi:hi + reach].any(0) & seen).sum() / seen.sum() if hi < mine.shape[0] else None]
+    there = [q for q in sides if q is not None]
+    if there and min(there) >= (DYE_LINE_SHARE if len(there) == 2 else DYE_LINE_CUT):
+        return True
+    if radius <= 0:
+        return False
+    lab, n = ndi.label(ndi.binary_dilation(mine) & sure, structure=np.ones((3, 3, 3), bool))
+    face, cross, ends = float(np.prod(sps)) ** (2.0 / 3.0), np.pi * radius ** 2, []
+    middle = np.argwhere(mine).mean(0) * sps
+    for i, sl in enumerate(ndi.find_objects(lab), 1):
+        at = np.argwhere(lab[sl] == i)
+        if len(at) * face >= DYE_LINE_ENDS * cross:
+            way = (at.mean(0) + [a.start for a in sl]) * sps - middle
+            ends.append(way / max(float(np.linalg.norm(way)), 1e-6))
+    return any(float(np.dot(a, b)) < DYE_LINE_OPPOSITE for i, a in enumerate(ends) for b in ends[:i])
+
+
 def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noise: float = 30.0,
                      lungs: tuple | None = None, dye_seen: bool = False, log=None,
                      info: dict | None = None) -> np.ndarray:
@@ -3293,16 +3346,20 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
     - The spongy inside of a bone is mottled. Blood and organs are about as even as muscle.
     - A bone has spots much harder than its inside, even where the scan blurs its shell away.
     The bone is shared out at its narrowest places (as in contrast_blood). Nothing at all is done
-    unless DYE_PROOF_ML of parts at least contrast_min_mm thick pass all three: no bone does. Unless
+    unless DYE_PROOF_ML of parts at least contrast_min_mm thick pass all three and hardly touch bone. Unless
     contrast_blood found dye already (dye_seen), those must be brightest inside too, as blood is, since
-    a vertebra can be even, and its shell nearly lost in thick slices. Then
+    a vertebra can be even, and its shell nearly lost in thick slices. Solid bone (an ivory vertebra, a rib
+    swollen by fibrous dysplasia) passes all three too, so a part in line with the skeleton (_in_line) is
+    bone whatever it looks like. Then
     every part with no shell and an even inside is dye (one with hard spots only if it is brightest inside
     and hardly touches bone). A part with a shell, mottling or hard spots is bone. The rest, too thin to tell or in between, goes
     with the part it shares the widest contact with (a bone is grown to its neighbors, an organ only
     touches them), and stays if there is none.
 
     A scan noisier than DYE_MAX_NOISE is left as it was: there the noise hides a bone's shell and
-    mottling, and bone can't be told from dye.
+    mottling, and bone can't be told from dye. There, and where a part looks like dye but isn't proof
+    (brighter than DYE_MAX_HU, not quite brightest inside, or against bone), info["maybe"] is set, for a
+    warning.
     Returns the voxels of `bone` to leave out."""
     import heapq
 
@@ -3311,9 +3368,10 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
     log = log or (lambda *a: None)
     whole = np.zeros_like(bone)
     box = _bbox(bone, 4, bone.shape)
-    if box is None or s.contrast_min_mm <= 0 or not noise <= DYE_MAX_NOISE:
+    if box is None or s.contrast_min_mm <= 0 or not np.isfinite(noise):
         return whole
     noise = max(noise, 1.0)
+    info = {} if info is None else info
     everything, all_hu = bone, hu
     bone, hu, out = bone[box], hu[box], whole[box]      # (out is a view: filling it fills whole)
     f, sps = _grid(spacing)
@@ -3336,7 +3394,7 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
     objs = ndi.find_objects(ws)
     vox_ml = float(np.prod(spacing)) / 1000.0
     state = np.zeros(n + 1, np.int8)                    # 1 bone, 2 dye, 0 can't tell
-    level, shell_hu, proof_ml, proven, spotted = np.zeros(n + 1), np.zeros(n + 1), 0.0, [], []
+    level, shell_hu, proven, spotted, maybe, lined, built = np.zeros(n + 1), np.zeros(n + 1), [], [], [], [], []
     pad = int(np.ceil(DYE_INNER_MM[1] / min(sps))) + 2
 
     def part(i, margin=0):
@@ -3348,7 +3406,7 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
         return fs, full[:bf.shape[0], :bf.shape[1], :bf.shape[2]] & bf
 
     def judge(i):
-        """Whether part i is dye, bone or neither for sure. Returns its volume if it is proof of dye."""
+        """Whether part i is dye, bone or neither for sure."""
         fs, mine = part(i, pad)
         h = _despeckled(hu, fs)
         # how deep each voxel lies; where the scan ends is no surface
@@ -3358,7 +3416,7 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
         shell = [h[mine & (depth >= lo) & (depth < hi)] for lo, hi in DYE_SHELL_MM]
         shell = [float(np.median(q)) for q in shell if q.size >= 20]
         if inside.size < 20 or not shell:
-            return 0.0
+            return
         level[i] = float(np.median(inside))
         shell_hu[i] = float(np.percentile(h[mine], 90))
         rise = (max(shell) - level[i]) / noise
@@ -3367,7 +3425,9 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
         # (dye is in the bone mask for being bright; a dark inside is there for the walls around it)
         if level[i] < s.bone_low_hu or rise > DYE_SHELL_RISE[1] or uneven > DYE_UNEVEN[1]:
             state[i] = 1
-            return 0.0
+            if level[i] < s.bone_low_hu or rise > DYE_SHELL_RISE[1]:
+                built.append(i)
+            return
         alike = rise <= DYE_SHELL_RISE[0] and uneven <= DYE_UNEVEN[0]
         if hard > min(DYE_HARD_SPOTS * noise, DYE_HARD_HU):
             # denser dye in the middle of some dye, or a bone
@@ -3376,23 +3436,58 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
                 spotted.append(i)
         elif alike and np.percentile(h[mine & (depth >= DYE_SHELL_MM[1][0])], 10) >= DYE_DARK_HU:
             state[i] = 2
-            if peak[i] >= thick and level[i] <= DYE_MAX_HU and (dye_seen or rise <= 0):
-                proven.append(i)
-                return float(mine.sum() * vox_ml)
+            if peak[i] >= thick:
+                if level[i] <= DYE_MAX_HU and (dye_seen or rise <= 0):
+                    proven.append(i)
+                elif rise <= DYE_MAYBE_RISE:
+                    maybe.append(i)
         # (else in between, such as a kidney with a dim middle, or partly dark, as an organ and a bone in
         # one part are: its neighbors decide)
-        return 0.0
 
     for i in np.nonzero(peak >= thick)[0]:
         check()
-        proof_ml += judge(int(i))
-    if proof_ml < DYE_PROOF_ML:
+        judge(int(i))
+    if not proven and not maybe:
         return whole
-    info = {} if info is None else info
-    info["proven"] = True        # there is dye, whatever is taken out below
     for i in np.nonzero((peak >= DYE_INNER_MM[0] + 0.5) & (peak < thick))[0]:
         check()
         judge(int(i))
+    touching, surface = _part_contacts(ws, sps)
+    room = [int(np.ceil(DYE_LINE_MM / v)) + 1 for v in sps]
+    group = np.arange(n + 1)                    # parts of dye that touch, by the lowest number among them
+    for i in np.nonzero(state == 2)[0]:
+        if group[i] == i:
+            near = [int(i)]
+            while near:
+                for j in touching.get(near.pop(), {}):
+                    if state[j] == 2 and group[j] == j and j != i:
+                        group[j] = i
+                        near.append(j)
+    ml = np.bincount(ws.ravel(), minlength=n + 1) * float(np.prod(sps)) / 1000.0
+    for g in np.unique(group[state == 2]):
+        parts = np.nonzero((group == g) & (state == 2))[0]
+        whole_group = [parts] if len(parts) > 1 and ml[parts].sum() <= DYE_LINE_ML else []
+        for some in whole_group + [[i] for i in parts]:
+            check()
+            if peak[some].max() < thick:       # (solid bone thinner than this isn't proof of dye either)
+                continue
+            sl = tuple(slice(max(0, min(objs[i - 1][k].start for i in some) - room[k]),
+                             min(ws.shape[k], max(objs[i - 1][k].stop for i in some) + room[k])) for k in range(3))
+            w = ws[sl]
+            others = (w > 0) & ~((group[w] == g) & (state[w] == 2))
+            alone = float(peak[some[0]]) if len(some) == 1 else 0.0
+            if _in_line(np.isin(w, some), others, np.isin(w, built), alone, sps):
+                lined.extend(int(i) for i in some)
+    state[lined] = 1
+    proven, maybe = [[i for i in p if state[i] == 2] for p in (proven, maybe)]
+
+    def on_bone(i):
+        return sum(a for j, a in touching.get(i, {}).items() if state[j] == 1) / surface[i]
+    if noise > DYE_MAX_NOISE or ml[[i for i in proven if on_bone(i) <= DYE_PROOF_TOUCH]].sum() < DYE_PROOF_ML:
+        if ml[proven + maybe].sum() >= DYE_PROOF_ML:
+            info["maybe"] = True
+        return whole
+    info["proven"] = True        # there is dye, whatever is taken out below
     # what is clearly harder than all of the proven dye is bone, even or not: a piece of solid bone has
     # no marrow to show (or it is undiluted dye, which is kept, as anything in doubt is)
     top = DYE_HARDER * max(level[proven])
@@ -3406,7 +3501,6 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
         if mine.any() and like_bone(hu[fs][mine]):
             state[i] = 1
     check()
-    touching, surface = _part_contacts(ws, sps)
     # hard spots in an even part can be denser dye in it, or a bone it is one part with: that has more bone
     # joined to it
     for i in spotted:
@@ -3767,7 +3861,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     tips = np.zeros_like(bone)
     cart, cart_level = cartilage_mask(hu_c, body, bone, spacing, s, seeds_vox, log=log, tissue=tissue,
                                       limits=limits, hu_light=light, exclude=dropped, inside=inside, tips=tips,
-                                      grainy=grain > s.cart_thin_noise_hu, hu=hu)
+                                      grainy=grain > s.cart_thin_noise_hu, hu=hu, lungs_cut=lungs_cut_at_top(lungs))
     show(bone=bone, cartilage=cart)
     step(0.62, "Tracing the edges of the cartilage")
     edge_level = cart_level
@@ -3972,6 +4066,8 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     warnings = scan_warnings(grain, float(cart.sum() * vox_ml), description)
     if dye_scan:
         warnings += dye_warnings(dye_info.get("soft_bone", False), took_out=dye_out)
+    elif dye_info.get("maybe"):
+        warnings.append(MAYBE_DYE_WARNING)
     if compensate:
         warnings.append("Automatic noise compensation was applied to cartilage. It can change thin tips "
                         "and gaps. Check the slices or turn it off and compare.")
@@ -4039,19 +4135,26 @@ SOFT_SERIES_HINT = ("If the scan came with other series, open the soft-tissue on
                     "STANDARD, SOFT TISSUE, MEDIASTINUM or BODY, not LUNG or BONE).")
 
 
+# dye that can't be told from solid bone (dye_filled_parts, info["maybe"]): nothing is taken out for it
+MAYBE_DYE_WARNING = (
+    "Part of the bone in this model may be contrast dye, not bone. Something in this scan is thick, bright and even "
+    "inside, as dye in a blood vessel, an organ or the bowel is. ribprint couldn't tell it from solid bone, so it was "
+    "left in. Compare the model with the slices, and remove what doesn't belong with Delete piece or Erase.")
+
+
 def dye_warnings(soft_bone: bool = False, took_out: bool = False) -> list[str]:
-    """What to say about every scan with contrast dye in the blood: organs can still show, whole ones where the
+    """What to say about every scan with contrast dye: organs can still show, whole ones where the
     bones are hardly brighter than the dye (soft_bone), and real bone can be missing if any blood or organ was
     taken out of the bone (took_out)."""
-    out = ["This scan has contrast dye in the blood. Dye can make organs, muscle and blood vessels as bright as bone "
+    out = ["This scan has contrast dye. Dye can make organs, muscle and blood vessels as bright as bone "
            "or cartilage, so pieces of them, even large ones, can still be in the model (such as the liver, a kidney, "
            "the spleen, the thyroid or a big blood vessel). Beside the ribs, such a piece can look like rib cartilage. "
            "Compare the model with the slices, and remove what doesn't belong with Delete piece or Erase."]
     if took_out:
-        out[0] += (" ribprint takes dye-filled blood out of the bone. Where that blood is about as bright as the bone, "
-                   "real bone beside it (ribs, spine, breastbone) can be missing from the model. So a missing or "
-                   "cut-off bone there may be a mistake of this app, not something in the body. Add what is missing "
-                   "with Paint.")
+        out[0] += (" ribprint takes blood, organs and bowel filled with dye out of the bone. Where they are about as "
+                   "bright as the bone, real bone beside them (ribs, spine, breastbone) can be missing from the model. "
+                   "So a missing or cut-off bone there may be a mistake of this app, not something in the body. Add "
+                   "what is missing with Paint.")
     if soft_bone:
         out.append("The bones in this scan are hardly brighter than the contrast dye. To keep real bone from being taken "
                    "out, organs and blood vessels were mostly left in, so whole ones can show as bone.")
@@ -4065,7 +4168,7 @@ def metal_warnings(dye_scan: bool) -> list[str]:
            f"within about {METAL_STREAK_MM / 10:.0f} cm of it can come out with false holes or extra bits. "
            "Check that area on the slices. " + METAL_NOTE]
     if dye_scan:
-        out.append("This scan has contrast dye in the blood. Where the dye goes in (arm and neck veins), it can be "
+        out.append("This scan has contrast dye. Where dye is injected (arm and neck veins), it can be "
                    "as bright as metal, so a gray metal part there may be dye. Check it on the slices, and delete "
                    "it with Delete piece if it is.")
     return out

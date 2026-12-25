@@ -69,7 +69,9 @@ syndrome, looking at a model of their own body.
 - **Contrast dye (`contrast_blood`, `dye_filled_parts`):** when in doubt, keep the bone. Bone
   with a hard shell beside bright blood was once taken out with it: whole ribs and vertebrae
   gone without a word. `test_strong_dye_leaves_the_spine_and_ribs` holds that, and the dye
-  warning says that a missing bone can be the app's mistake. Taking dye-lifted organ out of
+  warning says that a missing bone can be the app's mistake. Solid, even bone (an ivory vertebra, a
+  swollen rib) looks just like dye: a part in line with the skeleton is bone (`_in_line`,
+  `test_solid_bone_is_no_dye`). Taking dye-lifted organ out of
   the cartilage was tried too and cut real cartilage at rib ends, so organ stays and is warned
   about. Organs taken out of the bone still count for the outline in `deep_in_cage`, and a hand
   or arm resting on the body doesn't (`cage_bone`): get either wrong and real cartilage is missed.

@@ -330,8 +330,8 @@ def _thin_tip(sz=2.0, beside=None, gap=None, seed=5):
 def test_tapering_cartilage_is_followed_to_its_tip():
     """A rib cartilage gets thinner toward its tip, and on the strong blur a tip 4 mm thick fades
     into the muscle around it. The lightly blurred copy shows it, but what it showed was dropped wherever
-    it touched cartilage already found, which is just where a tip begins: on a real scan with 2 mm
-    slices the lowest cartilages stopped 25 to 30 mm short."""
+    it touched cartilage already found, which is just where a tip begins, so the lowest cartilages
+    stopped short."""
     for sz in (0.8, 1.5, 2.0, 3.0):
         hu, sp, even, tip, x = _thin_tip(sz)
         found = segment.segment(hu, sp)["cartilage"]
@@ -340,6 +340,26 @@ def test_tapering_cartilage_is_followed_to_its_tip():
         assert x[0, 0, np.nonzero((found & tip).any(axis=(0, 1)))[0].max()] > 118.0, sz     # its last mm too
         off = ndi.distance_transform_edt(~(even | tip), sampling=sp) > 1.5
         assert (found & off).sum() * np.prod(sp) / 1000 < 0.05, sz                          # and nothing else
+
+
+def test_tips_are_followed_where_the_scan_cuts_the_lungs():
+    """No thin tip is followed near the top of the lungs, where the vessels to the arms run. In a scan of
+    the belly the last slices are the lower ribs instead: the lungs are cut there, still wide, and the
+    tips are followed. Lungs that have grown narrow by the last slice are near their top: that scan
+    stops at the shoulders, and has the vessels."""
+    hu, sp, even, tip, x = _thin_tip(2.0)
+    n = hu.shape[0]
+    y, col = np.arange(hu.shape[1])[:, None] * sp[1], np.arange(hu.shape[2])[None] * sp[2]
+    end = tip & (x > 90)
+    for name, sizes, cut in (("cut", np.full(n, 1.0), True), ("at the shoulders", np.linspace(1.0, 0.68, n), False)):
+        scan = hu.copy()
+        for k in range(n):       # lungs in every slice, the last one included
+            scan[k][((y - 66) / 22) ** 2 + ((col - 110) / 36) ** 2 <= sizes[k] ** 2] = -850.0
+        lungs = segment.find_lungs(scan, segment.body_mask(scan), sp)
+        assert lungs[1] == (0, n) and segment.lungs_cut_at_top(lungs) == cut, name
+        found = segment.segment(scan, sp)["cartilage"]
+        assert ((found & end).sum() > 0.65 * end.sum()) == cut, (name, (found & end).sum() / end.sum())
+    assert not segment.lungs_cut_at_top(None) and not segment.lungs_cut_at_top((None, None))
 
 
 def test_muscle_beside_a_cartilage_tip_is_not_taken():
@@ -1094,7 +1114,7 @@ def test_contrast_blood_left_out(verbose=False):
     # the same chest without dye: nothing at all is taken for blood, and dye costs no bone
     plain = segment.segment(R.build(seed=2, noise_sd=18), sp)
     assert plain["left_out"]["contrast_ml"] == 0
-    assert [sum("real bone beside it" in w for w in x["warnings"]) for x in (m, plain)] == [1, 0]
+    assert [sum("real bone beside them" in w for w in x["warnings"]) for x in (m, plain)] == [1, 0]
     assert r["blood_left"] < 0.03
     assert r["rib_found"] > 0.92 and r["rib_found"] >= (plain["bone"] & rib).sum() / rib.sum() - 0.002
     assert r["spine_found"] > 0.98
@@ -1217,10 +1237,82 @@ def test_dye_filled_organs_are_no_bone():
     for soft in (False, True):
         said, kept = segment.dye_warnings(soft, took_out=True), segment.dye_warnings(soft)
         assert len(said) == len(kept) == 1 + soft and said[1:] == kept[1:] and said[0].startswith(kept[0])
-        assert "real bone beside it (ribs, spine, breastbone) can be missing" in said[0] and "Paint" in said[0]
-        assert not any("bone beside it" in w for w in kept)
+        assert "real bone beside them (ribs, spine, breastbone) can be missing" in said[0] and "Paint" in said[0]
+        assert not any("bone beside them" in w for w in kept)
     hu, parts, sp = _dye_block(noise=60.0)
     assert not segment.dye_filled_parts(parts > 0, hu, sp, s, 60.0).any()
+
+
+def _plain_chest(noise=10.0, lungs=True, aorta=None, barium=None, swollen=None, body=None, nz=40):
+    """A simple made-up chest: ribs all the way round with cartilage in front, a breastbone and a spine. No dye
+    unless aorta (26 mm wide, beside the spine) or barium (in the bowel) gives its HU. swollen and body
+    give the HU of an even, solid stretch of rib and of one even, solid vertebra, neither with a shell.
+    Returns (HU, spacing, the solid bone, the dye)."""
+    from scipy import ndimage as ndi
+    sp = (3.0, 1.5, 1.5)
+    z, y, x = np.meshgrid(*[np.arange(n) * v for n, v in zip((nz, 200, 220), sp)], indexing="ij", sparse=True)
+    hu = np.full((nz, 200, 220), -1000.0, np.float32)
+
+    def put(where, value):
+        hu[np.broadcast_to(where, hu.shape)] = value
+    put(((x - 165) / 150) ** 2 + ((y - 150) / 105) ** 2 <= 1, 50)
+    for cx in (100, 230) if lungs else ():
+        put((((x - cx) / 48) ** 2 + ((y - 150) / 70) ** 2 <= 1) & (z > 0), -850)
+    out, along = np.sqrt(((x - 165) / 138) ** 2 + ((y - 150) / 93) ** 2), (z + 0.35 * (y - 150)) % 24
+    ring = (np.abs(out - 1) < 0.045) & (along < 11)
+    put(ring & (y >= 85), 500)
+    put((np.abs(out - 1) < 0.022) & (along > 2.5) & (along < 8.5) & (y >= 85), 30)
+    put(ring & (y < 85), 110)
+    r = np.hypot(x - 165, y - 205)
+    put((r <= 18) & (z >= 0), 450)
+    put((r <= 15) & (z % 30 > 3), 190)
+    put((r <= 18) & (z % 30 < 5), 80)
+    put((np.abs(x - 165) < 14) & (np.abs(y - 62) < 6) & (z >= 0), 400)
+    solid, dye = np.zeros(hu.shape, bool), np.zeros(hu.shape, bool)
+    for value, part, where in ((aorta, dye, (np.hypot(x - 190, y - 180) <= 13) & (z >= 0)),
+                         (barium, dye, ((x - 150) / 25) ** 2 + ((y - 130) / 20) ** 2 + ((z - 40) / 25) ** 2 <= 1),
+                         (swollen, solid, ((x - 29) / 11) ** 2 + ((y - 150) / 28) ** 2 + ((z - 77.5) / 11) ** 2 <= 1),
+                         (body, solid, (r <= 18) & (np.abs(z - 78) <= 12.5))):
+        if value:
+            put(where, value)
+            part |= where
+    hu = ndi.gaussian_filter(hu, [0.35, 0.5, 0.5])
+    grain = ndi.gaussian_filter(np.random.default_rng(1).standard_normal(hu.shape, dtype=np.float32), 0.6)
+    return (hu + grain * (noise / grain.std())).astype(np.float32), sp, ndi.binary_erosion(solid), ndi.binary_erosion(dye)
+
+
+def test_solid_bone_is_no_dye():
+    """Solid, even bone with no shell (an ivory vertebra, a rib swollen by fibrous dysplasia) is built
+    just as dye is, in scans with no dye at all. It is in line with the skeleton, so it stays, and
+    nothing is said about dye. Beside real dye it stays too, and the dye goes."""
+    for case in (dict(swollen=300.0), dict(body=350.0), dict(swollen=220.0, body=230.0, aorta=220.0)):
+        hu, sp, bone, dye = _plain_chest(**case)
+        m = segment.segment(hu, sp)
+        assert m["bone"][bone].mean() > 0.98, (case, m["bone"][bone].mean())
+        if "aorta" in case:
+            assert m["bone"][dye].mean() < 0.02, case
+            assert any("real bone beside them" in w for w in m["warnings"]), m["warnings"]
+        else:
+            assert m["left_out"]["contrast_ml"] == 0, (case, m["left_out"])
+            assert not any("contrast dye" in w for w in m["warnings"]), (case, m["warnings"])
+
+
+def test_dye_left_in_is_said():
+    """Dye too bright, or in too noisy a scan, to be told from solid bone is left in, and that is said,
+    as 'may be': it isn't known. Dye in the bowel isn't called dye in the blood."""
+    for case in (dict(aorta=500.0), dict(aorta=220.0, noise=45.0, lungs=False)):
+        hu, sp, _bone, dye = _plain_chest(**case)
+        m = segment.segment(hu, sp)
+        assert m["bone"][dye].mean() > 0.8, case                  # (if it goes one day, this test has to change)
+        assert m["warnings"].count(segment.MAYBE_DYE_WARNING) == 1, (case, m["warnings"])
+        assert not any("This scan has contrast dye" in w for w in m["warnings"]), case
+    m = segment.segment(*_plain_chest(noise=45.0)[:2])                 # a noisy scan with no dye: not a word
+    assert not any("contrast dye" in w for w in m["warnings"]), m["warnings"]
+    hu, sp, _bone, dye = _plain_chest(barium=350.0)
+    m = segment.segment(hu, sp)
+    assert m["bone"][dye].mean() < 0.02
+    said = [w for w in m["warnings"] if "contrast dye" in w]
+    assert said and not any("in the blood" in w for w in said), m["warnings"]
 
 
 def test_weak_dye_whole_body(verbose=False):
@@ -1253,7 +1345,7 @@ def test_weak_dye_whole_body(verbose=False):
     assert rib > 0.98 and spine > 0.96
     assert m["left_out"]["contrast_ml"] > 300
     # organs can still show, and real bone can be gone: never without a word
-    said = [w for w in m["warnings"] if "still be in the model" in w and "real bone beside it" in w]
+    said = [w for w in m["warnings"] if "still be in the model" in w and "real bone beside them" in w]
     assert len(said) == 1, m["warnings"]
     # dye seen, but nothing taken out: the warning says no bone was, and the steps that follow faint walls
     # keep off the scan all the same (a bright vessel beside a rib looks like its wall)
@@ -1276,7 +1368,7 @@ def test_weak_dye_whole_body(verbose=False):
             setattr(segment, n, f)
     assert used == [("dye", True)] and m["left_out"]["contrast_ml"] == 0, used
     said = [w for w in m["warnings"] if "still be in the model" in w]
-    assert len(said) == 1 and "real bone beside it" not in said[0], m["warnings"]
+    assert len(said) == 1 and "real bone beside them" not in said[0], m["warnings"]
 
 
 def test_only_the_rib_cage_shapes_its_outline():
@@ -1921,6 +2013,11 @@ def test_bone_cut_by_the_scan_edge_is_filled():
     assert not fill3.any()
 
 if __name__ == "__main__":
+    listed = open(__file__, encoding="utf-8").read().split('if __name__ == "__main__":')[-1]
+    forgotten = [n for n in list(globals()) if n.startswith("test_") and n + "(" not in listed]
+    assert not forgotten, f"never run: {forgotten}"
+    test_only_the_rib_cage_shapes_its_outline()
+    test_a_hand_on_the_belly_takes_no_cartilage(verbose=True)
     test_smoothing_and_seed_revert()
     test_faint_cartilage_rejection_is_local()
     test_anterior_wall_guard()
@@ -1942,6 +2039,7 @@ if __name__ == "__main__":
     test_one_bad_spot_does_not_leave_a_big_bone_open()
     test_missed_cartilage_is_not_sealed_as_bone()
     test_tapering_cartilage_is_followed_to_its_tip()
+    test_tips_are_followed_where_the_scan_cuts_the_lungs()
     test_muscle_beside_a_cartilage_tip_is_not_taken()
     test_a_followed_tip_does_not_join_the_next_cartilage()
     test_what_passes_for_thin_cartilage()
@@ -1959,6 +2057,8 @@ if __name__ == "__main__":
     test_contrast_blood_left_out(verbose=True)
     test_strong_dye_leaves_the_spine_and_ribs()
     test_dye_filled_organs_are_no_bone()
+    test_solid_bone_is_no_dye()
+    test_dye_left_in_is_said()
     test_weak_dye_whole_body(verbose=True)
     test_joins_meet_flush(verbose=True)
     test_small_loose_pieces_keep_their_size(verbose=True)

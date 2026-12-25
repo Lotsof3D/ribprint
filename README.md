@@ -209,8 +209,9 @@ You choose in step 4, and the next scan you open starts as found again. The
 automatic fixes. In both models, found bone and thin bone walls are followed on the scan, and the marrow
 space inside them is colored in by the program. The model as found leaves out bone
 insides filled where the found bone is open, rib ends made solid where they meet their
-cartilage, and any gap bridges. Fitted disc pads and marrow corrections revert to their
-earlier tissue labels. What was left out (dye, shoulder blades, loose bits in the belly) stays out of both.
+cartilage, and any gap bridges. Fitted disc pads go back to
+what they were before, and places where a false disc was turned back into bone are left
+open. What was left out (dye, shoulder blades, loose bits in the belly) stays out of both.
 
 In the app, check **show automatic fixes** under the slices to color what the fixes
 add (purple: filled, teal: sealed rib end, green: bone joined across a gap). It works with
@@ -591,8 +592,8 @@ themselves, and each part is given back the small volume the smoothing took.
   model as found too. Keep more of the height, so that its openings show.
 - On scans with contrast dye in the blood, real bone beside that blood (ribs, spine,
   breastbone) can be left out with it where both are about as bright, and organs can
-  still show as bone or cartilage. The app says so on such scans: compare the model
-  with the slices.
+  still show as bone or cartilage. The app says so when it notices the dye, but it can
+  miss dye, so compare the model with the slices.
 - Contrast dye in the bowel is left out when it lies deep in the belly; dye close
   under the skin or right against a bone can stay. Use *Click to delete* or *Erase*
   to remove it.
