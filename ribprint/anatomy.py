@@ -22,6 +22,7 @@ STEP = 0.8                      # of a cube from one to the next. Half (0.5) tak
 RIBS_HU = -110.0, 1302.0, 291.98966, 261.53174  # ...with the brightness cut off and scaled like this
 SPINE_HU = -96.0, 1514.0, 367.3293, 320.85874
 SPINE_ROOM_MM = 45.0                            # the spine reaches this far behind the ribs
+OFF_CENTER_MM = 30.0
 SPINE_WIDE = 176                                # ...and this many voxels wide is enough for a sacrum that sits off center
 LEAST_ML = 40.0                                 # less rib than this found: not a chest the networks know
 
@@ -107,9 +108,12 @@ def _spine_box(ribs):
     # (network's way round: the back comes first) the ribs reach furthest in toward the middle at the back
     y0, y1 = np.percentile(at[:, 1], (0.5, 99.5))
     mid = np.median(at[:, 2])
+    if abs(mid - ribs.shape[2] / 2) * VOXEL_MM > OFF_CENTER_MM:       # ribs on one side only: the spine is not at their
+        across = slice(None)                                          # middle, so look all the way across
+    else:
+        across = slice(max(int(mid) - SPINE_WIDE // 2, 0), int(mid) + SPINE_WIDE // 2)
     k, deep = int(SPINE_ROOM_MM / VOXEL_MM), int((y1 - y0) * 0.55)
-    return (slice(None), slice(max(int(y0) - k, 0), int(y0) + max(deep, PATCH - k)),
-            slice(max(int(mid) - SPINE_WIDE // 2, 0), int(mid) + SPINE_WIDE // 2))
+    return (slice(None), slice(max(int(y0) - k, 0), int(y0) + max(deep, PATCH - k)), across)
 
 
 def find_parts(hu: np.ndarray, spacing, body: np.ndarray | None = None, threads=None, progress=None) -> np.ndarray | None:

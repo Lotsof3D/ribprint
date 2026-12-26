@@ -3638,6 +3638,12 @@ UNSURE_WARNING = (
     "In {ml:.0f} ml of what looks like rib cartilage, the scan is as dark as muscle. ribprint left it out, so the cartilage "
     "can have holes or gaps in it. Such a place can be a tear, or cartilage too thin or faint for this scan. ribprint can't "
     "tell which, so compare the model with the slices there. It can also miss a tear thinner than about 3 mm.")
+UNMEASURED_WARNING = (
+    "This scan shows too little cartilage or muscle to measure how bright they are in it, so usual values were used to tell "
+    "cartilage from a gap. Gaps in the cartilage can be missed and faint cartilage can be left out. Compare with the slices.")
+SPINE_ML = 5.0
+NO_SPINE_WARNING = ("No spine was recognized in this scan. If the slices show one, it is missing from the model. "
+                    "Add it with Paint.")
 OTHER_REACH_MM = 3.0         # bone this near a rib, the breastbone or the spine goes with it (a spur, a rough edge)
 BETWEEN_MM = 11.0            # the networks don't name the heads of the ribs: bone in a space between theirs that a ball
                              # of this radius can't enter (rib to vertebra) goes with them too
@@ -3670,9 +3676,13 @@ def other_bone(bone: np.ndarray, parts: np.ndarray, spacing, keep: np.ndarray | 
     # (calcium at the rib end can't be told from the rib: what lies against it stays bone)
     deep = soft & ~_grow((parts != anatomy.BACK) & ~soft, CALCIUM_IN_MM, spacing)
     reach = own
-    for _ in range(max(1, int(round(OTHER_REACH_MM / min(spacing[1:]))))):
+    cross, flat = ndi.generate_binary_structure(3, 1), ndi.generate_binary_structure(3, 1)
+    flat[[0, 2]] = False
+    pace = min(spacing[1:]) / spacing[0]                # slices per step: thick slices aren't stepped through as fast
+    for i in range(max(1, int(round(OTHER_REACH_MM / min(spacing[1:]))))):
         check()
-        reach = ndi.binary_dilation(reach) & bone & ~deep | reach
+        up = min(int((i + 1) * pace + 0.5) - int(i * pace + 0.5), 1)
+        reach = ndi.binary_dilation(reach, cross if up else flat) & bone & ~deep | reach
     z = np.flatnonzero((parts == anatomy.STERNUM).any((1, 2)))
     if len(z):
         zone = slice(max(0, z[0] - int(TIP_MM[0] / spacing[0])), z[0] + int(TIP_MM[1] / spacing[0]) + 1)
@@ -3844,6 +3854,18 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         step(0.3, "Keeping the ribs, breastbone and spine")
         others, white = other_bone(bone, parts, spacing, shoulder_bones(bone, lungs, spacing, s) if s.keep_shoulders else None)
         bone &= ~(others | white)
+        white &= fixes == 0             # only what the scan itself shows as bright, not what was filled in between
+        # is there dye? (Nothing is taken out for it here, but the steps for faint walls keep off such scans.)
+        if s.contrast_min_mm > 0:
+            seen, noise = bone | others, estimate_noise(med, body, spacing)
+            blood = contrast_blood(seen, med, lungs, spacing, s, noise=noise, log=None, raw=hu)
+            check()
+            blood |= dye_filled_parts(seen & ~blood, med, spacing, s, noise=noise, lungs=lungs,
+                                      dye_seen=bool(blood.any()), log=None, info=dye_info)
+            if blood.any():
+                contrast_found = blood & dropped
+                log("Contrast dye found")
+            del seen, blood
         dropped |= others
         left_out["other_ml"] = round(float(others.sum() * vox_ml), 1)
         log(f"Left out {left_out['other_ml']:.0f} ml of other bright things (shoulders, arms, contrast dye, organs, tubes)")
@@ -3878,8 +3900,8 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     if metal.any() and dropped.any():
         metal, metal_info = _metal_left_out(metal, dropped, contrast_found, spacing, metal_info, log)
     # dye seen, whether or not anything was taken out: the steps that follow faint walls keep off such scans
-    dye_out = contrast_found is not None
-    dye_scan = dye_out or bool(dye_info.get("proven"))
+    dye_out = contrast_found is not None and parts is None      # (with the networks, no bone is taken out for dye)
+    dye_scan = contrast_found is not None or bool(dye_info.get("proven"))
     contrast_found = None
     # Average cartilage only with lean soft tissue: bright bone, or dark fat and lung
     # next to it, would otherwise pull its brightness up or down.
@@ -3942,13 +3964,14 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     if parts is not None:
         from . import anatomy, evidence
         cart = (parts == anatomy.CARTILAGE) & body & ~bone & ~dropped
-        dim, found = evidence.dim(med if s.denoise else hu, cart, bone, spacing,
+        dim, evid = evidence.dim(med if s.denoise else hu, cart, bone, spacing,
                                   s.cart_lo_hu - Settings.cart_lo_hu)       # (the slider, from where it starts)
-        if dim is None:
-            log("Too little cartilage or muscle in this scan to check the cartilage against it")
-            dim = np.zeros_like(cart)
+        if evid and not evid["measured"]:
+            log("Too little cartilage or muscle in this scan to measure how bright they are: checked against usual values")
+        if evid and evid["softened_mm"]:
+            log(f"Grainy scan: smoothed {evid['softened_mm']} mm within each slice to check the cartilage")
         cart &= ~dim
-        cart_level = edge_level = found["line_hu"] if found else s.cart_lo_hu
+        cart_level = edge_level = evid["line_hu"] if evid else s.cart_lo_hu
         log(f"Cartilage: {cart.sum() * vox_ml:.0f} ml. Left out {dim.sum() * vox_ml:.0f} ml where the scan is too dark for it")
     else:
         tips = np.zeros_like(bone)
@@ -4165,12 +4188,16 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     warnings = scan_warnings(grain, float(cart.sum() * vox_ml), description)
     if dye_scan:
         warnings += dye_warnings(dye_info.get("soft_bone", False), took_out=dye_out)
-    elif dye_info.get("maybe"):
+    elif dye_info.get("maybe") and parts is None:
         warnings.append(MAYBE_DYE_WARNING)
     if parts is not None:
         unsure_ml = float(dim.sum() * vox_ml)
         if unsure_ml >= UNSURE_ML and unsure_ml > UNSURE_SHARE * (unsure_ml + float(cart.sum() * vox_ml)):
             warnings.append(UNSURE_WARNING.format(ml=unsure_ml))
+        if evid and not evid["measured"]:
+            warnings.append(UNMEASURED_WARNING)
+        if (parts == anatomy.SPINE).sum() * vox_ml < SPINE_ML:
+            warnings.append(NO_SPINE_WARNING)
     elif by_rules:
         warnings.append(by_rules)
     if compensate:
@@ -4233,7 +4260,8 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             "spine_joints": joints, "spine_notes": spine_notes, "loose_cartilage": loose, "left_out": left_out, "warnings": warnings,
             "grain_hu": round(float(grain), 1) if np.isfinite(grain) else None,
             "cartilage_search": {"noise_compensated": compensate,
-                                 "noise_smoothing_mm": CART_NOISE_SMOOTH_MM if compensate else 0.0,
+                                 "noise_smoothing_mm": CART_NOISE_SMOOTH_MM if compensate else
+                                 evid["softened_mm"] if parts is not None and evid else 0.0,
                                  "faint_cutoff_hu": round(float(cart_level), 1),
                                  "grainy": bool(np.isfinite(grain) and grain > GRAINY_HU)},
             "chest_range": chest_range(lungs, hu.shape[0], spacing)}

@@ -60,6 +60,34 @@ def test_no_thread_joins_a_tear():
     assert before and not joined(cart & ~dim), f"joined by the thread without this step: {before}"
 
 
+def test_only_what_separates_nothing_goes_back():
+    """A bubble sealed inside and a small pit go back. A cut, a big notch, and a cut with a pit beside it stay."""
+    block = np.zeros((24, 24, 80), bool)
+    block[4:20, 4:20, 4:76] = True
+    one = (1.0, 1.0, 1.0)
+
+    def dark(*places):
+        d = np.zeros_like(block)
+        for p in places:
+            d[p] = True
+        return d & block
+    bubble, pit = np.s_[8:14, 8:14, 20:30], np.s_[10:14, 4:8, 40:45]
+    cut, notch = np.s_[:, :, 58:59], np.s_[4:12, 4:14, 30:36]
+    for d, stays in ((dark(bubble), False), (dark(pit), False), (dark(cut), True), (dark(notch), True)):
+        assert evidence.put_back(d, block & ~d, one).any() == stays
+    both = dark(cut, bubble, pit)
+    assert (evidence.put_back(both, block & ~both, one) == dark(cut)).all()
+    # a thin tip that came off: small beside what it came off from, but a second side
+    body, tip, gap = np.s_[4:20, 4:20, 4:30], np.s_[11:13, 11:13, 33:45], np.s_[10:14, 10:14, 30:33]
+    left = np.zeros_like(block)
+    left[body] = left[tip] = True
+    d = np.zeros_like(block)
+    d[gap] = True
+    assert (evidence.put_back(d, left, one) == d).all(), "a tip that came off was joined again"
+    beside = dark(cut, np.s_[10:14, 4:8, 55:58])
+    assert (evidence.put_back(beside, block & ~beside, one) == beside).all()
+
+
 def test_whole_cartilage_stays_whole():
     for seed in range(4):
         hu, cart, _ = bar(seed=seed)
@@ -67,6 +95,22 @@ def test_whole_cartilage_stays_whole():
         assert joined(cart & ~dim) and dim[ndi.binary_erosion(cart, iterations=2)].mean() < 0.01
         assert abs(levels["cartilage_hu"] - 110) < 8 and abs(levels["muscle_hu"] - 40) < 8, levels
         assert not (dim & ~cart).any(), "it may only take away"
+
+
+def test_a_sharpened_series_is_not_shredded():
+    """Grain of 70 HU and more, as in a lung series: whole cartilage stays whole, and a tear open."""
+    def sharp(tear):
+        hu, cart, _ = bar(tear, sd=5.0)
+        g = np.random.default_rng(3).standard_normal(hu.shape)
+        g = ndi.gaussian_filter(g, (0.3, 0.5, 0.5)) - ndi.gaussian_filter(g, (0.3, 1.1, 1.1))
+        hu = (hu + g * (75 / g.std())).astype(np.float32)
+        assert evidence.levels(hu, cart, np.zeros_like(cart), SP)[2] > evidence.GRAINY_HU
+        return cart, evidence.dim(hu, cart, np.zeros_like(cart), SP)[0]
+    cart, dim = sharp(0.0)
+    kept = 1 - dim[ndi.binary_erosion(cart, iterations=2)].mean()
+    assert joined(cart & ~dim) and kept > 0.9, f"{kept:.0%} of whole cartilage kept"
+    cart, dim = sharp(5.0)
+    assert not joined(cart & ~dim)
 
 
 def test_calcium_beside_a_tear_hides_nothing():
@@ -78,18 +122,88 @@ def test_calcium_beside_a_tear_hides_nothing():
 
 
 def test_the_slider_moves_the_line():
-    hu, cart, _ = bar()
+    hu, cart, _ = bar(4.0)
     none = np.zeros_like(cart)
     loose, usual, strict = (evidence.dim(hu, cart, none, SP, k)[0].sum() for k in (-20, 0, 20))
     assert loose < usual < strict, (loose, usual, strict)
 
 
-def test_too_little_to_tell():
-    hu, cart, _ = bar()
-    few = np.zeros_like(cart)
-    few[30, 40, 60:64] = True
-    assert evidence.dim(hu, few, np.zeros_like(cart), SP) == (None, None)
-    assert not evidence.dim(hu, np.zeros_like(cart), np.zeros_like(cart), SP)[0].any()
+def test_the_slider_cannot_close_a_tear_in_faint_cartilage():
+    """Cartilage of 50 HU in muscle of 40: a few HU down is all the way to muscle."""
+    _, cart, mid = bar()
+    x = np.abs(np.arange(-70, 70) * SP[2])
+    for seed in range(4):
+        hu = grainy(np.where(cart & (x >= 3), 50.0, 40.0), 3.0, seed)
+        for shift in (0, -5, -40):
+            dim, found = evidence.dim(hu, cart, np.zeros_like(cart), SP, shift)
+            assert found["line_hu"] > found["muscle_hu"] + 1 and not joined(cart & ~dim), (shift, found)
+
+
+def test_a_dark_thread_too_thin_for_any_slice_goes():
+    hu, cart, _ = bar(6.0)
+    x = np.abs(np.arange(-70, 70) * SP[2])
+    drawn = cart & (x >= 3)
+    drawn[30, 40] |= cart[30, 40]                          # all the network draws across the tear: one voxel thick
+    dim, _ = evidence.dim(hu, drawn, np.zeros_like(cart), SP)
+    assert joined(drawn) and not joined(drawn & ~dim)
+
+
+def test_too_little_to_measure_is_checked_all_the_same():
+    """A sliver of cartilage: usual levels are used, that is said, and a tear in it stays open."""
+    hu, cart, _ = bar(6.0)
+    z, y, x = (g * s for g, s in zip(np.ogrid[-30:30, -40:40, -70:70], SP))
+    few = cart & (np.hypot(z, y) <= 1.7) & (np.abs(x) <= 14)
+    dim, found = evidence.dim(hu, few, np.zeros_like(cart), SP)
+    assert not found["measured"] and dim[few & (np.abs(x) < 1.5)].all()
+    assert evidence.dim(hu, cart, np.zeros_like(cart), SP)[1]["measured"]
+    assert evidence.dim(hu, np.zeros_like(cart), np.zeros_like(cart), SP)[1] is None
+
+
+def test_the_spine_is_looked_for_where_ribs_show_on_one_side_only():
+    ribs = np.zeros((100, 200, 300), bool)
+    ribs[20:80, 20:150, 10:60] = True
+    across = range(300)[anatomy._spine_box(ribs)[2]]
+    assert across[0] <= 120 and across[-1] >= 180, across
+    ribs[20:80, 20:150, 240:290] = True
+    assert len(range(300)[anatomy._spine_box(ribs)[2]]) <= anatomy.SPINE_WIDE
+
+
+def test_what_was_filled_in_is_no_calcium():
+    """Two calcified ends with a gap as dark as muscle that the bone search fills in: it stays a gap."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    import make_phantom as mp
+    vol, spacing = mp.build(slipping_rib=True).copy(), (mp.SZ, mp.SY, mp.SX)
+    _, truth = mp.build(return_truth=True)
+    cut, _, _ = mp.slipping_rib_cut()
+    back = (np.arange(mp.NY) - mp.NY / 2 > 0)[None, :, None]
+    parts = np.select([(truth == 2) | (truth == 5), truth == 1, (truth == 3) & back, (truth == 3) & ~back],
+                      [anatomy.CARTILAGE, anatomy.RIB, anatomy.SPINE, anatomy.STERNUM], anatomy.BACK).astype(np.uint8)
+    real, filled = seg.bone_mask, np.zeros(truth.shape, bool)
+    gap = cut & (truth == 2)
+
+    def bone_mask(*a, **k):
+        bone = real(*a, **k)
+        filled[gap & ~bone] = True                         # as closing between two bright ends does
+        k["fixes"][filled] = seg.FIX_FILLED
+        return bone | filled
+    seg.bone_mask = bone_mask
+    try:
+        r = seg.segment(vol, spacing, parts=parts)
+    finally:
+        seg.bone_mask = real
+    assert filled.any() and not (r["calcium"] & filled).any()
+    assert (r["cartilage"] | r["calcium"])[filled].mean() < 0.05
+
+
+def test_no_long_way_through_thick_slices():
+    """Bone may go on a few mm past what the networks named, also where slices are 5 mm apart."""
+    bone, parts = np.zeros((20, 60, 60), bool), np.zeros((20, 60, 60), np.uint8)
+    bone[:, 25:35, 25:35] = True
+    parts[:5, 25:35, 25:35] = anatomy.RIB
+    for sz in (5.0, 3.0, 1.0):
+        other, _ = seg.other_bone(bone, parts, (sz, 0.5, 0.5))
+        far = ((bone & ~other).any((1, 2)).sum() - 5) * sz
+        assert 0 < far <= max(sz, seg.OTHER_REACH_MM + 1), f"{far} mm past it with slices {sz} mm apart"
 
 
 def test_bone_that_goes_with_the_ribs_and_spine():

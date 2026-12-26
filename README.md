@@ -266,7 +266,10 @@ short gaps in the cartilage and leaves them open, since joining one could hide a
 real separation.
 Run **Find bone and cartilage** again to apply changes, including resets.
 
-**Automatic noise compensation** in step 1 is on by default. If the noise estimate
+**Automatic noise compensation** in step 1 is on by default and only used when the networks
+can't recognize the rib cage. (When they can, a very grainy scan, such as a sharpened "lung" series,
+is always smoothed 0.9 mm within each slice to check the cartilage. The log and `report.json` say so.)
+If the noise estimate
 after light smoothing exceeds 10 HU, ribprint applies 0.9 mm of extra smoothing
 within each slice before the cartilage search. It leaves the original CT and the
 slider values alone. If the estimate is unavailable, it uses the standard search.
@@ -496,8 +499,10 @@ Two questions, answered separately:
    across a tear. This step opens it again.
 
 **The networks run on your computer and make no outside calls.** They come packed in the
-download. Nothing is downloaded, sent or reported while they run, and a test fails if
-anything tries. No graphics card is needed. They are two models from the open
+download. Nothing is downloaded, sent or reported while they run. A test runs them and fails if
+our code or its Python libraries try to connect to anything (a test like that can't see inside the compiled
+engine, so its own usage reports are switched off too). The whole program also finished a scan with
+the network cut off. No graphics card is needed. They are two models from the open
 [TotalSegmentator](https://github.com/wasserth/TotalSegmentator) project (Apache-2.0),
 turned into plain files. They were not trained on your scan, and nothing learns from it.
 
