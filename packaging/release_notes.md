@@ -1,4 +1,22 @@
-### New in this version (since 0.3.32)
+### New in this version (since 0.3.33)
+
+**A new way to tell what is what.** Two small trained networks (a kind of AI) now look at your scan and name the ribs, breastbone, rib cartilage and spine. Your scan still decides where each part ends, and whether a cartilage has a gap. **Everything still runs on your computer.** The networks come inside the download, and they send and fetch nothing.
+
+What you will notice in the model as found:
+
+* Hips, shoulders, arms, blood vessels, kidneys, bowel, tubes, cables and the scanner table are left out. (Check **Shoulder blades, collar bones and arms** to keep those.)
+* Far less false cartilage around the neck and belly.
+* More gaps in the cartilage stay open instead of being bridged.
+
+We compared this with our last version without networks (a bit newer than 0.3.33, and never released) on 16 public test scans that were kept apart until the end. On average, the share of labeled rib cartilage that was found went up from 75% to 81%, and false cartilage went down from 36 ml to 1 ml. We also cut 120 gaps into the cartilage of those scans. Of the gaps 3 mm and wider, that version wrongly closed about one in three. This one closed 3 of 89. One scan came out worse: less of its cartilage was found than with the older version. The labels were made with the help of an earlier version of the same networks, so your scan can do worse than this.
+
+**What it still can't do.** Gaps thinner than about 3 mm are often missed. Where cartilage is as dark on the scan as muscle, ribprint leaves it out, so it can have holes or ragged edges. That can be a real gap, or cartilage too faint to see. **Last search** says how much was left out, so compare those places with the slices. The networks can be wrong on a body unlike those they learned from, such as after surgery or in a child.
+
+**The download is bigger,** because the networks are inside it. If ribprint can't recognize a rib cage, it tells you and uses its older rules.
+
+As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
+
+### Earlier changes (0.3.33)
 
 **If you made a model from a scan with contrast dye, please make it again.** Dye can make blood as bright as bone. When ribprint took that blood out, real bone could go with it, without a warning. In one public test scan with very strong dye, four whole ribs and a large part of the spine were missing. In this version all of them are found. When the app notices dye, it now also says that a missing or cut-off bone can be a mistake of the app and not something in your body. It can miss dye, so compare the model with the slices.
 

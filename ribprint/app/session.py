@@ -550,6 +550,8 @@ class Session:
             "loose_cartilage_count": len(m["loose_cartilage"]),
             "grain_hu": m.get("grain_hu"),
             "cartilage_search": m.get("cartilage_search"),
+            "named_by": m.get("named_by"),
+            "unsure_cartilage_ml": round(float(len(m.get("unsure", ())) * np.prod(scan.spacing) / 1000), 2),
             "left_out": m["left_out"],
             "warnings": [*scan.warnings, *m["warnings"]],
         }

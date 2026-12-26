@@ -30,6 +30,7 @@ from scipy import ndimage as ndi
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
+import rules_only  # noqa: E402, F401
 from ribprint import accelerate as acc, segment, stopping  # noqa: E402
 import ptx_interpreter  # noqa: E402
 from ribprint.app.selftest import SPACING, fake_chest, write_dicom  # noqa: E402

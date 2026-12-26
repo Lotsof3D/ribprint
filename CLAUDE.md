@@ -1,6 +1,6 @@
 # ribprint: notes for AI coding assistants and contributors
 
-ribprint is a local-only, rule-based tool (no AI model weights) that turns chest and
+ribprint is a local-only tool (no outside calls, ever) that turns chest and
 abdomen CT scans into 3D-printable rib cage models. It reads DICOM folders or
 `.nrrd`/`.nii`/`.nii.gz`/`.mha`/`.mhd` files and writes `print_model.3mf`, STLs,
 `viewer.html` and `report.json`. Many users are patients, often with slipping rib
@@ -47,7 +47,20 @@ syndrome, looking at a model of their own body.
   with `--self-test REPORT` (and `--window-test REPORT` on Windows and macOS).
 - Pinned versions: `packaging/constraints.txt` (Python 3.10+; CI uses 3.13).
 
+- Networks and the scan's say over them: `python tests/test_anatomy.py`
+
 ## Architecture and things not to break
+- **What it is, and where it ends (`anatomy.py`, `evidence.py`, `segment.other_bone`):** two trained networks
+  (TotalSegmentator's rib and vertebra models, `packaging/export_anatomy.py`) only NAME parts. They draw across tears,
+  so never take a surface, a join or "it is whole" from them. The bone surface is `bone_mask`'s. Cartilage is theirs
+  minus `evidence.dim`. They don't name rib heads or the tip of the breastbone (nor do the public labels made with
+  them, so scores don't show it): `other_bone` keeps those, look at the back view after any change there.
+- **No outside calls:** the owner allowed the networks on that condition. The TotalSegmentator package downloads and
+  reports usage: don't use it in the app. `test_nothing_goes_out` holds this.
+- **The rules stay as the way out** when the networks can't run or see no rib cage, and that is always said
+  (`anatomy.look`). The fake scans of the older tests are no bodies the networks know: `tests/rules_only.py`.
+- **Judge changes on scans nothing was tuned on.** Tears: cut known ones into real scans, and count only those where a
+  perfect answer would come out open (cartilage beside the cut can join its two sides).
 - **Coordinates:** `scan_io.py` returns volumes in LPS `(z, y, x)` order (+x patient left,
   +y posterior, +z head). `mesh.py` turns them into `(x, y, z)` mm for export.
 - **Tilted scans (`scan_io._tilt_warnings`):** slices are stacked straight, so a scan made

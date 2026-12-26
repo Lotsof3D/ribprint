@@ -25,6 +25,8 @@ def collect(root):
     with open(os.path.join(root, "LICENSE"), encoding="utf-8") as fh:
         parts = [("ribprint", fh.read())]
     parts.append((f"Python {sys.version.split()[0]}", python_license()))
+    with open(os.path.join(root, "packaging", "networks_license.txt"), encoding="utf-8") as fh:
+        parts.append(("The networks that name the ribs, cartilage and spine (TotalSegmentator)", fh.read()))
     for d in sorted(importlib.metadata.distributions(), key=lambda d: d.name.lower()):
         if d.name.lower() in SKIP:
             continue

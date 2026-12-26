@@ -19,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import make_phantom_real as R  # noqa: E402
+import rules_only  # noqa: E402, F401
 from ribprint import segment as seg  # noqa: E402
 from ribprint.app.session import Session, _halve  # noqa: E402
 

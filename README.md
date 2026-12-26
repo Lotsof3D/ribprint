@@ -440,7 +440,7 @@ If slices are missing or unevenly spaced, it warns that the model's shape can't 
 
 Useful options:
 
-- `--region whole`: everything scanned (the default, `chest`, keeps the rib cage height,
+- `--region whole`: the full height of the scan, still without hips, arms and organs (the default, `chest`, keeps the rib cage height,
   which is all of a chest CT); `--region lower-ribs`: only the band around ribs 8 to 12
 - `--keep-shoulders`: keep the shoulder blades, collar bones and arm bones
 - `--no-cartilage-noise-compensation` turns off the extra smoothing on grainy scans.
@@ -464,6 +464,7 @@ used anywhere.
 | A volunteer's chest CT, three series from the same scan: thin 0.8 mm, 2 mm, and a sharpened "lung" series | The thin and 2 mm series give nearly the same model (the 2 mm one finds fewer discs). The lung series finds far too much cartilage, so the app warns about it. Vertebrae: the thin series finds the joints between the vertebrae down most of the chest, thin upper-back discs included; the 2 mm series finds most of them and names the stretch where its slices are too thick to see the thinnest discs. |
 | A 1 mm chest CT with a sharpened "lung" filter and no dye | Grainy: false cartilage in the side and belly wall muscle. The app warns; clean up with *Remove loose cartilage specks*, *Click to delete* or *Erase*. |
 | A 4 mm MIP chest CT with dye in the blood | The dye-filled heart is left out and the spine kept, but some belly organs come out as bone. The app warns about MIP series. |
+| 16 public research CTs (TotalSegmentator's test scans, 1.5 mm, many with dye, tubes or drains), kept apart until the program was finished | Of the labeled cartilage 81% was found (94% not counting its outermost layer), with under 1 ml of false cartilage on average and 3 ml at worst. Some upper cartilages come out ragged where the scan is dark. The labels were made with the help of an earlier version of the same networks, so they may flatter it. |
 | A CT angiogram (dye in the blood, checking for a clot), with a side-view copy | The heart, the lung artery and the aorta (about 750 ml of dye-filled blood) are left out; ribs, cartilage and spine kept. |
 
 The best scan to use is a plain chest or chest-and-belly CT in the soft-tissue
@@ -481,11 +482,29 @@ been compared with the processor's voxel for voxel, which is one reason the app 
 the card itself at the start of every search. On a computer with an NVIDIA card,
 `python tests/test_acceleration.py --require-gpu` runs the comparison on that card.
 
-## How it works (no AI needed)
+## How it works
 
-ribprint uses plain rules, no AI model, so the download stays small, it runs on an
-ordinary computer with no graphics card, and every step can be checked. (An NVIDIA
-graphics card, if there is one, can do two of the steps faster, with the same result.)
+Two questions, answered separately:
+
+1. **What is it?** Two small trained networks (a kind of AI) look at the scan and name the
+   ribs, breastbone, rib cartilage and spine (`ribprint/anatomy.py`). That is how arms,
+   shoulders, hips, organs, contrast dye, tubes and the table are left out.
+2. **Where does it end, and is it whole?** Only the scan answers that. The bone's surface
+   comes from the scan's own brightness, not from the networks. Cartilage stays only where
+   a thin slice of the scan through it, at any angle, is nearer to cartilage than to muscle
+   (`ribprint/evidence.py`). The networks have mostly seen whole cartilage and draw straight
+   across a tear. This step opens it again.
+
+**The networks run on your computer and make no outside calls.** They come packed in the
+download. Nothing is downloaded, sent or reported while they run, and a test fails if
+anything tries. No graphics card is needed. They are two models from the open
+[TotalSegmentator](https://github.com/wasserth/TotalSegmentator) project (Apache-2.0),
+turned into plain files. They were not trained on your scan, and nothing learns from it.
+
+If ribprint can't recognize a rib cage in a scan, it says so and goes by its older rules
+instead. The rest of this section describes those rules. Their steps for bone surfaces, thin walls,
+discs, vertebrae, calcium and metal are used either way. (An NVIDIA graphics card, if
+there is one, can do two of the steps faster, with the same result.)
 
 CT brightness (Hounsfield units) tells tissues apart: bone is above about 200,
 cartilage and discs about 70 to 150, muscle about 40. ribprint smooths the scan to
@@ -610,6 +629,14 @@ themselves, and each part is given back the small volume the smoothing took.
   twist can look normal on it, so a normal-looking model does not rule out slipping
   rib syndrome. A hands-on exam (such as the "hooking" test) or a moving ultrasound
   can show what a still scan can't.
+- **Thin tears can be missed.** In tests with 120 tears cut into 16 real scans, most of the
+  1.5 mm wide ones came out closed (22 of 31), and so did 3 of 32 that were 3 mm wide. The
+  wider ones (4.5 and 6 mm) all stayed open. A real tear can be harder to see than these.
+- **Cartilage can have pits or holes that aren't in the body.** Where the scan is as dark as
+  muscle, ribprint can't tell a tear from thin or faint cartilage, so it leaves the place
+  open and says how much that was.
+- **The networks can be wrong,** above all on a body unlike those they learned from (after
+  surgery, with a missing or extra rib, in a child). A bone they don't name can be left out.
 - **Gaps in the cartilage can go either way.** A gap can be a real separation, and it is
   never joined. Faint, thin cartilage can also be missed, which can make a healthy rib
   tip look detached. Gaps are not marked in 3D: the app says how many it found after a
@@ -628,6 +655,7 @@ themselves, and each part is given back the small volume the smoothing took.
 
 ```
 python tests/test_phantom.py
+python tests/test_anatomy.py
 python tests/test_ribtrace.py
 python tests/test_threemf.py
 python tests/test_app.py

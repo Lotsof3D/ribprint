@@ -162,6 +162,9 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         "fixes_ml": fixes_ml, "as_found": masks.get("as_found", {}),
         "walls_left_out": masks.get("walls_left_out", {}),
         "loose_cartilage_to_check": masks["loose_cartilage"],
+        # who said what is what: the trained networks or the older rules, and how much cartilage was left out
+        # because the scan is too dark there (a tear, or cartilage too faint to tell)
+        "named_by": masks.get("named_by"), "unsure_cartilage_ml": round(float(len(masks.get("unsure", ())) * np.prod(spacing) / 1000), 2),
         "left_out": masks.get("left_out", {}), "warnings": [*slice_notes, *masks.get("warnings", [])],
         "grain_hu": masks.get("grain_hu"), "cartilage_search": masks.get("cartilage_search"),
         "slices_kept": list(z_range) if z_range else [0, n],

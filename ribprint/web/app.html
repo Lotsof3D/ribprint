@@ -69,7 +69,7 @@
       <label class="ck" title="Screws, plates, rods, wires and clips, as their own part. Plastic implants (such as PEEK) look like soft tissue on CT and can't be found."><input type="checkbox" id="c_metal" name="find_metal" checked> Metal implants</label>
       <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" id="c_shoulders" name="keep_shoulders"> Shoulder blades, collar bones and arms</label>
       <label class="ck"><input type="checkbox" id="c_noise" name="auto_cart_noise" checked> Automatic noise compensation</label>
-      <p class="hint">Reduces grain before looking for cartilage on noisy scans. It can soften thin tips or narrow gaps. Your slider values stay the same.</p>
+      <p class="hint">Only used if ribprint can't recognize the rib cage and goes by its older rules: reduces grain before looking for cartilage on noisy scans. It can soften thin tips or narrow gaps. Your slider values stay the same.</p>
       <label class="ck"><input type="checkbox" id="c_markers" name="find_markers"> Look for nonmetal skin markers (experimental, tested on simulated scans only)</label>
       <p class="hint warnline" id="searchPending" role="status" hidden>The model still uses the previous settings. Run the search again to apply your changes.</p>
       <button id="btnFind" class="primary wide" disabled>Find bone and cartilage</button>

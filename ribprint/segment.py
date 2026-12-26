@@ -123,6 +123,9 @@ class Settings:
                                        #    and below them. 0 turns this off.
     disc_keep_hu: float = 120.0       # when filling holes in bone, flat holes between vertebrae
                                       #    darker than this are left open: they are discs
+    # --- what is what
+    networks: bool = True             # let the trained networks that come with ribprint name the parts (see
+                                      #    anatomy.py); False, or a copy without them, goes by the rules alone
     # --- what goes in the model
     keep_shoulders: bool = False      # False leaves out the shoulder blades, collar bones and arm bones, so
                                       #    the model is the rib cage, spine and breastbone
@@ -3629,6 +3632,64 @@ def deep_in_cage(bone: np.ndarray, limits: tuple | None, spacing, inset_mm: floa
     return _block_full(deep, f, bone.shape)
 
 
+NETWORKS_SHARE = 0.4         # of the whole search's time
+UNSURE_ML, UNSURE_SHARE = 5.0, 0.2      # cartilage left out as too dark, from which it is said
+UNSURE_WARNING = (
+    "In {ml:.0f} ml of what looks like rib cartilage, the scan is as dark as muscle. ribprint left it out, so the cartilage "
+    "can have holes or gaps in it. Such a place can be a tear, or cartilage too thin or faint for this scan. ribprint can't "
+    "tell which, so compare the model with the slices there. It can also miss a tear thinner than about 3 mm.")
+OTHER_REACH_MM = 3.0         # bone this near a rib, the breastbone or the spine goes with it (a spur, a rough edge)
+BETWEEN_MM = 11.0            # the networks don't name the heads of the ribs: bone in a space between theirs that a ball
+                             # of this radius can't enter (rib to vertebra) goes with them too
+TIP_MM = 40.0, 10.0          # the tip of the breastbone isn't named either: bone joined to its lower end, this far down,
+                             # starting this far above the end
+CALCIUM_IN_MM = 1.5          # bone this far inside a cartilage is calcium in it
+
+
+def _spaces_between(mask: np.ndarray, spacing, radius_mm: float) -> np.ndarray:
+    """`mask` with every space a ball of this radius can't roll into. On a grid of about 2 mm: only where to look."""
+    f = [max(1, int(round(2.0 / x))) for x in spacing]
+    pad = [int(np.ceil(radius_mm / (x * k))) + 1 for x, k in zip(spacing, f)]
+    small, step = np.pad(_block_any(mask, f), [(p, p) for p in pad]), [x * k for x, k in zip(spacing, f)]
+    small = ndi.distance_transform_edt(~small, step) <= radius_mm
+    check()
+    small = ndi.distance_transform_edt(small, step) > radius_mm
+    return _block_full(small[tuple(slice(p, n - p) for p, n in zip(pad, small.shape))], f, mask.shape)
+
+
+def other_bone(bone: np.ndarray, parts: np.ndarray, spacing, keep: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """(bone that is no rib, breastbone or spine, calcium inside the cartilage), going by what the networks see
+    (parts). Bone joined to one of theirs stays as far as OTHER_REACH_MM through bone, so its surface is the scan's and
+    not theirs. keep: other bone that stays too."""
+    from . import anatomy
+    soft = parts == anatomy.CARTILAGE
+    own = bone & (parts != anatomy.BACK) & ~soft
+    if keep is not None:
+        own |= keep & bone
+    own |= bone & ~soft & _spaces_between((parts == anatomy.RIB) | (parts == anatomy.SPINE), spacing, BETWEEN_MM)
+    # (calcium at the rib end can't be told from the rib: what lies against it stays bone)
+    deep = soft & ~_grow((parts != anatomy.BACK) & ~soft, CALCIUM_IN_MM, spacing)
+    reach = own
+    for _ in range(max(1, int(round(OTHER_REACH_MM / min(spacing[1:]))))):
+        check()
+        reach = ndi.binary_dilation(reach) & bone & ~deep | reach
+    z = np.flatnonzero((parts == anatomy.STERNUM).any((1, 2)))
+    if len(z):
+        zone = slice(max(0, z[0] - int(TIP_MM[0] / spacing[0])), z[0] + int(TIP_MM[1] / spacing[0]) + 1)
+        near = _grow((parts[zone] == anatomy.STERNUM) & reach[zone], 6.0, spacing)      # (no further to the sides than
+        near = near.any(0)[None] & bone[zone] & ~deep[zone] & (parts[zone] != anatomy.SPINE)     # the breastbone itself)
+        front = np.flatnonzero((parts[zone] == anatomy.STERNUM).any((0, 2)))
+        near[:, front[-1] + int(20.0 / spacing[1]):] = False
+        lab, n = ndi.label(near, np.ones((3, 3, 3), bool))
+        mine = np.zeros(n + 1, bool)
+        mine[np.unique(lab[reach[zone] & near])] = True
+        mine[0] = False
+        reach[zone] |= mine[lab]
+    # what the networks missed inside a bone (a very bright or odd spot) is part of it
+    white = bone & deep
+    return bone & ~reach & ~white, white
+
+
 def _touching_pieces(mask: np.ndarray, near: np.ndarray, gone: np.ndarray, mm: float, spacing) -> np.ndarray:
     """mask without the pieces that came within mm of `gone` but not of `near`
     (cartilage that only touched pieces just left out)."""
@@ -3671,10 +3732,14 @@ def lower_ribs_range(hu: np.ndarray, body: np.ndarray, spacing,
 
 def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             z_range: tuple[int, int] | None = None, seeds_vox: list | None = None,
-            log=None, progress=None, description: str = "", peek=None) -> dict:
+            log=None, progress=None, description: str = "", peek=None, parts: np.ndarray | None = None) -> dict:
     """Run the full CT pipeline. Returns masks for 'bone' and 'cartilage', a
     list of the gaps in bone that were joined under 'repairs', and the short gaps in the
     cartilage, all left open, under 'cartilage_gaps_open'.
+
+    parts: what the trained networks make of the scan (anatomy.find_parts), if they were run. They then say which
+    bone is ribs, breastbone and spine and where to look for cartilage, in place of the rules for contrast dye,
+    organs, shoulders and cartilage. Where the bone and the cartilage end is still read from the scan.
 
     progress(done, text), if given, is called as each step starts: done is the
     rough share of the work finished (0 to 1), text names the step. It may raise
@@ -3698,6 +3763,12 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     log = log or (lambda *a: None)
     step = progress or (lambda *a: None)
     peeked = peek or (lambda **k: None)
+    by_rules = None                     # why the networks didn't name the parts, if they didn't
+    if parts is None and s.networks:
+        from . import anatomy
+        parts, by_rules = anatomy.look(hu, spacing, log, progress and (lambda x, t: progress(x * NETWORKS_SHARE, t)))
+        if parts is not None and progress:
+            step = lambda x, t: progress(NETWORKS_SHARE + x * (1 - NETWORKS_SHARE), t)      # noqa: E731
 
     def show(**masks):
         check()
@@ -3769,7 +3840,16 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     contrast_found = None                # blood made bright by contrast dye, if any
     organs = None                        # what dye_filled_parts took out, if anything (see deep_in_cage below)
     dye_info = {}                        # what dye_filled_parts saw
-    if s.contrast_min_mm > 0:
+    if parts is not None:
+        step(0.3, "Keeping the ribs, breastbone and spine")
+        others, white = other_bone(bone, parts, spacing, shoulder_bones(bone, lungs, spacing, s) if s.keep_shoulders else None)
+        bone &= ~(others | white)
+        dropped |= others
+        left_out["other_ml"] = round(float(others.sum() * vox_ml), 1)
+        log(f"Left out {left_out['other_ml']:.0f} ml of other bright things (shoulders, arms, contrast dye, organs, tubes)")
+        del others
+        show(bone=bone)
+    elif s.contrast_min_mm > 0:
         step(0.3, "Checking for contrast dye in the heart and blood vessels")
         blood = contrast_blood(bone, med, lungs, spacing, s, noise=estimate_noise(med, body, spacing), log=log,
                                raw=hu)
@@ -3785,7 +3865,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             left_out["contrast_ml"] = round(float(blood.sum() * vox_ml), 1)
         del blood
         show(bone=bone)
-    if not s.keep_shoulders:
+    if parts is None and not s.keep_shoulders:
         step(0.33, "Leaving out the shoulder blades and collar bones")
         sh = shoulder_bones(bone, lungs, spacing, s)
         if sh.any():
@@ -3831,7 +3911,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     # Keep the original measurement for warnings and the thin-tip safety check.
     # Compensate before averaging the selected samples. Blurring just the
     # final edges can spread residual bright noise into neighboring tissue.
-    compensate = bool(s.auto_cart_noise and np.isfinite(grain) and grain > GRAINY_HU)
+    compensate = bool(parts is None and s.auto_cart_noise and np.isfinite(grain) and grain > GRAINY_HU)
     if compensate:
         log(f"Cartilage noise compensation active ({grain:.1f} HU after a light blur).")
         del hu_e
@@ -3858,46 +3938,59 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     del cart_src
     if not (compensate and s.find_discs):
         del not_bone
-    tips = np.zeros_like(bone)
-    cart, cart_level = cartilage_mask(hu_c, body, bone, spacing, s, seeds_vox, log=log, tissue=tissue,
-                                      limits=limits, hu_light=light, exclude=dropped, inside=inside, tips=tips,
-                                      grainy=grain > s.cart_thin_noise_hu, hu=hu, lungs_cut=lungs_cut_at_top(lungs))
-    show(bone=bone, cartilage=cart)
-    step(0.62, "Tracing the edges of the cartilage")
-    edge_level = cart_level
-    box = _bbox(cart, int(np.ceil(s.cart_edge_band_mm / min(spacing))) + 3, cart.shape)
-    if s.cart_edge_smooth_mm and box is not None:
-        # A strong blur finds cartilage reliably in noise but smears its edges. Re-trace
-        # them on a lightly blurred copy, close to what was found, at half height:
-        # halfway between the cartilage and the tissue around it.
-        # (The thin tips have their own edge level, see trace_tips, and don't move this one.)
-        c3, e3, t3 = cart[box] & ~tips[box], hu_e[box], tissue[box] & ~bone[box] & ~dropped[box]
-        if inside is not None:
-            t3 &= ~inside[box]
-        band = ndi.binary_dilation(c3, structure=_ball(_mm_to_vox(s.cart_edge_band_mm, spacing)))
-        core = ndi.binary_erosion(c3, structure=_ball(_mm_to_vox(1.0, spacing)))
-        ring = _grow(c3, 3.0, spacing) & ~_grow(c3, 1.0, spacing) & t3 & body[box]
-        if core.sum() > 50 and ring.sum() > 50:
-            edge_level = max(s.cart_faint_min_hu or cart_level,
-                             (float(np.median(e3[core])) + float(np.median(e3[ring]))) / 2)
-        edge = band & (e3 >= edge_level) & (e3 < s.cart_hi_hu) & t3
-        edge = ndi.binary_opening(edge, structure=_ball(_mm_to_vox(1.0, spacing)))
-        core &= e3 >= edge_level - 10        # the strong blur also fattens the core a little
-        c3 = core | edge
-        lab, n = ndi.label(c3)
-        if n:
-            keep = np.zeros(n + 1, bool)
-            keep[np.unique(lab[core | (c3 & ~band)])] = True
-            keep[0] = False
-            c3 = keep[lab]
-        if tips[box].any():
-            # (hu_e leaves fat out of its average, so a thin layer of fat only shows on the plain blur)
-            c3 = trace_tips(c3, cart[box], tips[box], e3, hu[box],
-                            t3 & body[box] & (hu_b[box] >= CART_FAT_EDGE_HU), spacing, s, edge_level)
-        del lab, core, edge, ring, tips
-        cart = np.zeros_like(cart)
-        cart[box] = c3
-        del band, c3, e3, t3
+    dim = None
+    if parts is not None:
+        from . import anatomy, evidence
+        cart = (parts == anatomy.CARTILAGE) & body & ~bone & ~dropped
+        dim, found = evidence.dim(med if s.denoise else hu, cart, bone, spacing,
+                                  s.cart_lo_hu - Settings.cart_lo_hu)       # (the slider, from where it starts)
+        if dim is None:
+            log("Too little cartilage or muscle in this scan to check the cartilage against it")
+            dim = np.zeros_like(cart)
+        cart &= ~dim
+        cart_level = edge_level = found["line_hu"] if found else s.cart_lo_hu
+        log(f"Cartilage: {cart.sum() * vox_ml:.0f} ml. Left out {dim.sum() * vox_ml:.0f} ml where the scan is too dark for it")
+    else:
+        tips = np.zeros_like(bone)
+        cart, cart_level = cartilage_mask(hu_c, body, bone, spacing, s, seeds_vox, log=log, tissue=tissue,
+                                          limits=limits, hu_light=light, exclude=dropped, inside=inside, tips=tips,
+                                          grainy=grain > s.cart_thin_noise_hu, hu=hu, lungs_cut=lungs_cut_at_top(lungs))
+        show(bone=bone, cartilage=cart)
+        step(0.62, "Tracing the edges of the cartilage")
+        edge_level = cart_level
+        box = _bbox(cart, int(np.ceil(s.cart_edge_band_mm / min(spacing))) + 3, cart.shape)
+        if s.cart_edge_smooth_mm and box is not None:
+            # A strong blur finds cartilage reliably in noise but smears its edges. Re-trace
+            # them on a lightly blurred copy, close to what was found, at half height:
+            # halfway between the cartilage and the tissue around it.
+            # (The thin tips have their own edge level, see trace_tips, and don't move this one.)
+            c3, e3, t3 = cart[box] & ~tips[box], hu_e[box], tissue[box] & ~bone[box] & ~dropped[box]
+            if inside is not None:
+                t3 &= ~inside[box]
+            band = ndi.binary_dilation(c3, structure=_ball(_mm_to_vox(s.cart_edge_band_mm, spacing)))
+            core = ndi.binary_erosion(c3, structure=_ball(_mm_to_vox(1.0, spacing)))
+            ring = _grow(c3, 3.0, spacing) & ~_grow(c3, 1.0, spacing) & t3 & body[box]
+            if core.sum() > 50 and ring.sum() > 50:
+                edge_level = max(s.cart_faint_min_hu or cart_level,
+                                 (float(np.median(e3[core])) + float(np.median(e3[ring]))) / 2)
+            edge = band & (e3 >= edge_level) & (e3 < s.cart_hi_hu) & t3
+            edge = ndi.binary_opening(edge, structure=_ball(_mm_to_vox(1.0, spacing)))
+            core &= e3 >= edge_level - 10        # the strong blur also fattens the core a little
+            c3 = core | edge
+            lab, n = ndi.label(c3)
+            if n:
+                keep = np.zeros(n + 1, bool)
+                keep[np.unique(lab[core | (c3 & ~band)])] = True
+                keep[0] = False
+                c3 = keep[lab]
+            if tips[box].any():
+                # (hu_e leaves fat out of its average, so a thin layer of fat only shows on the plain blur)
+                c3 = trace_tips(c3, cart[box], tips[box], e3, hu[box],
+                                t3 & body[box] & (hu_b[box] >= CART_FAT_EDGE_HU), spacing, s, edge_level)
+            del lab, core, edge, ring, tips
+            cart = np.zeros_like(cart)
+            cart[box] = c3
+            del band, c3, e3, t3
     show(bone=bone, cartilage=cart)
     repairs = {"bone": []}
     step(0.7, "Joining short gaps in bone and checking the cartilage for gaps")
@@ -3920,7 +4013,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     cart &= ~bone
     del hu_e, light, tissue, inside
     show(bone=bone, cartilage=cart)
-    if s.drop_dye:
+    if s.drop_dye and parts is None:
         dye = loose_dye(bone, cart, body, spacing, s)
         if dye.any():
             bone &= ~dye
@@ -3991,6 +4084,12 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     if s.find_calcium:
         step(0.93, "Looking for calcium buildup")
     calc = calcium_mask(hu_b, body, cart | discs, spacing, s, bone | dropped) if s.find_calcium else np.zeros_like(bone)
+    if parts is not None:
+        white &= ~(bone | cart | discs | dropped)
+        if s.find_calcium:                      # as bright as bone, and inside a cartilage: calcium, not bone
+            calc |= white
+        else:
+            cart |= white
     if calc.any():
         bone &= ~calc
         cart &= ~calc
@@ -4068,6 +4167,12 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         warnings += dye_warnings(dye_info.get("soft_bone", False), took_out=dye_out)
     elif dye_info.get("maybe"):
         warnings.append(MAYBE_DYE_WARNING)
+    if parts is not None:
+        unsure_ml = float(dim.sum() * vox_ml)
+        if unsure_ml >= UNSURE_ML and unsure_ml > UNSURE_SHARE * (unsure_ml + float(cart.sum() * vox_ml)):
+            warnings.append(UNSURE_WARNING.format(ml=unsure_ml))
+    elif by_rules:
+        warnings.append(by_rules)
     if compensate:
         warnings.append("Automatic noise compensation was applied to cartilage. It can change thin tips "
                         "and gaps. Check the slices or turn it off and compare.")
@@ -4117,6 +4222,9 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             "skin_metal": skin_vox,
             # possible skin markers that aren't metal (oil capsules, plastic markers): (N, 3) z/y/x voxels
             "skin_markers": markers, "markers_info": markers_info,
+            # where the networks see cartilage and the scan is too dark for it: a tear, or cartilage too faint to tell
+            "unsure": np.argwhere(dim).astype(np.int32) if dim is not None else np.zeros((0, 3), np.int32),
+            "named_by": "networks" if parts is not None else "rules",
             "body": body, "fixes": fixes, "sealed_hollows": hollows, "as_found": as_found,
             # thin walls taken out again, and how much of them is cartilage instead (see cartilage_under_walls)
             "walls_left_out": walls_out,

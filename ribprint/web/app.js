@@ -435,6 +435,7 @@ async function afterJob(s) {
     st.hasLabels = true; markStale(); await loadInfo(false);
     const x = st.info.extra || {};
     const out = x.left_out || {}, gone = [];
+    if (out.other_ml > 0) gone.push("everything bright that isn't ribs, breastbone or spine (such as shoulders, arms, hips, contrast dye and tubes)");
     if (out.shoulders_ml > 0) gone.push("the shoulder blades, collar bones and arms");
     if (out.contrast_ml > 0) gone.push(`blood and organs made bright by contrast dye (such as the heart, big blood vessels and kidneys, ${Math.round(out.contrast_ml)} ml)`);
     if (out.dye_ml > 0) gone.push("contrast dye in the bowel");
@@ -624,7 +625,8 @@ function showSearchAdvice() {
   $("#searchAdvice").hidden = !st.hasLabels || !search || info.modality !== "CT";
   if ($("#searchAdvice").hidden) return;
   const grain = x.grain_hu == null ? "Noise unknown" : `Noise ~${x.grain_hu} HU`;
-  const status = search.noise_compensated ? "compensation applied" :
+  const named = x.named_by === "networks";
+  const status = named ? "ribs and cartilage recognized" : search.noise_compensated ? "compensation applied" :
     !info.settings.auto_cart_noise ? "compensation off" : "standard search";
   const open = (x.cartilage_gaps_open || []).length, joins = (x.bone_joins || []).length;
   // bone joins turned down with their slider are open gaps in the model
@@ -633,7 +635,10 @@ function showSearchAdvice() {
     ` · ${open} short cartilage gap(s) left open · ` + (asFound() && joins ? "in the model with the fixes, " : "") +
     `${joins - off} bone gap(s) joined` + (off ? ` and ${off} left open with the slider in step 4` : "");
   let tip;
-  if (search.grainy) {
+  if (named) {
+    tip = (x.unsure_cartilage_ml >= 1 ? `About ${Math.round(x.unsure_cartilage_ml)} ml of cartilage was left out where the scan is as dark as muscle: a tear, or cartilage too thin or faint to tell. ` : "") +
+      "If tips look incomplete, lower Cartilage starts at one step, and compare with the original slices.";
+  } else if (search.grainy) {
     tip = search.noise_compensated
       ? "Check thin tips with colors off. Try a soft-tissue series before lowering Cartilage starts at."
       : "Try a soft-tissue series or turn on Automatic noise compensation before lowering Cartilage starts at.";

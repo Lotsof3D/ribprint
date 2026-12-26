@@ -56,6 +56,9 @@ jobs:
       - name: Converter tests
         if: matrix.part == 'converter'
         run: python tests/test_phantom.py
+      - name: Tests of the networks that name the parts
+        if: matrix.part == 'converter'
+        run: python tests/test_anatomy.py
       - name: Rib tracing tests
         if: matrix.part == 'converter'
         run: python tests/test_ribtrace.py

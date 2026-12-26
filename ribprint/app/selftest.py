@@ -303,6 +303,17 @@ def run(report_path: str | None = None) -> int:
         return packed + f"; {state['device']} gave the same numbers as the CPU"
     check("NVIDIA graphics card option", nvidia_filters)
 
+    def networks():
+        import numpy as np
+        from ribprint import anatomy
+        assert anatomy.available(), "the networks that name the parts, or onnxruntime, are missing from this copy"
+        cube = np.zeros((1, 1, anatomy.PATCH, anatomy.PATCH, anatomy.PATCH), np.float32)
+        for file, parts in ((anatomy.RIBS_FILE, 4), (anatomy.SPINE_FILE, 2)):
+            out = anatomy._session(file).run(None, {"scan": cube})[0]
+            assert out.shape == (1, parts, *cube.shape[2:]) and np.isfinite(out).all(), f"wrong answer: {out.shape}"
+        return "both networks load and run on this computer"
+    check("networks that name the ribs, cartilage and spine", networks)
+
     def troubleshooting_log():
         from ribprint import tlog
         folder = tempfile.mkdtemp(prefix="ribprint-log-")

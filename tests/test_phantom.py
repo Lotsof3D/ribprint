@@ -12,6 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import make_phantom  # noqa: E402
+import rules_only  # noqa: E402, F401
 from ribprint import mesh as meshlib, pipeline, scan_io, segment, viewer  # noqa: E402
 
 SP = (make_phantom.SZ, make_phantom.SY, make_phantom.SX)

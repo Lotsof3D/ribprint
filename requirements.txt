@@ -4,5 +4,6 @@ scikit-image>=0.22
 SimpleITK>=2.3
 pydicom>=2.4
 trimesh>=4.0
+onnxruntime>=1.20          # runs the two networks that name the parts (on this computer)
 fast-simplification>=0.1   # shrinks the model inside viewer.html
 pywebview>=5.0             # the desktop app's own window (optional: without it the app uses your browser)
