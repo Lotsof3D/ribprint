@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+from functools import cache
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -12,7 +13,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import make_phantom  # noqa: E402
-from ribprint import mesh as meshlib, pipeline, scan_io, segment, viewer  # noqa: E402
+import make_phantom_faint as faint  # noqa: E402
+import make_phantom_organs as organs  # noqa: E402
+from ribprint import bands, mesh as meshlib, pipeline, scan_io, segment, spine, viewer  # noqa: E402
 
 SP = (make_phantom.SZ, make_phantom.SY, make_phantom.SX)
 
@@ -357,8 +360,11 @@ def test_tips_are_followed_where_the_scan_cuts_the_lungs():
             scan[k][((y - 66) / 22) ** 2 + ((col - 110) / 36) ** 2 <= sizes[k] ** 2] = -850.0
         lungs = segment.find_lungs(scan, segment.body_mask(scan), sp)
         assert lungs[1] == (0, n) and segment.lungs_cut_at_top(lungs) == cut, name
-        found = segment.segment(scan, sp)["cartilage"]
+        # (thin_tips alone: bands.follow goes by where a rib ends, not by height, and finds this tip in both)
+        found = segment.segment(scan, sp, segment.Settings(follow_faint=False))["cartilage"]
         assert ((found & end).sum() > 0.65 * end.sum()) == cut, (name, (found & end).sum() / end.sum())
+        found = segment.segment(scan, sp)["cartilage"]
+        assert (found & end).sum() > 0.65 * end.sum(), name
     assert not segment.lungs_cut_at_top(None) and not segment.lungs_cut_at_top((None, None))
 
 
@@ -1209,6 +1215,261 @@ def test_strong_dye_leaves_the_spine_and_ribs():
     assert share["heart"] > 0.95 and share["aorta"] > 0.9, share
 
 
+def _whole_bands(cart, mask, case):
+    """Each side separately, with one continuous piece running nearly end to end."""
+    bands, n = ndi.label(mask)
+    for i, box in enumerate(ndi.find_objects(bands), 1):
+        band = bands[box] == i
+        pieces, _ = ndi.label(cart[box] & band)
+        counts = np.bincount(pieces[band])
+        counts[0] = 0
+        share = counts.max() / band.sum()
+        assert share >= 0.75, (case, i, share)
+        length = (pieces == counts.argmax()).any(axis=(0, 1)).mean()
+        assert length >= 0.90, (case, i, length)
+    assert n, case
+
+
+def test_enhanced_liver_against_cartilage(verbose=False):
+    """No isolated cartilage in the liver, even when the two tissues touch."""
+    # Slice mm, liver HU, raw noise SD, cartilage HU. Measured light-blur grain 3-10 HU.
+    for case in ((0.8, 75, 20, 130), (1.25, 85, 25, 130), (2, 90, 24, 130),
+                 (2, 100, 20, 135), (3, 85, 32, 135)):
+        hu, sp, truth = organs.organ(*case)
+        model = segment.segment(hu, sp)
+        cart, band = model["cartilage"], truth["band"]
+        # Allow uncertainty at the interface, never a separate speck deeper inside.
+        liver = truth["liver"]
+        interior = liver & ~ndi.binary_dilation(band, iterations=2)
+        if verbose:
+            print(case, model["grain_hu"], "HU grain, band", cart[band].mean(),
+                  "ml in liver interior", cart[interior].sum() * np.prod(sp) / 1000)
+        assert not cart[interior].any(), case
+        assert cart[liver].mean() < 0.005, case
+        _whole_bands(cart, band, case)
+
+
+def test_cartilage_little_brighter_than_the_organ_behind_it():
+    """A cartilage only 10-25 HU brighter than the liver it lies against is not thrown out with it."""
+    for slice_mm, level, cartilage, center, least in ((2, 80, 95, 33, 0.8), (2, 80, 90, 32, 0.55), (2, 90, 115, 36, 0.5),
+                                                      (3, 80, 95, 33, 0.7), (3, 83, 95, 33, 0.65)):
+        hu, sp, truth = organs.organ(slice_mm, level, 0, cartilage=cartilage, center=center)
+        cart = segment.segment(hu, sp)["cartilage"]
+        leak = cart & truth["liver"]
+        assert ndi.distance_transform_edt(~truth["band"], sampling=sp)[leak].max(initial=0) < 8, (level, cartilage)
+        assert cart[truth["band"]].mean() > least, (level, cartilage, cart[truth["band"]].mean())
+        assert cart[truth["liver"]].mean() < 0.03, (level, cartilage, cart[truth["liver"]].mean())
+
+
+def _faint_strip(sp, cut=(), fill=50.0, noise=12.0, left_out=False, seed=1, slant=False):
+    """A faint band (72 HU in muscle of 50) between two bones, cut right through at the columns `cut` (or where
+    cut(z, x) says; z from the band's middle). left_out: the far bone is one that was left out of the model.
+    slant: the far bone ends at a slant. Returns (what is found, band, cut, bones)."""
+    z, y, x = np.ogrid[:32, :36, :104]
+    shape = (32, 36, 104)
+    rod = np.broadcast_to(((z - 16) * sp[0] / 6.5) ** 2 + ((y - 18) * sp[1] / 4) ** 2 <= 1, shape)
+    at = np.broadcast_to(x, shape)
+    up = np.broadcast_to(z, shape) - 16
+    hard = rod & ((at < 23) | (at >= 75 + (up if slant else 0)))
+    gap = rod & ~hard & (cut(up, at) if callable(cut) else np.isin(at, cut))
+    hu = np.full(shape, 50.0)
+    hu[rod], hu[hard] = 72, 500
+    hu[gap] = fill
+    hu = (hu + noise * np.random.default_rng(seed).standard_normal(shape)).astype(np.float32)
+    bone = hard & (at < 50) if left_out else hard
+    found = bands.follow(ndi.median_filter(hu, 3), bone, hard, np.zeros(shape, bool),
+                         ndi.gaussian_filter(hu, 1) > -20, sp, bone, raw=hu)
+    return found, rod & ~hard & ~gap, gap, bone
+
+
+def test_a_cut_one_voxel_wide_in_faint_cartilage_stays_open():
+    """Torn in the middle or right at the bone, filled with fat or with something like muscle: never joined.
+    The same band uncut runs from bone to bone."""
+    for sp in ((1.0, 1.0, 1.0), (1.25, 0.86, 0.86)):
+        for cut, fill in (((), 0), ((48,), -90), ((48,), 50), ((74,), -90), ((74,), 50), ((73, 74), 50)):
+            found, band, gap, bone = _faint_strip(sp, cut, fill)
+            lab, _ = ndi.label(found | bone, np.ones((3, 3, 3)))
+            joined = lab[16, 18, 10] == lab[16, 18, 90]
+            assert found[band].mean() > 0.9, (sp, cut, fill, found[band].mean())
+            assert joined == (not cut) and not found[gap].any(), (sp, cut, fill, found[gap].sum())
+
+
+def test_slanted_and_partial_tears_in_faint_cartilage_stay_open():
+    """A tear at a slant, one along a rib that ends at a slant, and one only half way through."""
+    sp = (1.0, 1.0, 1.0)
+    for noise, seed in ((0.0, 1), (12.0, 1), (12.0, 2), (12.0, 3)):
+        for name, cut, slant in (("slanted", lambda up, x: (x >= 48 + up) & (x < 50 + up), False),
+                                 ("at a slanted rib", lambda up, x: (x >= 73 + up) & (x < 75 + up), True),
+                                 ("half way through", lambda up, x: (x >= 48) & (x < 52) & (up < 0), False)):
+            found, band, gap, bone = _faint_strip(sp, cut, noise=noise, slant=slant, seed=seed)
+            lab, _ = ndi.label(found | bone, np.ones((3, 3, 3)))
+            kept, painted = found[band].mean(), found[gap].mean()
+            assert kept > 0.85 and painted < 0.15, (name, noise, seed, kept, painted)
+            assert (lab[16, 18, 10] == lab[16, 18, 100]) == (name == "half way through"), (name, noise, seed)
+    found, band, _, bone = _faint_strip(sp, slant=True)
+    lab, _ = ndi.label(found | bone)
+    assert found[band].mean() > 0.9 and lab[16, 18, 10] == lab[16, 18, 100]       # untorn, it reaches that rib
+
+
+ORGAN_SP = (2.0, 2.0, 2.0)
+
+
+def _trunk():
+    """A body with a spine: vertebrae with hard shells and soft insides, thin discs between them, joined at the back."""
+    z, y, x = np.mgrid[0:110, 0:110, 0:160].astype(np.float32)
+    body = ((y - 55) / 52) ** 2 + ((x - 80) / 76) ** 2 < 1
+    hu = np.where(body, 45.0, -1000.0).astype(np.float32)
+    bone = np.zeros(body.shape, bool)
+    spine = ((y - 78) / 9) ** 2 + ((x - 80) / 11) ** 2 < 1
+    for k in range(5, 105, 16):
+        v = spine & (z >= k) & (z < k + 13)
+        bone |= v
+        hu[v] = 180
+        hu[v & ~ndi.binary_erosion(v)] = 700
+    arch = (abs(x - 80) < 4) & (y > 86) & (y < 94) & (z > 4) & (z < 106)
+    bone |= arch
+    hu[arch] = 750
+    return z, y, x, body, hu, bone
+
+
+def _kidney(z, y, x, at=(55, 60, 112)):
+    """A bright outer layer round a dim middle that isn't in the bone mask."""
+    r = np.sqrt(((z - at[0]) / 1.6) ** 2 + (y - at[1]) ** 2 + (x - at[2]) ** 2)
+    return (r < 14) & (r > 4)
+
+
+def _with_noise(hu, seed=0):
+    return hu + ndi.gaussian_filter(np.random.default_rng(seed).normal(0, 1, hu.shape), 0.6).astype(np.float32) * 25
+
+
+def test_a_free_kidney_is_no_bone():
+    """A kidney full of dye goes, also where a vessel ties it to the spine, and nothing else does."""
+    for tied in (False, True):
+        z, y, x, body, hu, bone = _trunk()
+        kid = _kidney(z, y, x)
+        hu[kid] = 220
+        vessel = (abs(z - 55.5) < 1) & (abs(y - 71.5) < 1) & (x > 86) & (x < 106) & tied
+        hu[vessel] = 300
+        out = segment.loose_organs(bone | kid | vessel, _with_noise(hu), body, ORGAN_SP)
+        assert (out & kid).sum() > 0.97 * kid.sum() and not (out & bone).any(), (tied, (out & kid).sum() / kid.sum())
+
+
+def test_real_bone_is_no_free_organ():
+    """What must stay: a soft vertebra standing free in line with the spine, a hard lump, a rib end against a kidney, a lump
+    just under the skin, one up against the spine, and a scan with nothing but the spine."""
+    z, y, x, body, hu, bone = _trunk()
+    assert not segment.loose_organs(bone, _with_noise(hu), body, ORGAN_SP).any()
+    free = bone & (z >= 53) & (z < 66)                  # one vertebra with its shell worn soft, cut free of the rest
+    b = bone & ~((z > 49) & (z < 70) & (y > 86))
+    h = hu.copy()
+    h[free] = 200
+    assert not (segment.loose_organs(b, _with_noise(h), body, ORGAN_SP) & free).any(), "soft vertebra"
+    kid = _kidney(z, y, x)
+    h = hu.copy()
+    h[kid] = 220
+    h[kid & ~ndi.binary_erosion(kid)] = 650
+    assert not segment.loose_organs(bone | kid, _with_noise(h), body, ORGAN_SP).any(), "a hard shell"
+    for at, what in (((55, 72, 104), "against the spine"), ((55, 28, 112), "under the skin")):
+        kid = _kidney(z, y, x, at) & body & ~bone
+        h = hu.copy()
+        h[kid] = 220
+        assert not segment.loose_organs(bone | kid, _with_noise(h), body, ORGAN_SP).any(), what
+    kid = _kidney(z, y, x)
+    for half, end, goes in ((4, 152, False), (2.5, 134, True)):    # a whole rib joined to it, and just the tip of one
+        rib = (abs(z - 55) < half) & (abs(y - 72) < half) & (x > 118) & (x < end) & body
+        h = hu.copy()
+        h[kid] = 220
+        h[rib] = 700
+        out = segment.loose_organs(bone | kid | rib, _with_noise(h), body, ORGAN_SP)
+        assert not (out & rib).any() and out.any() == goes, ("rib end", half, (out & rib).sum(), out.sum())
+
+
+def test_two_cartilages_that_touch_are_not_bowel():
+    """Two cartilages that dip into the belly stay, also where their parts in the wall touch."""
+    shape = (56, 64, 124)
+    z, y, x = np.ogrid[:56, :64, :124]
+    at = np.broadcast_to(x, shape)
+    rods = np.broadcast_to((((z - 16) / 9) ** 2 + ((y - 15) / 6) ** 2 <= 1) | (((z - 38) / 9) ** 2 + ((y - 15) / 6) ** 2 <= 1), shape)
+    join = np.broadcast_to((abs(z - 27) <= 5) & (abs(y - 15) <= 3) & (abs(x - 55) <= 3), shape)
+    bone = rods & (at >= 95)
+    for soft in (rods & (at >= 5) & (at < 95), (rods & (at >= 5) & (at < 95)) | join):
+        hu = np.full(shape, 45, np.float32)
+        hu[soft], hu[bone] = 110, 500
+        cart, _ = segment.cartilage_mask(hu, np.ones(shape, bool), bone, (1.0, 1.0, 1.0), segment.Settings(),
+                                         belly=soft & (at < 45))
+        assert cart[soft & (at >= 45)].mean() > 0.95
+        assert cart[soft & (at < 45)].mean() > 0.95          # the parts that dip in, too
+
+
+def test_a_wide_faint_gap_stays_open():
+    """Six voxels of something nearer to the cartilage (68 HU) than to muscle (50): still darker than the band on
+    both sides, so still a gap."""
+    z, y, x = np.ogrid[:24, :48, :100]
+    rod = np.broadcast_to(((z - 12) / 6.5) ** 2 + ((y - 18) / 4) ** 2 <= 1, (24, 48, 100))
+    gap = rod & (x >= 48) & (x < 54)
+    for noise, seed in ((0, 1), (6, 1), (6, 2), (6, 3)):
+        hu = np.full(rod.shape, 50.0)
+        hu[rod] = 68
+        hu[rod & ((x < 23) | (x >= 75))] = 500
+        hu[gap] = 60
+        hu += noise * np.random.default_rng(seed).standard_normal(hu.shape)
+        got = segment.segment(hu.astype(np.float32), (1.0, 1.0, 1.0), segment.Settings(skeleton_min_ml=1))
+        lab, _ = ndi.label(got["bone"] | got["cartilage"])
+        assert lab[12, 18, 10] != lab[12, 18, 90], (noise, seed, got["cartilage"][gap].mean())
+        assert got["cartilage"][rod & (x >= 25) & (x < 45)].mean() > 0.7, (noise, seed)
+
+
+def test_a_bone_at_the_edge_of_the_scan_is_no_organ():
+    """The scan ends right beside a loose bone with soft marrow: how deep it lies can't be seen. And with no dye
+    anywhere in the scan, one deep inside stays as well."""
+    z, y, x = np.ogrid[:40, :78, :126]
+    z, y, x = (np.broadcast_to(v, (40, 78, 126)) for v in (z, y, x))
+    spine = ((y - 36) ** 2 + (x - 25) ** 2 <= 144) & (z > 1) & (z < 38)
+    bone = ((y - 36) ** 2 + (x - 88) ** 2 <= 64) & (z >= 8) & (z <= 31)
+    hu = np.full(bone.shape, 45, np.float32)
+    hu[:, [0, -1]] = hu[:, :, [0, -1]] = -1000
+    hu[spine], hu[bone] = 900, 90
+    hu[bone & ~ndi.binary_erosion(bone, iterations=2)] = 380
+    assert not segment.loose_organs((spine | bone)[:, :, :97], hu[:, :, :97], np.ones((40, 78, 97), bool), ORGAN_SP).any()
+    got = segment.segment(hu, ORGAN_SP)
+    assert got["bone"][bone].all() and not got["left_out"]["contrast_ml"]
+
+
+def test_a_short_piece_of_rib_still_holds_its_cartilage():
+    """The scan ends a little way into the rib, with a lit liver behind the cartilage: it is found all the same."""
+    hu, sp, truth = organs.organ(2, 80, 0, cartilage=95, center=33)
+    whole, short = (segment.segment(hu[:, :, :n].copy(), sp)["cartilage"][truth["band"][:, :, :n]].sum() for n in (64, 53))
+    assert short > 0.6 * whole > 0, (short, whole)
+
+
+def test_faint_strip_to_a_left_out_vessel_is_no_cartilage():
+    """What ends at a bright vessel that isn't part of the model leads nowhere."""
+    assert _faint_strip((1.0, 1.0, 1.0))[0].any()
+    assert not _faint_strip((1.0, 1.0, 1.0), left_out=True)[0].any()
+
+
+def _check_bowel_and_ribs(slice_mm, noise, dip, verbose):
+    hu, sp, truth = organs.abdomen(slice_mm, noise, dip)
+    model = segment.segment(hu, sp)
+    cart = model["cartilage"]
+    if verbose:
+        print(slice_mm, "mm,", model["grain_hu"], "HU grain",
+              {k: float(cart[v].mean()) for k, v in truth.items()})
+    assert not cart[truth["bowel"]].any(), (slice_mm, dip)
+    for name in ("low", "inward", "first", "second"):
+        _whole_bands(cart, truth[name], (slice_mm, dip, name))
+
+
+def test_bowel_excluded_with_inward_rib_tip(verbose=False):
+    """The lowest cartilage curls 30 mm inward, with enhanced bowel behind it."""
+    _check_bowel_and_ribs(2, 14, 30, verbose)
+
+
+def test_bowel_excluded_on_thick_slices(verbose=False):
+    """Keep both upper pairs under the clavicles and a 25 mm inward dip below."""
+    _check_bowel_and_ribs(3, 15, 25, verbose)
+
+
 def test_dye_filled_organs_are_no_bone():
     """Dye that makes the kidneys and blood only about as bright as the inside of a bone: they go, and
     the bones they lie against stay whole, solid ones too. Without dye nothing goes, not even a
@@ -1322,9 +1583,9 @@ def test_weak_dye_whole_body(verbose=False):
     vol, truth, organs = D.build("late", touch=True, seed=1)
     outline, real = {}, segment.deep_in_cage
 
-    def spy(ring, *rest):
+    def spy(ring, *rest, **kwargs):
         outline["kidneys"] = ring[organs == D.ORGANS["kidneys"]].mean()
-        return real(ring, *rest)
+        return real(ring, *rest, **kwargs)
     segment.deep_in_cage = spy
     try:
         m = segment.segment(vol, D.SPACING)
@@ -1404,6 +1665,23 @@ def test_only_the_rib_cage_shapes_its_outline():
         assert np.array_equal(segment.cage_bone(cage | hand, unsure, sp), cage | hand)
 
 
+def test_a_clip_on_the_skin_is_not_the_rib_cage():
+    """An ECG clip on the belly must not push the outline of the rib cage out past the cartilage in the belly wall.
+    A loose piece of bone deeper in still shapes it."""
+    sp = (2.0, 2.0, 2.0)
+    z, y, x = np.ogrid[:60, :100, :120]
+    r = np.broadcast_to(((y - 60) / 36) ** 2 + ((x - 60) / 50) ** 2, (60, 100, 120))
+    body = np.broadcast_to(((y - 50) / 48) ** 2 + ((x - 60) / 58) ** 2 <= 1, r.shape)
+    cage = (r > 0.85) & (r <= 1) & (z > 5) & (z < 55) & body
+    clip, loose = np.zeros(r.shape, bool), np.zeros(r.shape, bool)
+    clip[28:32, 3:6, 56:64] = True
+    loose[28:32, 14:17, 56:64] = True
+    got = segment.without_skin_bits(cage | clip | loose, body, sp, 15.0)
+    assert np.array_equal(got, cage | loose)
+    wall = segment.deep_in_cage(cage | clip, (0, 60, 0, 120), sp, 25.0)[30]
+    assert (wall & ~segment.deep_in_cage(got & ~loose, (0, 60, 0, 120), sp, 25.0)[30]).any(), "the clip must matter"
+
+
 def test_a_hand_on_the_belly_takes_no_cartilage(verbose=False):
     """A whole made-up chest scanned with a hand resting on the upper belly: the cartilage in the wall
     behind the hand is found all the same."""
@@ -1432,6 +1710,14 @@ def test_a_hand_on_the_belly_takes_no_cartilage(verbose=False):
     assert found > 0.7
 
 
+def test_long_spine_without_joints_at_the_top_is_said():
+    """Vertebrae left joined above the highest joint found are pointed out, one last vertebra is not."""
+    joints = [{"z_mm": 30.0 * i} for i in range(1, 6)]
+    assert spine._check_spacing(joints) == [] == spine._check_spacing(joints, 150 + 40)
+    note, = spine._check_spacing(joints, 150 + 120)
+    assert note["what"] == "no_disc_seen" and note["from_mm"] == 150 and "top 120 mm" in note["text"]
+
+
 def test_warnings_and_series_choice():
     """Plain-words warnings for scans the rules don't suit, and which series opens first."""
     assert segment.scan_warnings(5.0, 150.0) == []
@@ -1443,6 +1729,17 @@ def test_warnings_and_series_choice():
     assert "MIP" in segment.scan_warnings(5.0, 150.0, "603 CHEST MIP")[0]
     assert segment.scan_warnings(5.0, 150.0, "MIPMAP") == []
     assert len(segment.scan_warnings(14.0, 400.0, "7 LUNG 1.0")) == 2     # named lung, and far too much cartilage
+    assert segment.scan_warnings(5.0, 150.0, slice_mm=2.5, touch_mm2_ml=60) == []
+    assert "3.3 mm apart" in segment.scan_warnings(5.0, 150.0, slice_mm=3.27)[0]
+    # a cartilage that only meets its rib at the end, and the same one with calcium in its skin
+    rod = np.zeros((20, 20, 80), bool)
+    rod[5:15, 5:15, 5:75] = True
+    rib = rod & (np.arange(80) < 15)
+    skin = rod & ~ndi.binary_erosion(rod, iterations=1)
+    plain, calcified = (segment.bone_touching_cartilage(b, rod & ~b, (1.0, 1.0, 1.0)) for b in (rib, rib | skin))
+    assert plain < 25 and calcified > 2 * segment.CALCIFIED_MM2_ML, (plain, calcified)
+    assert segment.scan_warnings(5.0, 150.0, touch_mm2_ml=plain) == []
+    assert "calcium" in segment.scan_warnings(5.0, 150.0, touch_mm2_ml=calcified)[0]
     rank = [scan_io.series_rank({"modality": "CT", "description": d}) for d in
             ("2 SOFT TISSUE 0.6", "Body 1.0 B31f", "CHEST 1.25 STND", "7 LUNG 1.0", "Lungs 1.0 B70f",
              "Bone 2mm", "Topogram")]
@@ -1939,6 +2236,78 @@ def test_smoothing_and_seed_revert():
         assert bool(cart[14, 12, 54]) == bool(seeds)
 
 
+@cache
+def _chest_wall_scores(slice_mm, muscle_hu):
+    """Share one search between tests, retaining only numbers and flags."""
+    hu, spacing, truth = faint.build(slice_mm, muscle_hu)
+    model = segment.segment(hu, spacing)
+    cart, bone = model["cartilage"], model["bone"]
+    found = {name: float(cart[mask].mean()) for name, mask in truth.items()}
+    attached = {}
+    for i, value in enumerate(faint.CART_HU):
+        name = f"faint {i}"
+        # Count only the continuous part of this band reaching its own rib.
+        # A path through another cartilage or the sternum doesn't count.
+        band = truth[name]
+        labels, _ = ndi.label(cart & band)
+        end = ndi.binary_dilation(bone & truth[name + " rib"])
+        touching = np.unique(labels[end & band & cart])
+        sizes = np.bincount(labels[band])
+        attached[value] = float(sizes[touching].max(initial=0) / band.sum())
+
+    # Even a diagonal strand around a break would join the two pieces.
+    labels, _ = ndi.label(cart, np.ones((3, 3, 3), bool))
+    joined = {}
+    for gap in ("muscle gap", "fat gap"):
+        left = labels[truth[gap + " medial"] & cart]
+        right = labels[truth[gap + " lateral"] & cart]
+        joined[gap] = bool(np.intersect1d(left, right).size)
+    found["floating rib bone"] = float(bone[truth["floating rib"]].mean())
+    # muscle between the ribs, a few mm from the nearest cartilage: no blurred edge reaches that far
+    bands = [m for k, m in truth.items() if (k.startswith("faint") and "rib" not in k)
+             or k in ("lower", "upper") or k.endswith(("medial", "lateral"))]
+    far = ndi.distance_transform_edt(~np.any(bands, axis=0), sampling=spacing) > 3.0
+    found["intercostal, away from cartilage"] = float(cart[truth["intercostal"] & far].mean())
+    return found, attached, joined
+
+
+def _chest_walls():
+    for slice_mm in (0.8, 1.25, 2.5):
+        for muscle in (40, 50, 60):
+            yield f"{slice_mm} mm, muscle {muscle} HU", muscle, _chest_wall_scores(slice_mm, muscle)
+
+
+def test_faint_bands_reach_their_ribs(verbose=False):
+    """A band at least 18 HU above muscle should be visible back to its rib end."""
+    missed = []
+    for case, muscle, (found, attached, _) in _chest_walls():
+        if verbose:
+            print(case, ", ".join(f"{v} HU {found[f'faint {i}']:.2%} ({attached[v]:.2%} attached)"
+                                  for i, v in enumerate(faint.CART_HU)))
+        for value, share in attached.items():
+            if value - muscle >= 18 and share < 0.70:
+                missed.append(f"{case}, cartilage {value} HU: {share:.1%} attached")
+    assert not missed, "\n".join(missed)
+
+
+def test_chest_wall_muscle_and_vessel_are_not_cartilage():
+    for case, _, (found, _, _) in _chest_walls():
+        assert min(found["lower"], found["upper"]) >= 0.70, case
+        assert found["floating rib bone"] >= 0.90, case
+        # Allow small boundary errors where muscle abuts a cartilage.
+        assert found["intercostal"] < 0.05, (case, found["intercostal"])
+        for name in ("intercostal, away from cartilage", "bright pec", "streak", "floating muscle", "vessel"):
+            assert found[name] < 0.01, (case, name, found[name])
+
+
+def test_faint_cartilage_breaks_stay_open():
+    for case, _, (found, _, joined) in _chest_walls():
+        for gap in ("fat gap", "muscle gap"):
+            # Check both pieces are present so a missing band can't pass.
+            assert min(found[gap + " medial"], found[gap + " lateral"]) >= 0.50, (case, gap)
+            assert not joined[gap], (case, gap)
+
+
 def test_faint_cartilage_rejection_is_local():
     """Growth into a 512 ml region at one rib must not cost another rib its faint tip."""
     hu = np.full((30, 180, 100), 30, np.float32)
@@ -2017,9 +2386,26 @@ if __name__ == "__main__":
     forgotten = [n for n in list(globals()) if n.startswith("test_") and n + "(" not in listed]
     assert not forgotten, f"never run: {forgotten}"
     test_only_the_rib_cage_shapes_its_outline()
+    test_a_clip_on_the_skin_is_not_the_rib_cage()
     test_a_hand_on_the_belly_takes_no_cartilage(verbose=True)
     test_smoothing_and_seed_revert()
     test_faint_cartilage_rejection_is_local()
+    test_enhanced_liver_against_cartilage(verbose=True)
+    test_cartilage_little_brighter_than_the_organ_behind_it()
+    test_a_cut_one_voxel_wide_in_faint_cartilage_stays_open()
+    test_slanted_and_partial_tears_in_faint_cartilage_stay_open()
+    test_a_free_kidney_is_no_bone()
+    test_real_bone_is_no_free_organ()
+    test_two_cartilages_that_touch_are_not_bowel()
+    test_a_wide_faint_gap_stays_open()
+    test_a_bone_at_the_edge_of_the_scan_is_no_organ()
+    test_a_short_piece_of_rib_still_holds_its_cartilage()
+    test_faint_strip_to_a_left_out_vessel_is_no_cartilage()
+    test_bowel_excluded_with_inward_rib_tip(verbose=True)
+    test_bowel_excluded_on_thick_slices(verbose=True)
+    test_chest_wall_muscle_and_vessel_are_not_cartilage()
+    test_faint_cartilage_breaks_stay_open()
+    test_faint_bands_reach_their_ribs(verbose=True)
     test_anterior_wall_guard()
     test_openings_in_a_wall_stay_open(verbose=True)
     test_passages_and_gaps_stay_open_as_found()
@@ -2063,6 +2449,7 @@ if __name__ == "__main__":
     test_joins_meet_flush(verbose=True)
     test_small_loose_pieces_keep_their_size(verbose=True)
     test_thin_loose_piece_is_not_left_blocky()
+    test_long_spine_without_joints_at_the_top_is_said()
     test_warnings_and_series_choice()
     test_shoulders_and_dye_left_out(verbose=True)
     test_thin_cartilage_and_hollow_rib_ends(verbose=True)

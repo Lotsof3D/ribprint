@@ -68,6 +68,7 @@ SHORT_MM = 10.0        # two joints closer than this are worth a look (thinnest 
                        #    neck, are about 12-15 mm from one disc to the next)
 LONG_SHARE = 1.7       # a stretch this many times longer than the usual vertebra nearby, with no
                        #    disc seen, is worth a look too
+TOP_SHARE = 2.5        # the same above the highest joint, where the last vertebra can be a tall one
 
 
 def _body_outline(bone, discs, line, spacing):
@@ -315,7 +316,7 @@ def find_joints(hu, bone, discs, spacing, log=None, layers=None, lines=None):
     thin[box] = t3
     marrow = np.zeros_like(bone)
     marrow[box] = not_disc
-    notes = _check_spacing(out)
+    notes = _check_spacing(out, (int(np.flatnonzero(known)[-1]) + 1) * sz)
     log(f"Found {len(out)} joints between vertebrae ({sum(j['seen'] == 'line' for j in out)} with discs too thin "
         f"to show as a gap: drawn from their dark line)")
     if not_disc.any():
@@ -416,10 +417,11 @@ def _pad(yy, xx, coef, body, spacing):
     return out & body
 
 
-def _check_spacing(joints):
+def _check_spacing(joints, top_mm=None):
     """Places worth a look: two joints unusually close together, or a long stretch
     of spine with no disc seen (a disc too thin for the scan to show, or vertebrae
-    that are joined). Judged against the vertebrae nearby, so it suits any spine."""
+    that are joined). Judged against the vertebrae nearby, so it suits any spine.
+    top_mm: how high the spine goes on in the scan. (Below the lowest joint is the sacrum, one block in anyone.)"""
     notes = []
     if len(joints) < 2:
         return notes
@@ -440,4 +442,10 @@ def _check_spacing(joints):
                                   "(longer than the vertebrae nearby). A disc there may be too thin for this scan "
                                   "to show, or two vertebrae may be joined; the model shows them joined, as the "
                                   "scan does. Check the slices there"})
+    near = gaps[-4:][gaps[-4:] >= SHORT_MM]
+    if top_mm is not None and len(near) >= 2 and top_mm - zs[-1] > TOP_SHARE * float(np.median(near)):
+        notes.append({"what": "no_disc_seen", "from_mm": round(float(zs[-1]), 1), "to_mm": round(float(top_mm), 1),
+                      "text": f"No disc seen in the top {top_mm - zs[-1]:.0f} mm of the spine, from {zs[-1]:.0f} mm above "
+                              "the bottom of the scan. The discs there may be too thin for this scan to show, so the "
+                              "model shows those vertebrae joined. Check the slices there"})
     return notes

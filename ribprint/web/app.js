@@ -630,6 +630,7 @@ function showSearchAdvice() {
   // bone joins turned down with their slider are open gaps in the model
   const off = (info.fix_sliders && info.fix_sliders.bone_joins_open) || 0;
   $("#searchFacts").textContent = `${grain} · ${status} · ${x.loose_cartilage_count} loose pieces` +
+    (search.followed_faint_ml ? ` · ${search.followed_faint_ml} ml of faint cartilage followed from the ribs` : "") +
     ` · ${open} short cartilage gap(s) left open · ` + (asFound() && joins ? "in the model with the fixes, " : "") +
     `${joins - off} bone gap(s) joined` + (off ? ` and ${off} left open with the slider in step 4` : "");
   let tip;

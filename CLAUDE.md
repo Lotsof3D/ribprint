@@ -66,14 +66,25 @@ syndrome, looking at a model of their own body.
 - **Faint rib walls (`ribtrace.py`):** adds no bone. It tells which part of what the fixes
   filled the scan backs up, by averaging the profile over a patch of wall and comparing it
   with places in the same scan where there is no bone.
-- **Contrast dye (`contrast_blood`, `dye_filled_parts`):** when in doubt, keep the bone. Bone
+- **Faint cartilage (`bands.py`):** follows a band from the end of a rib, one cross-section at a time, where
+  cartilage is hardly brighter than muscle. It must never close a tear: `torn` (one layer of voxels of the
+  unfiltered scan) and `tears` (a dark sheet at any angle, or part way) compare a place with the band to both its
+  sides (`DIP_SHARE`), against grain measured in the scan's own muscle (`patch_grain`: CT grain isn't independent from voxel to
+  voxel). Judge a change to these over many noise patterns, never one: a single pattern has pointed the wrong
+  way. A tear as bright as muscle and one or two voxels wide can still be painted over, and the README says so.
+- **Not only one person's scan:** the rules were once tuned on too few people. Grade changes on many labelled
+  public scans (right, wrong and lost cartilage for each), and look at every loss in pictures before accepting it.
+- **Calcium in cartilage** can't be told from bone by any safe rule tried so far (the best one cut real ribs), so
+  the app warns (`CALCIFIED_MM2_ML`) and doesn't guess.
+- **Contrast dye (`contrast_blood`, `dye_filled_parts`, `loose_organs`):** when in doubt, keep the bone. Bone
   with a hard shell beside bright blood was once taken out with it: whole ribs and vertebrae
   gone without a word. `test_strong_dye_leaves_the_spine_and_ribs` holds that, and the dye
   warning says that a missing bone can be the app's mistake. Solid, even bone (an ivory vertebra, a
   swollen rib) looks just like dye: a part in line with the skeleton is bone (`_in_line`,
   `test_solid_bone_is_no_dye`). Taking dye-lifted organ out of
-  the cartilage was tried too and cut real cartilage at rib ends, so organ stays and is warned
-  about. Organs taken out of the bone still count for the outline in `deep_in_cage`, and a hand
+  the cartilage (`organ_tissue`) can cut real cartilage at rib ends: what goes on from the end of a rib is given
+  back (`from_ribs`, `at_ribs`), and the dye warning says that cartilage there can be missing. A free organ
+  (`loose_organs`) only goes when the scan shows dye elsewhere too. Organs taken out of the bone still count for the outline in `deep_in_cage`, and a hand
   or arm resting on the body doesn't (`cage_bone`): get either wrong and real cartilage is missed.
 - **Changing segmentation defaults:** synthetic phantoms aren't enough. Compare full,
   uncropped runs on real scans locally (never committed) before changing thresholds.
