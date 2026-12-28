@@ -3,7 +3,8 @@
 # ribprint
 
 Free, open-source tool that turns a chest or abdomen CT scan into 3D-printable
-models of the rib cage, made for the slipping rib community.
+models of the rib cage, made for the slipping rib community. It reads the scan by
+fixed rules (no AI), and works best with sharp scans: slices of 1.25 mm or thinner.
 
 **Status: test builds for Windows, Mac and Linux.** Tested on fake scans and on
 real CTs of five kinds so far (see [What it has been tested on](#what-it-has-been-tested-on)),
@@ -359,6 +360,12 @@ above). There is nothing to install first. Then:
    cartilage gap it also gives the typical brightness in the middle of the gap
    (`median_hu`) and the width of any dark stretch in it (`dark_span_mm`), which makes a
    real separation more likely.
+   **Dark spots in the cartilage**: both models leave out cartilage at dark spots that look like gaps. Some may be
+   sound cartilage: noise can look the same. Dark spots the scan doesn't settle are left as found, such as
+   where two cartilages touch side by side. The message after a search counts both, in the height you keep. Other gaps may still be
+   hidden, even outside the marked spots. With **show automatic fixes** checked, the slices show the first in white
+   and the second in black, and `report.json` lists both with place and size (`cartilage_cuts`,
+   `cartilage_dark_not_cut`).
    **Delete a bone in 3D**: press **Click to delete** above the 3D view, point at a
    bone (it turns red), and click. Only that bone goes: ribprint splits the model into
    each vertebra, each rib, the breastbone and any other loose bones (the skeleton is
@@ -389,7 +396,8 @@ above). There is nothing to install first. Then:
    depth × height in mm). Open **Check it fits my printer** and type your printer's
    build space: it says whether the model fits as it stands, and if it doesn't,
    **Shrink every part together to …%** sets the print size so it does, keeping the
-   parts lined up. Your printer's size is remembered.
+   parts lined up. Check **Shrink the print to fit by itself** and it is set each time the
+   3D preview is updated, never above life size. Your printer's size and that choice are remembered.
 
 **Dark mode**: the app starts light or dark to match your computer. Press **Dark mode**
 (or **Light mode**) at the top right to switch; it remembers your pick next time. The
@@ -465,10 +473,12 @@ used anywhere.
 | A 1 mm chest CT with a sharpened "lung" filter and no dye | Grainy: false cartilage in the side and belly wall muscle. The app warns; clean up with *Remove loose cartilage specks*, *Click to delete* or *Erase*. |
 | A 4 mm MIP chest CT with dye in the blood | The dye-filled heart is left out and the spine kept, but some belly organs come out as bone. The app warns about MIP series. |
 | A CT angiogram (dye in the blood, checking for a clot), with a side-view copy | The heart, the lung artery and the aorta (about 750 ml of dye-filled blood) are left out; ribs, cartilage and spine kept. |
-| 27 public research scans (1.5 mm) with rib cartilage already marked in them | Compared with those marks, the model finds 64% of the cartilage on average (59% before), with 30 ml of false cartilage (97 ml before). It varies a lot from scan to scan: 38% to 88% found. Dye in the bowel or in small blood vessels can still show as bone. |
+| 27 public research scans (1.5 mm) with rib cartilage already marked in them | Compared with those marks, the model finds 64% of the cartilage on average (59% before), with 30 ml of false cartilage (97 ml before). It varies a lot from scan to scan: 38% to 88% found (measured before the check for dark spots was added). Dye in the bowel or in small blood vessels can still show as bone. |
 
 The best scan to use is a plain chest or chest-and-belly CT in the soft-tissue
-("standard" or "body") series, with slices 2 mm thick or thinner.
+("standard" or "body") series, with slices of 1.25 mm or thinner. Slices of 2 mm work
+too. The thicker the slices, the rougher the model: thin cartilage and small gaps get
+missed or joined. A sharp scan doesn't make sure the model is right.
 
 The NVIDIA graphics card option was compared with the processor on all of these scans
 and on the fake ones: the same model, voxel for voxel. That comparison ran the card's
@@ -629,7 +639,9 @@ themselves, and each part is given back the small volume the smoothing took.
   automatic fix joins one. But the search can take what lies in a gap for cartilage when
   it is about as bright, which hides the gap. Faint, thin cartilage can also be missed, which can make a healthy rib
   tip look detached. Gaps are not marked in 3D: the app says how many it found after a
-  search, and `report.json` lists where each one is. The model with the automatic fixes
+  search, and `report.json` lists where each one is. The program leaves out
+  cartilage at dark spots that look like gaps, and some may be sound cartilage: each is counted, listed and shown on the slices. Other
+  gaps may still be hidden, even outside the marked spots. The model with the automatic fixes
   joins short gaps in bone, which can hide a real one: they are green on the slices with
   **show automatic fixes** checked. The model as found leaves them open.
   Compare the model with the slices.

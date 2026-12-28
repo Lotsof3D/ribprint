@@ -53,7 +53,8 @@ SETTINGS_ALLOWED = {"processing": {"auto", "gpu", "cpu"},
                     "theme": {"auto", "light", "dark"},
                     "update_check": {"on", "off"},       # look for a newer version at start-up
                     "skip_version": update_check.parse_version,   # "don't remind me about 0.3.21"
-                    "printer_bed": _bed_size}            # for the "fits my printer" check
+                    "printer_bed": _bed_size,            # for the "fits my printer" check
+                    "fit_auto": {"on", "off"}}           # shrink the print to that size by itself
 
 
 def _ok_setting(k, v) -> bool:
@@ -104,18 +105,17 @@ class App:
         with session.lock:
             if session.job["busy"]:
                 raise Busy("Wait for the current step to finish")
-            old = (self.preview_parts, session.preview_info, session._screen, session._kept_previews)
+            old = (self.preview_parts, session.preview_info, session._kept_previews)
             version = session.model_version
 
             def put_back():
-                self.preview_parts, session.preview_info, session._screen, session._kept_previews = old
+                self.preview_parts, session.preview_info, session._kept_previews = old
                 if session.model_version != version:
                     session._drop_size()      # edited meanwhile: shown as out of date, as after any edit
             start_job()
             session.when_stopped(put_back)
             self.preview_parts = None
             session.preview_info = {}
-            session._screen = None
             if not rebuilding:
                 session._kept_previews = {}
 
@@ -125,10 +125,10 @@ class App:
         network never holds up a scan. A version the user chose to skip isn't shown."""
         prefs = load_settings()
         if prefs.get("update_check") == "off":
-            return {"newer": False, "off": True}
+            return {"newer": False}
         with self._update_lock:
             if self._update is None:
-                self._update = update_check.check(True)
+                self._update = update_check.check()
                 tlog.logger.info("Newer-version check: " + (f"version {self._update.get('version')} is out"
                                  if self._update.get("newer") else "nothing newer, or no answer"))
             res = dict(self._update)
@@ -250,8 +250,8 @@ def make_handler(app: App):
         def _json(self, obj, code=200):
             self._send(code, json.dumps(obj, default=float).encode())
 
-        def _authed(self, q):
-            return secrets.compare_digest(self.headers.get("X-Ribprint-Key", "") or q.get("k", [""])[0], app.token)
+        def _authed(self):
+            return secrets.compare_digest(self.headers.get("X-Ribprint-Key", ""), app.token)
 
         def do_GET(self):
             u = urlparse(self.path)
@@ -266,7 +266,7 @@ def make_handler(app: App):
                 return self._send(404, b"not found", "text/plain")
             if not u.path.startswith("/api/"):
                 return self._send(404, b"not found", "text/plain")
-            if not self._authed(q):
+            if not self._authed():
                 return self._json({"error": "bad key"}, 403)
             try:
                 if u.path == "/api/settings":
@@ -281,6 +281,8 @@ def make_handler(app: App):
                     return self._json(S.status())
                 if u.path == "/api/info":
                     return self._json(S.info())
+                if u.path == "/api/dark_spots":      # what of it changes with the height and hand edits
+                    return self._json(S.dark_spots())
                 if u.path == "/api/slice":
                     body = S.slice_bytes(q["axis"][0], int(q["i"][0]), q.get("window", ["soft"])[0],
                                          fixes=q.get("fixes", ["0"])[0] == "1",
@@ -308,8 +310,7 @@ def make_handler(app: App):
 
         def do_POST(self):
             u = urlparse(self.path)
-            q = parse_qs(u.query)
-            if not self._authed(q):
+            if not self._authed():
                 return self._json({"error": "bad key"}, 403)
             n = int(self.headers.get("Content-Length", "0") or 0)
             try:
@@ -352,7 +353,6 @@ def make_handler(app: App):
                             app.preview_parts = r["parts"]
                             if app.preview_parts is None:
                                 S.preview_info = {}
-                                S._screen = None
                     return self._json({"changed": r["changed"], "model": S.model, "kept": r["parts"] is not None})
                 if p == "/api/fix_keep":
                     # how many pieces of each kind of automatic fix to keep; {} = all, as set automatically.

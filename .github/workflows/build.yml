@@ -9,8 +9,6 @@
 #     newest release (not a pre-release).
 #   - "Run workflow" on another branch keeps the three files as run artifacts for
 #     three days, to try a change on a real computer before it reaches main.
-# While the repository is private, builds use the free monthly GitHub Actions
-# minutes (a Mac minute counts as 10), so bundle changes into fewer pushes.
 name: Build downloads
 
 on:

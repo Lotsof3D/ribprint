@@ -51,7 +51,7 @@ function newPage(code) {
     status: () => ({ ...srv.job, compute: {}, progress: [null, ""], elapsed: 1, can_stop: srv.job.busy, has_scan: !!srv.folder, has_labels: !!srv.labels }),
     info: () => srv.folder ? { open: true, shape: [40, 30, 30], spacing: [1, 1, 1], modality: "CT", z_range: [...srv.range], settings: { auto_cart_noise: true },
       model: srv.pick, scan_warnings: [], phi_fields: 0, export_current: srv.exported === srv.version, fix_sliders: srv.labels ? answer.sliders() : null,
-      extra: srv.labels ? { cartilage_search: {}, loose_cartilage_count: 0, bone_joins: [{}, {}], cartilage_gaps_open: [{}], metal: { skin_pieces: 1 } } : {} } : { open: false },
+      extra: srv.labels ? { cartilage_search: {}, loose_cartilage_count: 0, bone_joins: [{}, {}], cartilage_gaps_open: [{}], metal: { skin_pieces: 1 }, ...srv.dark } : {} } : { open: false },
     sliders: () => ({ auto: srv.kept === 2 && srv.sealed === 3, bone_joins_open: 2 - srv.kept,
       kinds: { sealed: { words: "sealed rib ends", total: 3, kept: srv.sealed, length_mm: [2, 3, 4], ml: [.1, .1, .1] },
         bridged: { words: "bone joined across gaps", total: 2, kept: srv.kept, length_mm: [4, 6], ml: [.1, .2] } } }),
@@ -59,6 +59,8 @@ function newPage(code) {
     range(b) { srv.range = [b.lo, b.hi]; srv.version++; return { z_range: srv.range }; },
     fix_keep(b) { srv.kept = b.keep.bridged ?? 2; srv.sealed = b.keep.sealed ?? 3; srv.version++; return { fix_sliders: answer.sliders(), model: srv.pick }; },
     model(b) { const changed = b.model !== srv.pick; srv.pick = b.model; if (changed) srv.model = null; return { changed, model: srv.pick, kept: false }; },
+    dark_spots: () => ({ cartilage_cuts: [], cartilage_dark_not_cut: [], ...srv.dark }),
+    undo: () => ({ undone: true, piece: 0, gen: 1 }),
     pick_folder: () => ({ available: true, folder: "C:/out" }),
     list_series: b => ({ series: (SERIES[b.folder] || []).map(uid => ({ uid, slices: 40, modality: "CT", description: uid })) }),
     stop() {
@@ -77,7 +79,7 @@ function newPage(code) {
   const fetch = async (url, opt) => {
     const path = url.replace("/api/", "").split("?")[0], body = opt.body ? JSON.parse(opt.body) : null;
     srv.asked.push((body ? "do " : "get ") + path);
-    const no = body && srv.refuse[path];
+    const no = (body && srv.refuse[path]) || (srv.fail === path && "no answer");
     const out = no ? { error: no, busy: true } : path === "slice" ? null : TASK[path] && body ? begin(path, body) : path === "preview" ? answer.shown() : answer[path] ? answer[path](body) : {};
     await sleep(srv.delay[path] || 1);            // the answer is from when it was asked for
     return { ok: !no, status: no ? 409 : 200, headers: { get: () => path === "slice" ? "x" : "json" }, json: async () => JSON.parse(JSON.stringify(out)),
@@ -295,6 +297,56 @@ const tests = {
     for (const [kept, words] of [[1, /1 bone gap\(s\) joined and 1 left open with the slider in step 4$/], [0, /0 bone gap\(s\) joined and 2 left open/], [2, /2 bone gap\(s\) joined$/]]) {
       p.slider(kept); await p.step("preview"); await p.idle(); assert.match(facts(), words); p.agrees(true);
     }
+  },
+  async "J: every place where cartilage was cut is said after a search"(p) {
+    const said = async dark => { p.srv.dark = dark; p.click("#btnFind"); await p.step("find"); await p.until(() => p.srv.job.busy || !p.js("st.busy")); const t = p.js("st.summary"); if (p.srv.job.busy) await p.step("preview"); await p.idle(); return t; };
+    const none = await said({});
+    assert.doesNotMatch(none, /left out|in white|in black/); assert.match(none, /Gaps in the cartilage may still be hidden, even though no dark spot is marked/);
+    const both = await said({ cartilage_cuts: [{}, {}], cartilage_dark_not_cut: [{}] });
+    assert.match(both, /The program left out cartilage at 2 dark spot\(s\)\. Some may be sound cartilage\./);
+    assert.match(both, /1 dark spot\(s\) in the cartilage were left as found, because the scan doesn't settle them.*Other gaps may still be hidden, even outside the marked spots/);
+    assert.match(both, /what was left out in white and the spots left as found in black/);
+    assert.match(p.$("#searchFacts").textContent, /cartilage left out at 2 dark spot\(s\), 1 more left as found/);
+    // another height, or a hand edit, changes what is counted: the page asks again, and an older answer never wins
+    const spots = n => ({ cartilage_cuts: Array(n).fill({}), cartilage_dark_not_cut: [] }), count = () => p.srv.asked.filter(a => a === "get dark_spots").length;
+    const facts = () => p.$("#searchFacts").textContent.match(/left out at (\d+) dark/)[1], log = () => p.$("#log").textContent;
+    const change = async (n, how) => { const before = count(); p.srv.dark = spots(n); how(); await p.until(() => count() > before, "asked again"); };
+    p.srv.asked.length = 0;
+    await change(1, () => p.height(20)); await p.until(() => facts() === "1", "1 counted");
+    p.srv.delay.dark_spots = 400; await change(5, () => p.height(10));      // the answer with 5 is still on its way...
+    p.srv.delay.dark_spots = 1; await change(0, () => p.height(5));         // ...when the one with 0 comes
+    await p.until(() => facts() === "0", "0 counted"); await sleep(500); assert.equal(facts(), "0", "an older answer won");
+    await change(3, () => p.click("#btnUndo")); await p.until(() => facts() === "3", "3 counted");
+    // what the search said is brought up to date too: on screen, and when the 3D model is built or stopped
+    for (const end of ["finish", "stop"]) {
+      p.srv.dark = spots(2); p.click("#btnFind"); await p.step("find"); await p.until(() => p.srv.job.busy && p.srv.now.path === "preview", "preview starts");
+      assert.match(log(), /left out cartilage at 2 dark/);
+      p.srv.delay.dark_spots = 200; await change(1, () => p.height(end === "stop" ? 12 : 8));
+      if (end === "stop") await p.stop(); else p.srv.finish();
+      await p.idle(); p.srv.delay.dark_spots = 1;
+      assert.match(log(), /left out cartilage at 1 dark/); assert.doesNotMatch(log(), /at 2 dark/);
+      await change(4, () => p.height(15)); await p.until(() => /at 4 dark/.test(log()), "the words on screen");
+    }
+    // no answer: no number at all, also after the 3D model is built, until the app answers again
+    p.srv.dark = spots(2); p.click("#btnFind"); await p.step("find"); await p.until(() => p.srv.job.busy && p.srv.now.path === "preview", "preview starts");
+    p.srv.fail = "dark_spots"; await change(1, () => p.height(9)); await p.until(() => /number of dark spots in the cartilage unknown/.test(p.$("#searchFacts").textContent), "said as unknown");
+    p.srv.finish(); await p.idle();
+    assert.match(log(), /couldn't be brought up to date/); assert.doesNotMatch(log() + p.$("#searchFacts").textContent, /at \d dark/);
+    p.srv.fail = ""; await change(1, () => p.height(11)); await p.until(() => /at 1 dark/.test(p.$("#searchFacts").textContent) && /at 1 dark/.test(log()), "counted again");
+    assert.doesNotMatch(await said({ cartilage_dark_not_cut: [{}] }), /left out cartilage|in white/);
+  },
+  async "K: the print is shrunk to fit the printer by itself, only when chosen and never above life size"(p) {
+    const scale = () => +p.$("#s_scale").value, says = () => p.$("#modelSize").textContent;       // the model is 10 mm each way
+    const bed = v => { for (const a of ["#bedX", "#bedY", "#bedZ"]) { p.$(a).valueAsNumber = v; p.$(a).fire("input"); } };
+    const auto = on => { p.$("#fitAuto").checked = on; p.$("#fitAuto").fire("change"); };
+    p.$("#s_scale").min = 25; p.$("#s_scale").value = 100; bed(6);
+    assert.equal(scale(), 100, "not chosen"); assert.equal(p.$("#btnFit").hidden, false); assert.doesNotMatch(says(), /Shrunk/);
+    auto(true); assert.equal(scale(), 60); assert.equal(+p.$("#v_scale").textContent, 60); assert.match(says(), /6 × 6 × 6 mm.*Shrunk to 60% of life size to fit your printer/);
+    bed(8); assert.equal(scale(), 80); bed(50); assert.equal(scale(), 100, "never above life size"); assert.doesNotMatch(says(), /Shrunk/);
+    bed(1); assert.equal(scale(), 100, "smaller than the slider goes"); assert.match(says(), /Too big for your printer/);
+    bed(6); p.height(7); assert.match(says(), /has changed.*Update 3D preview/); p.$("#s_scale").value = 90;      // no size known: nothing is set
+    p.click("#btnPreview"); await p.step("preview"); await p.idle(); assert.equal(scale(), 60, "set again with the new 3D model");
+    p.$("#s_scale").value = 75; p.$("#s_scale").fire("input"); assert.equal(p.$("#fitAuto").checked, false); bed(5); assert.equal(scale(), 75, "a size set by hand stays");
   },
 };
 (async () => {

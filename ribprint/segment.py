@@ -8,14 +8,554 @@ Expect to touch up cartilage by hand on real scans; every threshold is a setting
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
+from functools import cache, lru_cache
 
+import os
 import re
+from threading import Lock
 
 import numpy as np
+from scipy import ndimage as _plain   # only for the helpers of _share_out, which looks for Stop itself
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
-from . import accelerate, ribtrace
-from .stopping import check, ndi      # ndi: scipy.ndimage, noticing Stop between calls
+from . import accelerate
+from .stopping import check, ndi as _ndi      # scipy.ndimage, noticing Stop between calls (ndi: see _Quick)
+
+# --- the same answers, sooner -------------------------------------------------------------
+# scipy.ndimage works on one core, over the whole scan at a time. What follows gives exactly
+# its numbers (tests/test_phantom.py compares them), shared out over a few cores in blocks of
+# slices. Anything out of the ordinary is handed on to scipy unchanged.
+QUICK_VOXELS = 1_000_000      # smaller volumes than this aren't shared out (starting helpers takes time too)...
+QUICK_SPREAD = 8_000_000      # ...for _spread_out, which is done sooner than most, not even these...
+QUICK_LEAST = 20_000          # ...and the smallest go straight to scipy
+QUICK_CORES = 8               # at most this many at once: the computer's memory can't feed more
+
+
+def _cores() -> int:
+    """How many blocks to work on at once: one core is left for the rest of the computer."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:                      # Windows and macOS
+        n = os.cpu_count() or 1
+    return max(1, min(n - 1, QUICK_CORES))
+
+
+_helping = ContextVar("ribprint_helping", default=False)      # inside one of _share_out's helpers
+
+
+def _share_out(work, n: int, least: int = 4, most: int = QUICK_CORES) -> None:
+    """work(a, b) for blocks that together cover range(n), a few (`most`) at once. Stop is looked for before every
+    block. This only returns, or raises, once every helper has ended: none outlives a stopped step."""
+    check()
+    cores = 1 if _helping.get() else min(_cores(), most, max(1, n // least))
+    size = max(least, -(-n // (4 * cores)))
+    blocks = [(a, min(a + size, n)) for a in range(0, n, size)]
+
+    if cores == 1 or len(blocks) == 1:
+        for block in blocks:
+            check()
+            work(*block)
+        check()
+        return
+
+    def one(block):
+        _helping.set(True)
+        check()
+        work(*block)
+    with ThreadPoolExecutor(cores) as pool:     # (each helper gets this step's own stop flag: see stopping.watch)
+        jobs = [pool.submit(copy_context().run, one, block) for block in blocks]
+        try:
+            for job in jobs:
+                job.result()
+        except BaseException:
+            for job in jobs:
+                job.cancel()
+            raise
+    check()
+
+
+@lru_cache(maxsize=64)
+def _rows_of(shape: tuple, raw: bytes) -> tuple | None:
+    """A structuring element as rows: [z][y] is how far the row that many slices and rows from the middle
+    reaches to each side, -1 for no row. None unless it looks the same from every side, without gaps."""
+    s = np.frombuffer(raw, bool).reshape(shape)
+    if s.ndim != 3 or not all(k % 2 for k in shape) or not s[tuple(k // 2 for k in shape)]:
+        return None
+    if not (np.array_equal(s, s[::-1]) and np.array_equal(s, s[:, ::-1]) and np.array_equal(s, s[:, :, ::-1])):
+        return None
+    cz, cy, cx = (k // 2 for k in shape)
+    right = s[cz:, cy:, cx:]                    # (one eighth of it is all of it)
+    if any(np.diff(right.astype(np.int8), axis=a).max(initial=0) > 0 for a in range(3)) or cx > 250:
+        return None                             # (a gap along one of the directions, or wider than _spread_out counts)
+    return tuple(tuple(int(v) for v in row) for row in right[right.any((1, 2))].sum(2) - 1)
+
+
+def _spread_out(mask: np.ndarray, rows: tuple, outside: bool) -> np.ndarray:
+    """binary_dilation of `mask` (or, with `outside`, of what is not in `mask`) by the rows of _rows_of.
+    A voxel is reached if, in some row near it, `mask` comes as close as that row of the element reaches."""
+    n, _, nx = mask.shape
+    out = np.zeros(mask.shape, bool)
+    up, most = len(rows) - 1, min(max(map(max, rows)), nx - 1)
+    down = [[(z, min(row[y], most)) for z, row in enumerate(rows) if row[y] >= 0] for y in range(len(rows[0]))]
+
+    def work(a, b):
+        for lo in range(max(a - up, 0), min(b + up, n), 4):         # (few slices at a time: they stay in the cache)
+            hi = min(lo + 4, b + up, n)
+            part = ~mask[lo:hi] if outside else mask[lo:hi]
+            if not part.any():
+                continue
+            # how far `mask` is within each row, most + 1 for farther than any row reaches
+            away, near = (~part).view(np.uint8), part.copy()
+            for w in range(1, most + 1):
+                near[:, :, w:] |= part[:, :, :-w]
+                near[:, :, :-w] |= part[:, :, w:]
+                away += ~near
+            flat: dict = {}
+            for y, reach in enumerate(down):
+                if y >= away.shape[1] or not reach:
+                    break
+                if y:
+                    beside = np.full(away.shape, 255, np.uint8)
+                    beside[:, y:] = away[:, :-y]
+                    np.minimum(beside[:, :-y], away[:, y:], out=beside[:, :-y])
+                else:
+                    beside = away
+                for z, w in reach:
+                    if lo - z < b and hi + z > a:
+                        if z in flat:
+                            flat[z] |= beside <= w
+                        else:
+                            flat[z] = beside <= w
+            for z, reached in flat.items():
+                for way in ((0,) if z == 0 else (z, -z)):
+                    k0, k1 = max(lo + way, a), min(hi + way, b)
+                    if k0 < k1:
+                        out[k0:k1] |= reached[k0 - way - lo:k1 - way - lo]
+    _share_out(work, n, max(4, 2 * up), 2 if mask.size >= QUICK_SPREAD else 1)      # (more than two only wait for each other)
+    return out
+
+
+class _Quick:
+    """scipy.ndimage as stopping.ndi gives it, with the calls the search leans on shared out over the cores."""
+
+    def __getattr__(self, name):
+        return getattr(_ndi, name)
+
+    @staticmethod
+    def _rows(mask, structure, more):
+        if more or not isinstance(mask, np.ndarray) or mask.dtype != bool or mask.ndim != 3 or mask.size < QUICK_LEAST:
+            return None
+        s = _ndi.generate_binary_structure(3, 1) if structure is None else np.asarray(structure, bool)
+        return _rows_of(s.shape, s.tobytes())
+
+    def binary_dilation(self, input, structure=None, iterations=1, **more):
+        found = self._rows(input, structure, more) if iterations >= 1 else None
+        if found is None:
+            return _ndi.binary_dilation(input, structure, iterations, **more)
+        for _ in range(iterations):
+            input = _spread_out(input, found, False)
+        return input
+
+    def binary_erosion(self, input, structure=None, iterations=1, **more):
+        found = self._rows(input, structure, more) if iterations >= 1 else None
+        if found is None:
+            return _ndi.binary_erosion(input, structure, iterations, **more)
+        for _ in range(iterations):
+            input = _spread_out(input, found, True)
+            np.logical_not(input, out=input)
+            for a, k in enumerate((len(found) - 1, max(y for r in found for y, w in enumerate(r) if w >= 0), max(map(max, found)))):
+                if k:                           # beyond the scan counts as empty
+                    edge = np.moveaxis(input, a, 0)
+                    edge[:k] = False
+                    edge[-k:] = False
+        return input
+
+    def binary_opening(self, input, structure=None, iterations=1, **more):
+        if self._rows(input, structure, more) is None:
+            return _ndi.binary_opening(input, structure, iterations, **more)
+        return self.binary_dilation(self.binary_erosion(input, structure, iterations), structure, iterations)
+
+    def binary_closing(self, input, structure=None, iterations=1, **more):
+        if self._rows(input, structure, more) is None:
+            return _ndi.binary_closing(input, structure, iterations, **more)
+        return self.binary_erosion(self.binary_dilation(input, structure, iterations), structure, iterations)
+
+    def _lines(self, name, input, sizes, **more):
+        """A filter made of one pass along each axis: every line of voxels is worked out by itself."""
+        out = np.empty(input.shape, input.dtype)
+        src, done = input, False
+        for axis, size in enumerate(sizes):
+            if size is None:
+                continue
+            done = True
+            across = 1 if axis == 0 else 0
+            pick = (lambda a, b: np.s_[:, a:b]) if across else (lambda a, b: np.s_[a:b])
+
+            def work(a, b, src=src, axis=axis, size=size, pick=pick):
+                getattr(_plain, name)(src[pick(a, b)], size, axis=axis, output=out[pick(a, b)], **more)
+            _share_out(work, input.shape[across])
+            src = out
+        if not done:
+            out[...] = input
+        return out
+
+    def binary_fill_holes(self, input, structure=None, **more):
+        """What is empty and doesn't hang together with the outside is a hole."""
+        if more or not isinstance(input, np.ndarray) or input.dtype != bool or input.ndim not in (2, 3) or not input.size:
+            return _ndi.binary_fill_holes(input, structure, **more)
+        if structure is not None and (np.shape(structure) != (3,) * input.ndim or not np.all(structure)):
+            return _ndi.binary_fill_holes(input, structure)
+        lab, n = self.label(~input, structure)
+        filled = np.ones(n + 1, bool)
+        for a in range(input.ndim):
+            for end in (0, -1):
+                filled[np.take(lab, end, a)] = False
+        filled[0] = True
+        return filled[lab]
+
+    def label(self, input, structure=None, **more):
+        """Blocks of slices numbered by themselves, then the pieces that go on from one to the next given one
+        number. scipy numbers pieces in the order in which their first voxels come, and so does this."""
+        s = _ndi.generate_binary_structure(3, 1) if structure is None else np.asarray(structure, bool)
+        n = len(input)
+        cores = _cores() if not _helping.get() else 1
+        if (more or not isinstance(input, np.ndarray) or input.dtype != bool or input.ndim != 3 or cores < 2 or n < 16
+                or input.size < QUICK_VOXELS or s.shape != (3, 3, 3) or not np.array_equal(s, s[::-1, ::-1, ::-1])):
+            return _ndi.label(input, structure, **more)
+        lab = np.empty(input.shape, np.int32)
+        size = max(8, -(-n // cores))
+        cuts = list(range(0, n, size))
+        many = [0] * len(cuts)
+
+        def number(a, b):
+            for i in range(a, b):
+                part = np.s_[cuts[i]:cuts[i] + size]
+                many[i] = _plain.label(input[part], s, output=lab[part])
+        _share_out(number, len(cuts), 1)
+        first = np.concatenate([[0], np.cumsum(many)])      # (piece k of block i is number first[i] + k)
+        total = int(first[-1])
+        if not total:
+            return lab, 0
+        pairs = []
+        for i, z in enumerate(cuts[1:]):
+            below, above = lab[z - 1], lab[z]
+            for y, x in np.argwhere(s[2]) - 1:
+                a = below[max(-y, 0):min(-y, 0) or None, max(-x, 0):min(-x, 0) or None]
+                b = above[max(y, 0):min(y, 0) or None, max(x, 0):min(x, 0) or None]
+                hit = (a > 0) & (b > 0)
+                a, b = a[hit], b[hit]
+                new = np.ones(len(a), bool)                 # (not the same two over and over)
+                new[1:] = (a[1:] != a[:-1]) | (b[1:] != b[:-1])
+                pairs.append(np.stack([a[new] + first[i], b[new] + first[i + 1]]))
+        a, b = np.concatenate(pairs, axis=1) if pairs else np.zeros((2, 0), int)
+        count, group = connected_components(coo_matrix((np.ones(len(a), bool), (a, b)), (total + 1, total + 1)), directed=False)
+        lowest = np.full(count, total + 1)
+        np.minimum.at(lowest, group, np.arange(total + 1))
+        rank = np.empty(count, np.int32)
+        rank[np.argsort(lowest)] = np.arange(count)         # (number 0 is by itself and stays 0)
+        new = rank[group]
+
+        def renumber(a, b):
+            for i in range(a, b):
+                part = lab[cuts[i]:cuts[i] + size]
+                names = np.concatenate([[0], new[first[i] + 1:first[i + 1] + 1]]).astype(np.int32)
+                for z in range(len(part)):
+                    part[z] = names[part[z]]
+        _share_out(renumber, len(cuts), 1)
+        return lab, count - 1
+
+    def gaussian_filter(self, input, sigma, **more):
+        if more or not isinstance(input, np.ndarray) or input.dtype != np.float32 or input.ndim != 3 or input.size < QUICK_VOXELS:
+            return _ndi.gaussian_filter(input, sigma, **more)
+        sig = [sigma] * 3 if np.ndim(sigma) == 0 else list(sigma)
+        return self._lines("gaussian_filter1d", input, [v if v > 1e-15 else None for v in sig])
+
+    def uniform_filter(self, input, size=3, **more):
+        if more or not isinstance(input, np.ndarray) or input.dtype != np.float32 or input.ndim != 3 or input.size < QUICK_VOXELS:
+            return _ndi.uniform_filter(input, size, **more)
+        k = [size] * 3 if np.ndim(size) == 0 else list(size)
+        return self._lines("uniform_filter1d", input, [v if v > 1 else None for v in k])
+
+
+    def median_filter(self, input, size=None, **more):
+        """The middle one of each voxel and its 26 neighbors (_middle_of_27), a small tile at a time."""
+        if more or size != 3 or not isinstance(input, np.ndarray) or input.dtype != np.float32 or input.ndim != 3 \
+                or input.size < QUICK_LEAST:
+            return _ndi.median_filter(input, size, **more)
+        out = np.empty(input.shape, input.dtype)
+        nz, ny, nx = input.shape
+        deep, wide = 4, max(8, 16384 // nx)     # (tiles that stay in the processor's cache)
+
+        def work(a, b):
+            for z in range(a, b, deep):
+                check()
+                z1 = min(z + deep, b)
+                for y in range(0, ny, wide):
+                    y1 = min(y + wide, ny)
+                    tile = np.pad(input[max(z - 1, 0):z1 + 1, max(y - 1, 0):y1 + 1],
+                                  ((int(z == 0), int(z1 == nz)), (int(y == 0), int(y1 == ny)), (1, 1)), mode="edge")
+                    if np.isnan(tile.min()):    # (no number: neither more nor less than another)
+                        out[z:z1, y:y1] = _plain.median_filter(tile, size=3)[1:-1, 1:-1, 1:-1]
+                    else:
+                        out[z:z1, y:y1] = _middle_of_27(tile)
+        _share_out(work, nz, 4, 2 if input.size >= QUICK_VOXELS else 1)
+        return out
+
+
+def _sort3(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> tuple:
+    """The least, the middle one and the greatest of three, voxel by voxel."""
+    low, high = np.minimum(a, b), np.maximum(a, b)
+    mid, high = np.minimum(high, c), np.maximum(high, c)
+    return np.minimum(low, mid), np.maximum(low, mid), high
+
+
+# What is left to compare for the middle of a cube of 27 that is in order along all three directions
+# (number 9 z + 3 y + x): of the two places named, the lesser goes to the first and the greater to the second,
+# or only one of these ("<", ">") where the other is never needed. The middle one ends in place 13. There are
+# only 980 such cubes of zeros and ones, and a network of comparisons that is right for those is right for all numbers.
+MIDDLE_STEPS = """14<22 10>12 8<16 4>18 20<24 2>6 14:19 7:12 8:19 15<19 8:13 7:14 7>15 8:12 12:13 8:11 8:21 8>14 6:13 13:14
+    14<21 5:18 13:18 11:18 6:18 14<18 14:20 14:15 15:20 13:14 11>13 13<20 13:15 12:15 6<15 12:14 13:14 12>13 5>6 6>13 13<14"""
+MIDDLE_STEPS = [(int(a), way, int(b)) for a, way, b in re.findall(r"(\d+)([<>:])(\d+)", MIDDLE_STEPS)]
+
+
+def _middle_step(cube: list) -> np.ndarray:
+    """MIDDLE_STEPS on 27 arrays, which are used up."""
+    spare = np.empty_like(cube[13])
+    for a, way, b in MIDDLE_STEPS:
+        if way == "<":
+            np.minimum(cube[a], cube[b], out=cube[a])
+        elif way == ">":
+            np.maximum(cube[a], cube[b], out=cube[b])
+        else:
+            np.minimum(cube[a], cube[b], out=spare)
+            np.maximum(cube[a], cube[b], out=cube[b])
+            cube[a], spare = spare, cube[a]
+    return cube[13]
+
+
+def _middle_of_27(tile: np.ndarray) -> np.ndarray:
+    """The median of 3x3x3 voxels, for all of `tile` but its outermost layer. Neighbors have most of
+    their 27 in common, so putting them in order along one direction at a time is done once for all."""
+    x = _sort3(tile[:, :, :-2], tile[:, :, 1:-1], tile[:, :, 2:])
+    y = [_sort3(v[:, :-2], v[:, 1:-1], v[:, 2:]) for v in x]
+    cube = [None] * 27
+    for i in range(3):
+        for j in range(3):
+            v = y[i][j]
+            cube[3 * j + i::9] = _sort3(v[:-2], v[1:-1], v[2:])
+    return _middle_step(cube)
+
+
+ndi = _Quick()
+
+from . import ribtrace      # noqa: E402  (down here because it uses this ndi too, as bands and spine do)
+
+
+def _count(lab: np.ndarray, n: int) -> np.ndarray:
+    """np.bincount(lab.ravel(), minlength=n + 1) for a numbered volume, without its copy of 8 bytes a voxel."""
+    total, one = np.zeros(n + 1, np.int64), Lock()
+
+    def work(a, b):
+        mine = np.bincount(lab[a:b].ravel(), minlength=n + 1)
+        with one:
+            total[:] += mine
+    _share_out(work, len(lab), 4, 4 if lab.size >= QUICK_VOXELS else 1)
+    return total
+
+
+def _blur(src: np.ndarray, sigma) -> np.ndarray:
+    """accelerate.gaussian_filter, shared out over the cores where no card does it."""
+    job = accelerate._active.get()
+    return (accelerate if job and job.driver else ndi).gaussian_filter(src, sigma)
+
+
+def _farther_than(mask: np.ndarray, mm: float, spacing=None, or_just: bool = False) -> np.ndarray:
+    """ndi.distance_transform_edt(mask, sampling=spacing) > mm (>= mm with or_just): which voxels of `mask` lie
+    farther than that from anything outside it. The whole distance map isn't needed for that: it is slow, and takes about 50
+    bytes a voxel. Whatever is outside is spread out by a ball of that size instead."""
+    beyond = np.greater_equal if or_just else np.greater
+    if mm < 0 or (or_just and mm == 0):         # (no distance is less than nothing)
+        return np.ones(mask.shape, bool)
+    sp = np.ones(3) if spacing is None else np.array(spacing, float)
+    if not (mm / sp).max() < 250:               # a ball too big to be any quicker
+        return beyond(ndi.distance_transform_edt(mask, sampling=spacing), mm)
+    k = [np.arange(int(np.ceil(mm / v)) + 2) for v in sp]
+    far = np.sqrt((k[0][:, None, None] * sp[0]) ** 2 + (k[1][None, :, None] * sp[1]) ** 2 + (k[2][None, None, :] * sp[2]) ** 2)
+    # Voxels just mm away may be rounded one way or the other: only where all of them fall on the same side.
+    # (And with nothing outside it scipy has an answer of its own)
+    close = beyond(far[np.abs(far - mm) < 1e-6 * max(mm, 1.0)], mm)
+    if mask.size < QUICK_LEAST or (close.any() and not close.all()) or mask.all():
+        return beyond(ndi.distance_transform_edt(mask, sampling=spacing), mm)
+    ball = ~beyond(far, mm)
+    rows = tuple(tuple(int(v) for v in row) for row in ball[ball.any((1, 2))].sum(2) - 1)
+    out = _spread_out(mask, rows, True)
+    return np.logical_not(out, out=out)
+
+
+def _rounds_to(mm: float) -> float:
+    """The least distance that is `mm` or more once it is rounded to float32: a hair less than mm."""
+    goal = np.float32(mm)
+    half = (float(np.nextafter(goal, np.float32(-np.inf))) + float(goal)) / 2.0
+    return half if np.float32(half) >= goal else float(np.nextafter(half, np.inf))
+
+
+def _depth(mask: np.ndarray, spacing) -> np.ndarray:
+    """ndi.distance_transform_edt(mask, sampling=spacing).astype(np.float32), worked out only where the mask is
+    (bone is a small part of a scan): for each voxel the rows around it are looked at, nearest first, until
+    the next is farther away than something outside the mask already seen."""
+    def scipys():
+        return ndi.distance_transform_edt(mask, sampling=spacing).astype(np.float32)
+    box = _bbox(mask, 1, mask.shape)            # (what is nearest to a voxel of the mask is never outside this)
+    if mask.size < QUICK_LEAST or box is None or mask.all():
+        return scipys()
+    sz, sy, sx = (float(v) for v in spacing)
+    part = mask[box]
+    nz, ny, nx = part.shape
+    z, y, x = (q.astype(np.int32) for q in np.nonzero(part))
+    # how far each voxel is from the end of its own run along the row; the edge of the scan is no end
+    m = len(z)
+    count = np.arange(m)
+    new = np.ones(m, bool)
+    new[1:] = (x[1:] != x[:-1] + 1) | (y[1:] != y[:-1]) | (z[1:] != z[:-1])
+    run = np.cumsum(new) - 1
+    start = np.flatnonzero(new)
+    end = np.append(start[1:], m) - 1
+    far = nx + 1
+    left = np.where(x[start] == 0, far, 1)[run] + count - start[run]
+    right = np.where(x[end] == nx - 1, far, 1)[run] + end[run] - count
+    along = np.minimum(np.minimum(left, right), far).astype(np.uint16)
+    del count, new, run, start, end, left, right
+    square = (np.arange(far + 1) * sx) ** 2
+    square[far] = np.inf
+    best = np.empty(m, np.float32)
+    todo, mm = np.arange(m), 12.0
+    while len(todo):
+        rz, ry = int(mm / sz) + 1, int(mm / sy) + 1
+        if mm > 400 or nx >= 60000:
+            return scipys()
+        room = np.full((nz + 2 * rz, ny + 2 * ry, nx), far, np.uint16)      # (beyond the scan nothing is outside)
+        room[rz:-rz, ry:-ry] = 0
+        room[z + rz, y + ry, x] = along
+        room = room.ravel()
+        step = (ny + 2 * ry) * nx
+        rows = sorted(((dz * sz) ** 2 + (dy * sy) ** 2, dz, dy) for dz in range(rz + 1) for dy in range(ry + 1) if dz or dy)
+        rows = [r for r in rows if r[0] <= mm * mm]
+        ways = [sorted({q * dz * step + w * dy * nx for q in (1, -1) for w in (1, -1)}) for _, dz, dy in rows]
+        blocks = [todo[a:a + 30_000] for a in range(0, len(todo), 30_000)]
+        more = [None] * len(blocks)
+
+        def work(a, b):
+            for i in range(a, b):
+                check()
+                mine = blocks[i]
+                at = (z[mine] + rz).astype(np.int64) * step + (y[mine] + ry) * nx + x[mine]
+                least = square[along[mine]]
+                for k, ((off, _, _), way) in enumerate(zip(rows, ways)):
+                    if k % 8 == 0:              # those that nothing farther can change are done
+                        open_ = least > off
+                        n = np.count_nonzero(open_)
+                        if n < 0.8 * len(mine):
+                            best[mine[~open_]] = np.sqrt(least[~open_])
+                            mine, at, least = mine[open_], at[open_], least[open_]
+                        if not n:
+                            break
+                    for w in way:
+                        np.minimum(least, square[room[at + w]] + off, out=least)
+                sure = least <= mm * mm
+                best[mine[sure]] = np.sqrt(least[sure])
+                more[i] = mine[~sure]
+        _share_out(work, len(blocks), 1, 2)
+        todo = np.concatenate(more)
+        mm *= 2
+        del room
+    # Adding up in another order can differ in the last of 16 digits: only where float32 can't tell
+    top = float(best.max()) * 1.001
+    k = [np.arange(int(top / v) + 2) for v in (sz, sy, sx)]
+    if np.prod([float(len(v)) for v in k]) > 5e7:
+        return scipys()
+    every = np.sqrt((k[0][:, None, None] * sz) ** 2 + (k[1][None, :, None] * sy) ** 2 + (k[2][None, None, :] * sx) ** 2)
+    if ((every * (1 - 1e-14)).astype(np.float32) != (every * (1 + 1e-14)).astype(np.float32)).any():
+        return scipys()
+    out = np.zeros(mask.shape, np.float32)
+    out[box][z, y, x] = best
+    return out
+
+
+def _median_under(away: np.ndarray, mm: float, exact) -> bool:
+    """np.median(exact()) < mm, for distances of which `away` tells which are mm or more. Counting those
+    settles it, unless they are exactly half: only then are the distances themselves worked out."""
+    if np.isnan(mm):                            # (nothing is less than no number)
+        return False
+    n = 2 * np.count_nonzero(away)
+    return n < away.size if n != away.size else bool(np.median(exact()) < mm)
+
+
+def _depth_at(flat: np.ndarray, y: np.ndarray, x: np.ndarray, spacing) -> np.ndarray:
+    """ndi.distance_transform_edt(flat, sampling=spacing)[y, x].astype(np.float32) for a few pixels of a slice."""
+    rim = ~flat
+    beside = np.zeros_like(flat)                # (the nearest pixel outside always has one inside next to it)
+    beside[1:] |= flat[:-1]
+    beside[:-1] |= flat[1:]
+    beside[:, 1:] |= flat[:, :-1]
+    beside[:, :-1] |= flat[:, 1:]
+    rim = np.argwhere(rim & beside)
+    if len(rim):
+        sp, at = np.array(spacing, float), np.stack([y, x], 1)
+        near = rim[cKDTree(rim * sp).query(at * sp)[1]]
+        far = np.sqrt((((near - at) * sp) ** 2).sum(1))
+        far[~flat[y, x]] = 0.0
+        out = far.astype(np.float32)
+        # (two equally near can differ in the last of 16 digits: only where float32 can't tell)
+        if np.array_equal((far * (1 - 1e-14)).astype(np.float32), out) and np.array_equal((far * (1 + 1e-14)).astype(np.float32), out):
+            return out
+    return ndi.distance_transform_edt(flat, sampling=spacing)[y, x].astype(np.float32)
+
+
+def _peaks(d: np.ndarray, h: float, least: float) -> np.ndarray:
+    """skimage's h_maxima(d, h) & (d >= least): the tops of a thickness map (float32) that stand out by h.
+    skimage sorts every voxel of the scan for it, which is slow and takes more memory than anything else in the
+    search. A top at least `least` high is settled by what is higher than least - h, so only that is looked at."""
+    out = np.zeros(d.shape, bool)
+    if h > float(d.max()) - float(d.min()):
+        return out
+    at = np.flatnonzero(d > least - h - 0.05)
+    top = d.ravel()[at]
+    # (as skimage has it: a hair more than h, so that rounding can't leave less)
+    level = top - h - 2 * np.finfo(np.float32).resolution * np.abs(top)
+    # the numbers of the neighbors that count, among those kept; its own where there is none
+    shape = tuple(n + 2 for n in d.shape)       # (padded, so that every voxel has 26 neighbors)
+    number = np.full(shape, -1, np.int32)
+    where = np.ravel_multi_index(tuple(q + 1 for q in np.unravel_index(at, d.shape)), shape)
+    del at
+    number = number.ravel()
+    number[where] = np.arange(len(where), dtype=np.int32)
+    steps = [np.ravel_multi_index(q, shape) - np.ravel_multi_index((1, 1, 1), shape)
+             for q in np.ndindex(3, 3, 3) if q != (1, 1, 1)]
+    beside = np.empty((len(where), len(steps)), np.int32)
+    for k, step in enumerate(steps):
+        check()
+        other = number[where + step]
+        beside[:, k] = np.where(other >= 0, other, np.arange(len(where), dtype=np.int32))
+    del number
+    # let each level flow on to its neighbors, never above their own height, until nothing changes
+    todo = np.arange(len(where), dtype=np.int32)
+    waits = np.zeros(len(where), bool)
+    while len(todo):
+        check()
+        new = np.minimum(top[todo], level[beside[todo]].max(1))
+        up = new > level[todo]
+        level[todo[up]] = new[up]
+        waits[beside[todo[up]]] = True
+        todo = np.flatnonzero(waits).astype(np.int32)
+        waits[todo] = False
+    found = (top - level >= h) & (top >= least)
+    out[tuple(q - 1 for q in np.unravel_index(where[found], shape))] = True
+    return out
 
 
 @dataclass
@@ -715,7 +1255,12 @@ def _grow(mask: np.ndarray, mm: float, spacing) -> np.ndarray:
     nxy = int(round(mm / min(spacing[1], spacing[2])))
     nz = int(round(mm / spacing[0]))
     fast = accelerate.grow(mask, nxy, nz)       # an NVIDIA card, when one is in use: same result
-    return fast if fast is not None else _grow_steps(mask, nxy, nz)
+    if fast is not None:
+        return fast
+    if nxy + nz <= 0 or min(nxy, nz) < 0 or nxy > 250 or mask.dtype != bool or mask.ndim != 3 or mask.size < QUICK_VOXELS:
+        return _grow_steps(mask, nxy, nz)
+    # the steps in one go: `nxy` rows each way, rounded off by the (nxy + 1) // 2 of them shaped like a +
+    return _spread_out(mask, ((*(min(nxy, 2 * nxy - (nxy + 1) // 2 - y) for y in range(nxy + 1)),),) * (nz + 1), False)
 
 
 def _grow_steps(mask: np.ndarray, nxy: int, nz: int) -> np.ndarray:
@@ -761,10 +1306,14 @@ def _block_any(mask: np.ndarray, f) -> np.ndarray:
     """Coarse copy of a mask: a block counts if any voxel in it is set."""
     if all(k == 1 for k in f):
         return mask.copy()
-    shp = [int(np.ceil(d / k)) * k for d, k in zip(mask.shape, f)]
-    pad = np.zeros(shp, bool)
-    pad[:mask.shape[0], :mask.shape[1], :mask.shape[2]] = mask
-    return pad.reshape(shp[0] // f[0], f[0], shp[1] // f[1], f[1], shp[2] // f[2], f[2]).any(axis=(1, 3, 5))
+    for axis, k in enumerate(f):                # one direction after the other: many times faster than any() over blocks
+        lines = np.moveaxis(mask, axis, 0)
+        out = lines[::k].copy()
+        for i in range(1, k):
+            more = lines[i::k]
+            out[:len(more)] |= more             # (the last block can be cut short by the end of the scan)
+        mask = np.moveaxis(out, 0, axis)
+    return np.ascontiguousarray(mask)
 
 
 def _block_full(small: np.ndarray, f, shape) -> np.ndarray:
@@ -782,10 +1331,11 @@ def _thick_parts(mask: np.ndarray, spacing, across_mm: float) -> np.ndarray:
     if sl is None:
         return out
     sub = mask[sl]
-    core = ndi.distance_transform_edt(sub, sampling=spacing) > r
-    if not core.any():
+    core = _farther_than(sub, r, spacing)
+    near = _bbox(core, pad, core.shape)         # (all that lies within r of the core)
+    if near is None:
         return out
-    out[sl] = (ndi.distance_transform_edt(~core, sampling=spacing) <= r) & sub
+    out[sl][near] = ~_farther_than(~core[near], r, spacing) & sub[near]
     return out
 
 
@@ -793,7 +1343,7 @@ def _labels_hit(lab: np.ndarray, n: int, mask: np.ndarray) -> np.ndarray:
     """For labels 1..n, whether any of the label's voxels is in `mask`. (Much faster
     than ndi.maximum on a big scan.)"""
     hit = np.zeros(n + 1, bool)
-    hit[np.unique(lab[mask])] = True
+    hit[lab[mask]] = True
     return hit[1:]
 
 
@@ -802,7 +1352,7 @@ def _big_pieces(mask: np.ndarray, spacing, min_ml: float) -> np.ndarray:
     lab, n = ndi.label(mask, structure=np.ones((3, 3, 3), bool))
     if n == 0:
         return np.zeros_like(mask)
-    big = np.bincount(lab.ravel(), minlength=n + 1) * (np.prod(spacing) / 1000.0) >= min_ml
+    big = _count(lab, n) * (np.prod(spacing) / 1000.0) >= min_ml
     big[0] = False
     return big[lab]
 
@@ -826,7 +1376,7 @@ def _remove_small(mask: np.ndarray, min_ml: float, spacing) -> np.ndarray:
     if n == 0:
         return mask
     vox_ml = np.prod(spacing) / 1000.0
-    sizes = ndi.sum_labels(mask, lab, index=np.arange(1, n + 1)) * vox_ml
+    sizes = _count(lab, n)[1:] * vox_ml
     keep = np.zeros(n + 1, bool)
     keep[1:] = sizes >= min_ml
     return keep[lab]
@@ -836,7 +1386,7 @@ def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing, img: np.ndarray | 
     """Rough CT noise level in HU, measured in soft tissue. About 10-25 is a normal
     scan; 40+ is noisy (low-dose, large patient, thick slices). With `img` (a blurred
     copy of `hu`), measures the noise left in that copy instead."""
-    sm = accelerate.gaussian_filter(hu, [1.5 / s for s in spacing])
+    sm = _blur(hu, [1.5 / s for s in spacing])
     soft = body & (sm > 0) & (sm < 100)
     soft = ndi.binary_erosion(soft, iterations=2)
     if soft.sum() < 1000:
@@ -854,7 +1404,7 @@ def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing, img: np.ndarray | 
 def thin_blur(hu: np.ndarray, spacing, mm: float) -> np.ndarray:
     """Blur within each slice only. Used for thin bone walls, which mostly run up and
     down; blurring up and down too would smear vertebra end plates into thin discs."""
-    return accelerate.gaussian_filter(hu, [0.0, mm / spacing[1], mm / spacing[2]]) if mm > 0 else hu
+    return _blur(hu, [0.0, mm / spacing[1], mm / spacing[2]]) if mm > 0 else hu
 
 
 def pick_thin_blur(hu: np.ndarray, body: np.ndarray, spacing, max_noise: float,
@@ -884,10 +1434,13 @@ def body_mask(hu: np.ndarray) -> np.ndarray:
     lab, n = ndi.label(m)
     if n == 0:
         return m
-    sizes = ndi.sum_labels(m, lab, index=np.arange(1, n + 1))
+    sizes = _count(lab, n)[1:]
     m = lab == (1 + int(np.argmax(sizes)))
-    for z in range(m.shape[0]):
-        m[z] = ndi.binary_fill_holes(m[z])
+
+    def fill(a, b):
+        for z in range(a, b):
+            m[z] = ndi.binary_fill_holes(m[z])
+    _share_out(fill, len(m))
     return m
 
 
@@ -896,7 +1449,7 @@ def denoise(hu: np.ndarray, spacing, smooth_mm: float, median: bool = True) -> n
     Gaussian blur of `smooth_mm`."""
     out = ndi.median_filter(hu, size=3) if median else hu
     if smooth_mm > 0:
-        out = accelerate.gaussian_filter(out, [smooth_mm / sp for sp in spacing])
+        out = _blur(out, [smooth_mm / sp for sp in spacing])
     return out
 
 
@@ -927,8 +1480,8 @@ def masked_smooth(hu: np.ndarray, keep: np.ndarray, spacing, smooth_mm: float,
             box = np.s_[z:b + hz, :, x:end]
             core = np.s_[a - z:b - z, :, left - x:right - x]
             mask = keep[box]
-            num = accelerate.gaussian_filter(np.where(mask, hu[box], 0).astype(np.float32, copy=False), sig)
-            den = accelerate.gaussian_filter(mask.astype(np.float32), sig)
+            num = _blur(np.where(mask, hu[box], 0).astype(np.float32, copy=False), sig)
+            den = _blur(mask.astype(np.float32), sig)
             np.divide(num[core], den[core], out=out[a:b, :, left:right],
                       where=den[core] > 0.05, casting="unsafe")
             del num, den
@@ -937,7 +1490,12 @@ def masked_smooth(hu: np.ndarray, keep: np.ndarray, spacing, smooth_mm: float,
 
 def _narrow(hole: np.ndarray, spacing, max_mm: float) -> bool:
     """True if no point of `hole` is more than max_mm from its edge."""
-    return float(ndi.distance_transform_edt(np.pad(hole, 1), sampling=spacing).max()) <= max_mm
+    # (the middle of the box is no farther than this from its nearest side)
+    if min((n + 1) // 2 * v for n, v in zip(hole.shape, spacing)) < max_mm - 1e-6:
+        return True
+    if hole.ndim != 3:                          # one slice
+        return float(ndi.distance_transform_edt(np.pad(hole, 1), sampling=spacing).max()) <= max_mm
+    return not _farther_than(np.pad(hole, 1), max_mm, spacing).any()
 
 
 def _has_end_plates(lab: np.ndarray, which: int, at: tuple, hu: np.ndarray, slice_mm: float) -> bool:
@@ -993,7 +1551,7 @@ def open_passages(bone: np.ndarray, hu_s: np.ndarray, spacing, from_y: int, belo
     edge = np.zeros(n + 1, bool)
     for a in range(3):
         for end in (0, -1):
-            edge[np.unique(np.take(lab, end, a))] = True
+            edge[np.take(lab, end, a)] = True
     edge[0] = False
     out[back] = _swell(edge[lab], r + 1, spacing, ~b & (h < below_hu))
     return out
@@ -1045,11 +1603,12 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
         if not n:
             return
         ids = np.arange(1, n + 1)
-        mean = ndi.mean(h3, lab, ids)
+        at = lab > 0                             # (the rest is nearly all of it)
+        mean = ndi.mean(h3[at], lab[at], ids)
         ok = mean >= min_mean_hu
         objs = ndi.find_objects(lab)
         if flat_max_mm > 0 and ok.any():
-            dark = ndi.mean(r3, lab, ids) < flat_min_hu
+            dark = ndi.mean(r3[at], lab[at], ids) < flat_min_hu
             for j in np.nonzero(ok & dark)[0]:
                 if flat(objs[j], spacing[0], spacing[1:]) and _has_end_plates(lab, j + 1, objs[j], r3, spacing[0]):
                     ok[j] = False                   # a disc sealed in by bone rims
@@ -1070,13 +1629,13 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
         sp2 = [spacing[a] for a in range(3) if a != axis]
         max_px = max_area_mm2 / np.prod(sp2)
         y_dim = {0: 0, 1: None, 2: 1}[axis]      # which 2D axis is front-to-back
-        for i in range(m3.shape[axis]):
+        def across(i, axis=axis, sp2=sp2, max_px=max_px, y_dim=y_dim):
             sl = [slice(None)] * 3
             sl[axis] = i
             sl = tuple(sl)
             m2 = m3[sl]
             if not m2.any():
-                continue
+                return
             p2 = p3[sl] if p3 is not None else None
             if p2 is None:
                 holes = ndi.binary_fill_holes(m2) & ~m2
@@ -1085,7 +1644,7 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
             else:
                 holes = ndi.binary_fill_holes(m2) & ~m2 & ~p2
             if not holes.any():
-                continue
+                return
             lab, n = ndi.label(holes)
             ids = np.arange(1, n + 1)
             area = ndi.sum_labels(holes, lab, ids)
@@ -1121,6 +1680,8 @@ def fill_holes_smart(mask: np.ndarray, hu_s: np.ndarray, spacing,
                 beside = np.r_[False, rim[1][1:] > 0]
                 fill &= ~(beside[lab] & (h3[sl] < PASSAGE_HU))
             m3[sl] = m2 | fill
+        # (one slice doesn't depend on another)
+        _share_out(lambda a, b: [across(i) for i in range(a, b)], m3.shape[axis])
     out[box] = m3
     return out
 
@@ -1174,7 +1735,9 @@ def fill_sealed_hollows(bone: np.ndarray, other: np.ndarray, hu: np.ndarray, spa
         return out, info
     ids = np.arange(1, n + 1)
     size = np.bincount(lab.ravel(), minlength=n + 1)[1:]
-    mean = ndi.mean(hu[box], lab, ids)
+    at = lab > 0
+    mean = ndi.mean(hu[box][at], lab[at], ids)
+    del at
     # hollows next to anything that isn't bone (across a face, an edge or a corner)
     touches_other = np.zeros(n + 1, bool)
     if o.any():
@@ -1200,8 +1763,7 @@ def fill_sealed_hollows(bone: np.ndarray, other: np.ndarray, hu: np.ndarray, spa
 def _swell(mask: np.ndarray, steps: int, spacing, within: np.ndarray | None = None) -> np.ndarray:
     """Grow a mask by `steps` pixels in every direction, close to a ball's shape, never
     leaving `within` (so it follows the marrow round a corner and never crosses a wall).
-    Steps to the 6 and the 18 nearest voxels take turns. Written with shifted copies:
-    the same as ndi.binary_dilation, several times faster on a whole scan."""
+    Steps to the 6 and the 18 nearest voxels take turns."""
     pixel, up = min(spacing[1], spacing[2]), 0.0
     for i in range(steps):
         check()
@@ -1210,13 +1772,8 @@ def _swell(mask: np.ndarray, steps: int, spacing, within: np.ndarray | None = No
         if tall:
             up -= spacing[0]
         far = 2 if i % 2 else 1               # how many of the three directions one step may use
-        out = mask.copy()
-        for d in np.ndindex(3, 3, 3):
-            d = tuple(v - 1 for v in d)
-            if 0 < sum(map(abs, d)) <= far and (tall or d[0] == 0):
-                to = tuple(slice(max(v, 0), min(v, 0) or None) for v in d)
-                src = tuple(slice(max(-v, 0), min(-v, 0) or None) for v in d)
-                out[to] |= mask[src]
+        step = np.abs(np.indices((3, 3, 3)) - 1)
+        out = ndi.binary_dilation(mask, (step.sum(0) <= far) & (tall | (step[0] == 0)))
         if within is not None:
             out &= within
             out |= mask
@@ -1283,7 +1840,7 @@ def walled_in_marrow(bone: np.ndarray, fixes: np.ndarray, metal: np.ndarray, spa
     edge = np.zeros(n + 1, bool)
     for a in range(3):
         for end in (0, -1):
-            edge[np.unique(np.take(lab, end, a))] = True
+            edge[np.take(lab, end, a)] = True
     edge[0] = False
     beyond = edge[lab]
     del lab
@@ -1293,7 +1850,7 @@ def walled_in_marrow(bone: np.ndarray, fixes: np.ndarray, metal: np.ndarray, spa
         check()
         lab, n = ndi.label(space, structure=structure)
         hit = np.zeros(n + 1, bool)
-        hit[np.unique(lab[start])] = True
+        hit[lab[start]] = True
         hit[0] = False
         return hit[lab]
     mouth = f3 & ndi.binary_dilation(beyond, structure=faces)      # filled marrow meeting the outside face to face
@@ -1339,7 +1896,7 @@ def walled_in_marrow(bone: np.ndarray, fixes: np.ndarray, metal: np.ndarray, spa
     # of a break, say), it is cut through halfway between them, so they stay as apart as on the scan
     vox_ml = float(np.prod(spacing)) / 1000.0
     pieces, pn = ndi.label(wall, structure=every)
-    big = np.bincount(pieces.ravel(), minlength=pn + 1) * vox_ml >= min_piece_ml
+    big = _count(pieces, pn) * vox_ml >= min_piece_ml
     big[0] = False
     lab, m = ndi.label(keep, structure=every)
     good = np.zeros(m + 1, bool)
@@ -1433,7 +1990,7 @@ def unbacked_walls(bone: np.ndarray, fixes: np.ndarray, followed: np.ndarray) ->
     return out
 
 
-def cartilage_under_walls(drop: np.ndarray, cart: np.ndarray, bone: np.ndarray, hu_raw: np.ndarray, spacing,
+def cartilage_under_walls(drop: np.ndarray, cart: np.ndarray, bone: np.ndarray, hu_raw: np.ndarray,
                           low: float, high: float) -> np.ndarray:
     """Which voxels of walls taken out again (drop: unbacked_walls) are cartilage. They were called bone
     before cartilage was looked for, so they never had that label. Being surrounded by cartilage proves
@@ -1811,12 +2368,12 @@ def _open_space(walls: np.ndarray, near: np.ndarray, spacing, max_mm: float) -> 
     room = ndi.binary_opening(np.pad(~walls, 1, mode="edge"), structure=every)[1:-1, 1:-1, 1:-1]
     lab, n = ndi.label(room)
     out = np.zeros(n + 1, bool)
-    out[np.unique(lab[~near])] = True
+    out[lab[~near]] = True
     for a in (1, 2):
         for end in (0, -1):
             out[np.unique(np.take(lab, end, a))] = True
     wide = ~_swell(walls, int(np.floor(max_mm / min(spacing[1:]))), spacing)
-    out[np.unique(lab[wide])] = True
+    out[lab[wide]] = True
     out[0] = False
     return ndi.binary_dilation(out[lab], structure=every)
 
@@ -1903,7 +2460,7 @@ def _walls_where(hu_raw: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing
     # The blurred rim right around a small bone like a rib is a thin bright ring too.
     # A wall that is really missing reaches further out from the bone found so far,
     # so drop the bits that stay within one voxel of it.
-    far = ndi.distance_transform_edt(~b3) > 1.5
+    far = _farther_than(~b3, 1.5)
     lab, n = ndi.label(wall, structure=np.ones((3, 3, 3), bool))
     reach = np.zeros(n + 1, bool)
     reach[np.unique(lab[wall & far])] = True
@@ -1913,7 +2470,7 @@ def _walls_where(hu_raw: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing
     # and onto the skeleton, not a small loose bit such as dye in the bowel
     s26 = np.ones((3, 3, 3), bool)
     glab, gn = ndi.label(bone, structure=s26)          # bone pieces in the whole scan
-    big = np.bincount(glab.ravel(), minlength=gn + 1) * (np.prod(spacing) / 1000.0) >= max(s.skeleton_min_ml, 0)
+    big = _count(glab, gn) * (np.prod(spacing) / 1000.0) >= max(s.skeleton_min_ml, 0)
     big[0] = False
     g3 = glab[box].copy()
     del glab
@@ -2173,7 +2730,7 @@ def bone_mask(hu_s: np.ndarray, body: np.ndarray, spacing, s: Settings,
         weak = ((hu_thin >= s.bone_low_hu) & body) | m
         lab, n = ndi.label(weak)
         keep = np.zeros(n + 1, bool)
-        keep[np.unique(lab[m])] = True
+        keep[lab[m]] = True
         keep[0] = False
         m = keep[lab]
         del lab, weak
@@ -2506,7 +3063,7 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
         if not lost.any():
             return lost
         lab, n = ndi.label(whole)
-        sizes = np.bincount(lab.ravel(), minlength=n + 1) * vox_ml
+        sizes = _count(lab, n) * vox_ml
         some = (sizes >= s.min_cart_ml) & (sizes <= ONE_CARTILAGE_ML) & np.r_[False, _labels_hit(lab, n, near_bone)] \
             & (np.bincount(lab[lost], minlength=n + 1) * vox_ml > 0.5 * sizes)
         some[0] = False
@@ -2545,12 +3102,11 @@ def cartilage_mask(hu_s: np.ndarray, body: np.ndarray, bone: np.ndarray, spacing
             cand &= ~inside_f
         lab, n = ndi.label(cand)
         in_wall = np.zeros_like(cand)            # the part of bowel that lies in the wall
-        ids = np.arange(1, n + 1)
-        sizes = ndi.sum_labels(cand, lab, ids) * vox_ml if n else np.zeros(0)
+        sizes = _count(lab, n)[1:] * vox_ml if n else np.zeros(0)
         touches = _labels_hit(lab, n, near_bone)
         if belly_f is not None and n:
             # (one cartilage that slopes inward all along still begins at a rib in the wall)
-            bowel = np.r_[False, ndi.sum_labels(belly_f, lab, ids) * vox_ml > BELLY_SHARE * sizes]
+            bowel = np.r_[False, np.bincount(lab[belly_f], minlength=n + 1)[1:] * vox_ml > BELLY_SHARE * sizes]
             some = bowel & np.r_[False, touches & (sizes >= s.min_cart_ml)]
             bowel &= ~at_ribs(lab, some, ~belly_f)
             in_wall = bowel[lab] & ~belly_f
@@ -2727,7 +3283,7 @@ def dark_disc_layers(hu: np.ndarray, bone: np.ndarray, body: np.ndarray, spacing
     if box is None:
         return out
     b3 = back[box]
-    h3 = accelerate.gaussian_filter(hu[box].astype(np.float32), [0, 1.5 / spacing[1], 1.5 / spacing[2]])
+    h3 = _blur(hu[box].astype(np.float32), [0, 1.5 / spacing[1], 1.5 / spacing[2]])
     n_z = max(3, int(round(s.disc_layer_mm / spacing[0])) + 1)
     # A gray closing up and down raises dark layers thinner than n_z slices to the
     # level of the bone on both sides; the rise is how much darker the layer is.
@@ -2880,14 +3436,13 @@ def calcium_mask(hu_b: np.ndarray, body: np.ndarray, soft: np.ndarray, spacing,
     lab, n = ndi.label(bright)
     if n == 0:
         return out
-    ids = np.arange(1, n + 1)
     vox_ml = np.prod(spacing) / 1000.0
-    sizes = ndi.sum_labels(bright, lab, ids) * vox_ml
+    sizes = _count(lab, n)[1:] * vox_ml
     objs = ndi.find_objects(lab)
     blab = big = None
     if bone is not None and bone.any():
         blab, bn = ndi.label(bone)
-        big = np.bincount(blab.ravel()) * vox_ml > s.calc_max_piece_ml
+        big = _count(blab, bn) * vox_ml > s.calc_max_piece_ml
         big[0] = False
     for i in np.nonzero((sizes >= s.calc_min_ml) & (sizes <= s.calc_max_piece_ml))[0] + 1:
         sl = objs[i - 1]
@@ -2913,7 +3468,7 @@ def find_lungs(hu: np.ndarray, body: np.ndarray, spacing) -> tuple:
     lab, n = ndi.label(air)
     if n == 0:
         return None, None
-    sizes = np.bincount(lab.ravel(), minlength=n + 1) * (np.prod(spacing) / 1000.0)
+    sizes = _count(lab, n) * (np.prod(spacing) / 1000.0)
     big = sizes >= 20.0
     big[0] = False
     if not big.any():
@@ -3007,14 +3562,14 @@ def shoulder_bones(bone: np.ndarray, lungs: tuple | None, spacing, s: Settings) 
     y_mid = (ys[0] + ys[-1] + 1) / 2.0
     x_mid = (xs[0] + xs[-1] + 1) / 2.0
     half = (xs[-1] + 1 - xs[0]) / 2.0 * sps[2]     # half the lungs' width, mm
-    dist = ndi.distance_transform_edt(~lg, sampling=sps)
+    far, by_lung = _farther_than(~lg, s.shoulder_far_mm, sps), ~_farther_than(~lg, SHOULDER_NEAR_MM, sps)
     del lg
     zi = np.arange(b.shape[0])[:, None, None]
     behind = (np.arange(b.shape[1]) + 0.5 >= y_mid)[None, :, None]
     side = np.abs((np.arange(b.shape[2]) + 0.5 - x_mid) * sps[2])[None, None, :]
     z_from = (lo + 0.45 * (hi - lo)) / f[0]
     z_to = (hi + SHOULDER_ABOVE_MM / spacing[0]) / f[0]
-    out_side = b & (dist > s.shoulder_far_mm) & (side > s.shoulder_side_mm) & (zi <= z_to)
+    out_side = b & far & (side > s.shoulder_side_mm) & (zi <= z_to)
     seed = out_side & (zi >= z_from) & (behind | (side > half + SHOULDER_ARM_MM))
     if hi < bone.shape[0]:            # the top of the lungs is in the scan: collar bones are around it
         seed |= out_side & (zi >= (hi - SHOULDER_TOP_MM / spacing[0]) / f[0])
@@ -3022,9 +3577,9 @@ def shoulder_bones(bone: np.ndarray, lungs: tuple | None, spacing, s: Settings) 
     if not seed.any():
         return out
     markers = np.zeros(b.shape, np.int32)
-    markers[b & ((dist <= SHOULDER_NEAR_MM) | (side <= SHOULDER_MID_MM))] = 1
+    markers[b & (by_lung | (side <= SHOULDER_MID_MM))] = 1
     markers[seed] = 2
-    del dist, seed
+    del far, by_lung, seed
     thick = ndi.distance_transform_edt(b, sampling=sps)
     ws = watershed(-thick, markers, mask=b)
     check()
@@ -3042,7 +3597,7 @@ def shoulder_bones(bone: np.ndarray, lungs: tuple | None, spacing, s: Settings) 
     spine[int(np.ceil((hi + 20.0 / spacing[0]) / f[0])):] = False
     del markers
     if spine.any() and ok.any():
-        near_spine = ndi.distance_transform_edt(~spine, sampling=sps) <= SHOULDER_SPINE_MM
+        near_spine = ~_farther_than(~spine, SHOULDER_SPINE_MM, sps)
         ok[1:] &= ~_labels_hit(lab, n, near_spine)
     return _block_full(ok[lab], f, bone.shape) & bone
 
@@ -3064,15 +3619,16 @@ def loose_organs(bone: np.ndarray, hu: np.ndarray, body: np.ndarray, spacing) ->
     b = _block_any(bone, f)
     ml = float(np.prod(sps)) / 1000.0
     # (where the scan ends is no surface: a bone cut there doesn't get thinner)
-    thick = ndi.distance_transform_edt(np.pad(b, 1, mode="edge"), sampling=sps)[1:-1, 1:-1, 1:-1]
+    thick = np.pad(b, 1, mode="edge")
     every, faces = np.ones((3, 3, 3), bool), ndi.generate_binary_structure(3, 1)
-    core, n = ndi.label(thick >= ORGAN_CORE_MM, structure=every)
+    core, n = ndi.label(_farther_than(thick, ORGAN_CORE_MM, sps, True)[1:-1, 1:-1, 1:-1], structure=every)
     if n < 2:
         return out
     size = np.bincount(core.ravel(), minlength=n + 1) * ml
     size[0] = 0
-    most = np.concatenate([[0.0], np.asarray(ndi.maximum(thick, core, np.arange(1, n + 1)))])
-    maybe = np.nonzero((most >= ORGAN_THICK_MM) & (size >= ORGAN_ML * 0.3))[0]
+    very = np.r_[False, _labels_hit(core, n, _farther_than(thick, ORGAN_THICK_MM, sps, True)[1:-1, 1:-1, 1:-1])]
+    del thick
+    maybe = np.nonzero(very & (size >= ORGAN_ML * 0.3))[0]
     maybe = [int(i) for i in maybe if i != int(size.argmax())]
     if not maybe:
         return out
@@ -3091,7 +3647,7 @@ def loose_organs(bone: np.ndarray, hu: np.ndarray, body: np.ndarray, spacing) ->
         w = tuple(slice(max(0, a.start - p), min(a.stop + p, b.shape[j])) for j, (a, p) in enumerate(zip(objs[i - 1], wide)))
         c = core[w]
         mine = (b[w] & ((c == i) | (c == 0))
-                & (ndi.distance_transform_edt(c != i, sampling=sps) <= ORGAN_CORE_MM + 0.5 * max(sps)))
+                & ~_farther_than(c != i, ORGAN_CORE_MM + 0.5 * max(sps), sps))
         if mine.sum() * ml < ORGAN_ML:
             continue
         zs = np.nonzero(mine.any((1, 2)))[0]
@@ -3105,7 +3661,8 @@ def loose_organs(bone: np.ndarray, hu: np.ndarray, body: np.ndarray, spacing) ->
         if (ring & others).sum() > ORGAN_TOUCH * ring.sum():
             continue
         apart = others & ~ndi.binary_dilation(mine, iterations=2)
-        if apart.any() and np.median(ndi.distance_transform_edt(~apart, sampling=sps)[mine]) < ORGAN_GAP_MM:
+        if apart.any() and _median_under(_farther_than(~apart, ORGAN_GAP_MM, sps, True)[mine], ORGAN_GAP_MM,
+                                         lambda: ndi.distance_transform_edt(~apart, sampling=sps)[mine]):
             continue
         if _in_line(mine, others, others, 0.0, sps):
             continue
@@ -3139,7 +3696,7 @@ def loose_dye(bone: np.ndarray, cart: np.ndarray, body: np.ndarray, spacing, s: 
     lab, n = ndi.label(bone, structure=np.ones((3, 3, 3), bool))
     if n < 2:
         return out
-    ml = np.bincount(lab.ravel(), minlength=n + 1) * (np.prod(spacing) / 1000.0)
+    ml = _count(lab, n) * (np.prod(spacing) / 1000.0)
     big = ml >= s.skeleton_min_ml
     big[0] = False
     small = np.nonzero(~big[1:])[0] + 1
@@ -3147,12 +3704,19 @@ def loose_dye(bone: np.ndarray, cart: np.ndarray, body: np.ndarray, spacing, s: 
         return out
     skeleton = big[lab]
     f, sps = _grid(spacing)
-    to_skel = ndi.distance_transform_edt(~_block_any(skeleton, f), sampling=sps)
+    coarse = ~_block_any(skeleton, f)
+    away = _farther_than(coarse, s.dye_gap_mm, sps, True)
+
+    @cache
+    def to_skel():
+        return ndi.distance_transform_edt(coarse, sampling=sps)
     bd = _block_any(body, f)
-    depth = np.zeros(bd.shape, np.float32)      # how far under the skin, within each slice
-    for z in range(bd.shape[0]):
-        if bd[z].any():
-            depth[z] = ndi.distance_transform_edt(bd[z], sampling=sps[1:])
+    depth = np.zeros(bd.shape, np.float32)      # how far under the skin, within each slice: at the small pieces
+    for z, spots in enumerate(_block_any(bone & ~skeleton, f)):
+        if spots.any():
+            check()
+            y, x = np.nonzero(spots)
+            depth[z, y, x] = _depth_at(bd[z], y, x, sps[1:])
     # cartilage that reaches the skeleton (real costal cartilage)
     anchored = np.zeros_like(cart)
     box = _bbox(cart, int(np.ceil(s.cart_touch_mm / min(spacing))) + 2, cart.shape)
@@ -3171,7 +3735,8 @@ def loose_dye(bone: np.ndarray, cart: np.ndarray, body: np.ndarray, spacing, s: 
         piece = lab[sl] == i
         zz, yy, xx = np.nonzero(piece)
         at = ((zz + sl[0].start) // f[0], (yy + sl[1].start) // f[1], (xx + sl[2].start) // f[2])
-        if np.median(depth[at]) < s.dye_depth_mm or np.median(to_skel[at]) < s.dye_gap_mm:
+        if np.median(depth[at]) < s.dye_depth_mm or \
+                _median_under(away[at], s.dye_gap_mm, lambda: to_skel()[at]):
             continue
         sl2 = tuple(slice(max(a.start - p, 0), a.stop + p) for a, p in zip(sl, pad))
         p2 = lab[sl2] == i
@@ -3206,7 +3771,7 @@ def _loose_in_lungs(bone: np.ndarray, rest: np.ndarray, air: np.ndarray, spacing
     out = np.zeros_like(bone)
     lab, k = ndi.label(rest, structure=np.ones((3, 3, 3), bool))
     if k > 1:
-        ml = np.bincount(lab.ravel(), minlength=k + 1) * (np.prod(spacing) / 1000.0)
+        ml = _count(lab, k) * (np.prod(spacing) / 1000.0)
         ball = _ball(_mm_to_vox(2.0, spacing))
         pad = np.array(ball.shape) // 2 + 1
         objs = ndi.find_objects(lab)
@@ -3242,7 +3807,7 @@ def _shells_in_blood(out: np.ndarray, bone: np.ndarray, hu: np.ndarray, spacing,
     if not k:
         return whole_back
     check()
-    keep = np.bincount(lab.ravel(), minlength=k + 1) * float(np.prod(spacing)) / 1000.0 >= CONTRAST_BACK_ML
+    keep = _count(lab, k) * float(np.prod(spacing)) / 1000.0 >= CONTRAST_BACK_ML
     keep[1:] |= _labels_hit(lab, k, ndi.binary_dilation(bone & ~out, iterations=2))
     keep[0] = False
     for i, sl in enumerate(ndi.find_objects(lab), 1):
@@ -3295,7 +3860,6 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
 
     Works on a coarse copy (about GRID_MM) to stay quick, measuring brightness at full
     size. Returns the voxels of `bone` to leave out."""
-    from skimage.morphology import h_maxima
     from skimage.segmentation import watershed
     log = log or (lambda *a: None)
     out = np.zeros_like(bone)
@@ -3306,20 +3870,20 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
     raw = hu if raw is None else raw
     f, sps = _grid(spacing)
     b = _block_any(bone, f)
-    d = ndi.distance_transform_edt(b, sampling=sps).astype(np.float32)
+    d = _depth(b, sps)
     r_min = s.contrast_min_mm / 2.0
     if d.max() < r_min:
         return out
-    peaks = h_maxima(d, CONTRAST_SPLIT_MM)
-    markers, n = ndi.label(peaks & (d >= 2.0), structure=np.ones((3, 3, 3), bool))
+    markers, n = ndi.label(_peaks(d, CONTRAST_SPLIT_MM, 2.0), structure=np.ones((3, 3, 3), bool))
     if n == 0:
         return out
-    del peaks
     ws = watershed(-d, markers, mask=b)
     check()
     del markers
     ids = np.arange(1, n + 1)
-    peak = np.asarray(ndi.maximum(d, ws, ids))
+    numbered = ws > 0                           # (looked at alone: the rest is most of the scan)
+    peak = np.asarray(ndi.maximum(d[numbered], ws[numbered], ids))
+    del numbered
     thick = np.concatenate([[False], peak >= r_min])
     lo, hi = lungs[1]
     xs = np.nonzero(lungs[0][lo:hi].any(axis=(0, 1)))[0]
@@ -3347,13 +3911,12 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
         fs = tuple(slice(a.start * k, min(a.stop * k, bone.shape[j])) for j, (a, k) in enumerate(zip(sl, f)))
         shp = tuple(a.stop - a.start for a in fs)
         bf = bone[fs]
-        df = ndi.distance_transform_edt(bf, sampling=spacing)
         hf = hu[fs]
         cf = core.repeat(f[0], 0).repeat(f[1], 1).repeat(f[2], 2)[:shp[0], :shp[1], :shp[2]]
         nf = near.repeat(f[0], 0).repeat(f[1], 1).repeat(f[2], 2)[:shp[0], :shp[1], :shp[2]]
         mine_f = _block_full(mine, f, shp)
-        inside = hf[cf & (df >= 0.5 * r)]
-        rim = hf[nf & (df >= 0.7) & (df < 2.0)]       # just inside the edge: the hard shell, if any
+        inside = hf[cf & _farther_than(bf, 0.5 * r, spacing, True)]
+        rim = hf[nf & _farther_than(bf, 0.7, spacing, True) & ~_farther_than(bf, 2.0, spacing, True)]       # just inside the edge: the hard shell, if any
         if inside.size < 20 or rim.size < 20:
             continue
         mid[i] = float(np.median(inside))
@@ -3361,7 +3924,7 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
         rescued[i] = blood[i]
         stream = blood[i] and _undiluted(raw[fs][mine_f & bf], fs[0], (lo, hi))
         for a, e in CONTRAST_SHELL_MM if blood[i] and not stream else ():
-            layer = hf[nf & (df >= a) & (df < e)]
+            layer = hf[nf & _farther_than(bf, a, spacing, True) & ~_farther_than(bf, e, spacing, True)]
             if layer.size >= 20 and float(np.median(layer)) > mid[i] + CONTRAST_SHELL_HU:
                 blood[i] = False
         # a joint's round head has a thin shell, all in the blurred edge: its hard bits still show (in a part as
@@ -3434,10 +3997,10 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
         top = float(np.median(blood_mids))
         cut = (top + float(np.median(bone_mids))) / 2.0
         box = _bbox(bone, 2, bone.shape)
-        hs = accelerate.gaussian_filter(hu[box], [1.0 / v for v in spacing])
+        hs = _blur(hu[box], [1.0 / v for v in spacing])
         # never along the edge of the bone: that is where a bone's bright hard shell is
-        edge_mm = ndi.distance_transform_edt(bone[box], sampling=spacing).astype(np.float32)
-        band = (edge_mm >= CONTRAST_DEEP_MM) & (hs >= cut) & (hs <= top + (top - cut))
+        deep = _farther_than(bone[box], _rounds_to(CONTRAST_DEEP_MM), spacing, True)      # (measured in float32)
+        band = deep & (hs >= cut) & (hs <= top + (top - cut))
         cand = band.copy()
         # ...and only where it is as smooth as blood: the spongy inside of a bone is mottled
         h = hu[box].astype(np.float32)
@@ -3457,11 +4020,11 @@ def contrast_blood(bone: np.ndarray, hu: np.ndarray, lungs: tuple | None, spacin
                                        mask=band) & ~out[box]
             # the outer few mm of those vessels, where they fade into the tissue around them
             # (not a bright bone shell they lie against)
-            more |= (_grow(more, CONTRAST_DEEP_MM + 0.5, spacing) & bone[box] & (edge_mm < CONTRAST_DEEP_MM)
+            more |= (_grow(more, CONTRAST_DEEP_MM + 0.5, spacing) & bone[box] & ~deep
                      & (hs <= top + (top - cut)) & ~out[box])
             out[box] |= more
             del more
-        del hs, cand, lab, edge_mm, band
+        del hs, cand, lab, deep, band
     out &= ~_shells_in_blood(out, bone, hu, spacing, limit, raw, (lo, hi))
     out |= _loose_in_lungs(bone, bone & ~out, lungs[0], spacing, s)
     log(f"Left out {out.sum() * np.prod(spacing) / 1000.0:.0f} ml of blood made bright by contrast dye "
@@ -3514,14 +4077,17 @@ def _muscle_unevenness(hu: np.ndarray, bone: np.ndarray, spacing) -> float | Non
     """_unevenness of this scan's own muscle and organs (20 to 110 HU, no fat or bone near), on
     slices about 6 mm apart: how uneven something with no structure of its own looks in this scan."""
     k = [1] + [max(1, int(round(2.0 / v))) * 2 + 1 for v in spacing[1:]]
-    found = []
-    for z in range(0, hu.shape[0], max(1, int(round(6.0 / spacing[0])))):
-        check()
+    slices = range(0, hu.shape[0], max(1, int(round(6.0 / spacing[0]))))
+    found = [None] * len(slices)
+
+    def measure(i):
+        z = slices[i]
         h = _despeckled(hu, (slice(z, z + 1), slice(0, hu.shape[1]), slice(0, hu.shape[2])))
         mu = ndi.uniform_filter(h, k)
         soft = (mu > 20) & (mu < 110) & (ndi.minimum_filter(h, k) > -20)
         soft[0] &= ~ndi.binary_dilation(bone[z], iterations=2)
-        found.append(_unevenness(h, spacing)[soft])
+        found[i] = _unevenness(h, spacing)[soft]
+    _share_out(lambda a, b: [measure(i) for i in range(a, b)], len(slices), 1)
     found = np.concatenate(found)
     return float(np.median(found)) if found.size >= 1000 else None
 
@@ -3585,7 +4151,6 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
     Returns the voxels of `bone` to leave out."""
     import heapq
 
-    from skimage.morphology import h_maxima
     from skimage.segmentation import watershed
     log = log or (lambda *a: None)
     whole = np.zeros_like(bone)
@@ -3598,7 +4163,7 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
     bone, hu, out = bone[box], hu[box], whole[box]      # (out is a view: filling it fills whole)
     f, sps = _grid(spacing)
     b = _block_any(bone, f)
-    d = ndi.distance_transform_edt(b, sampling=sps).astype(np.float32)
+    d = _depth(b, sps)
     thick = s.contrast_min_mm / 2.0
     if d.max() < thick:
         return whole
@@ -3606,12 +4171,14 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
     if muscle is None:
         return whole
     muscle = max(muscle, 0.5)
-    markers, n = ndi.label(h_maxima(d, CONTRAST_SPLIT_MM) & (d >= 2.0), structure=np.ones((3, 3, 3), bool))
+    markers, n = ndi.label(_peaks(d, CONTRAST_SPLIT_MM, 2.0), structure=np.ones((3, 3, 3), bool))
     if n == 0:
         return whole
     ws = watershed(-d, markers, mask=b)
     del markers
-    peak = np.concatenate([[0.0], np.asarray(ndi.maximum(d, ws, np.arange(1, n + 1)))])
+    numbered = ws > 0
+    peak = np.concatenate([[0.0], np.asarray(ndi.maximum(d[numbered], ws[numbered], np.arange(1, n + 1)))])
+    del numbered
     del d
     objs = ndi.find_objects(ws)
     vox_ml = float(np.prod(spacing)) / 1000.0
@@ -3632,10 +4199,15 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
         fs, mine = part(i, pad)
         h = _despeckled(hu, fs)
         # how deep each voxel lies; where the scan ends is no surface
-        depth = ndi.distance_transform_edt(np.pad(bone[fs], 1, mode="edge"), sampling=spacing)[1:-1, 1:-1, 1:-1]
-        deep = mine & (depth >= DYE_INNER_MM[0])
-        inside = h[deep & (depth < DYE_INNER_MM[1])]
-        shell = [h[mine & (depth >= lo) & (depth < hi)] for lo, hi in DYE_SHELL_MM]
+        around = np.pad(bone[fs], 1, mode="edge")
+
+        @cache
+        def below(mm):
+            """What lies at least mm deep."""
+            return _farther_than(around, mm, spacing, True)[1:-1, 1:-1, 1:-1]
+        deep = mine & below(DYE_INNER_MM[0])
+        inside = h[deep & ~below(DYE_INNER_MM[1])]
+        shell = [h[mine & below(lo) & ~below(hi)] for lo, hi in DYE_SHELL_MM]
         shell = [float(np.median(q)) for q in shell if q.size >= 20]
         if inside.size < 20 or not shell:
             return
@@ -3656,7 +4228,7 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
             state[i] = 2 if alike and rise <= 0 else 1
             if state[i] == 2:
                 spotted.append(i)
-        elif alike and np.percentile(h[mine & (depth >= DYE_SHELL_MM[1][0])], 10) >= DYE_DARK_HU:
+        elif alike and np.percentile(h[mine & below(DYE_SHELL_MM[1][0])], 10) >= DYE_DARK_HU:
             state[i] = 2
             if peak[i] >= thick:
                 if level[i] <= DYE_MAX_HU and (dye_seen or rise <= 0):
@@ -3763,7 +4335,7 @@ def dye_filled_parts(bone: np.ndarray, hu: np.ndarray, spacing, s: Settings, noi
     lab, k = ndi.label(hard, structure=np.ones((3, 3, 3), bool))
     if k:
         check()
-        keep = np.bincount(lab.ravel(), minlength=k + 1) * vox_ml >= DYE_BACK_ML
+        keep = _count(lab, k) * vox_ml >= DYE_BACK_ML
         keep[1:] |= _labels_hit(lab, k, ndi.binary_dilation(bone & ~out, iterations=2))
         keep[0] = False
         back = keep[lab]
@@ -3834,7 +4406,7 @@ def without_skin_bits(bone: np.ndarray, body: np.ndarray, spacing, big_ml: float
     for k in np.unique(z):
         check()
         here = z == k
-        deep[here] = ndi.distance_transform_edt(np.pad(body[k], 1), sampling=spacing[1:])[1:-1, 1:-1][y[here], x[here]]
+        deep[here] = _depth_at(np.pad(body[k], 1), y[here] + 1, x[here] + 1, spacing[1:])
     at_skin = np.concatenate([[False], ndi.median(deep, lab[small], np.arange(1, n + 1)) < SKIN_BITS_MM])
     return bone & ~at_skin[lab]
 
@@ -3861,13 +4433,17 @@ def deep_in_cage(bone: np.ndarray, limits: tuple | None, spacing, inset_mm: floa
     b = _block_any(bone, f)
     half, up = (max(1, int(round(v / sps[0]))) for v in (10.0, above_mm))
     deep = np.zeros(b.shape, bool)
-    for k in range(z0 // f[0], min(b.shape[0], -(-z1 // f[0]))):
-        sl = b[max(0, k - half):k + up + 1].any(0)
-        if sl.sum() < 10:
-            continue
-        check()
-        hull = convex_hull_image(sl)
-        deep[k] = ndi.distance_transform_edt(hull, sampling=sps[1:]) > inset_mm
+    first = z0 // f[0]
+
+    def work(lo, hi):
+        for k in range(first + lo, first + hi):
+            sl = b[max(0, k - half):k + up + 1].any(0)
+            if sl.sum() < 10:
+                continue
+            check()
+            hull = convex_hull_image(sl)
+            deep[k] = ndi.distance_transform_edt(hull, sampling=sps[1:]) > inset_mm
+    _share_out(work, max(0, min(b.shape[0], -(-z1 // f[0])) - first))
     return _block_full(deep, f, bone.shape)
 
 
@@ -3911,12 +4487,43 @@ def lower_ribs_range(hu: np.ndarray, body: np.ndarray, spacing,
     return lo, hi
 
 
+CUT_NOTE = ("The program left out cartilage at the dark spots in cartilage_cuts. Some may be sound cartilage. The dark spots in "
+            "cartilage_dark_not_cut were left as found, because the scan doesn't settle them. Other gaps may still be hidden, "
+            "even outside the marked spots. Compare the model with the slices.")
+
+
+def cut_report(cuts: list, unsure: list) -> dict:
+    """What report.json says about the cartilage left out, and the dark spots left as found. The note is always there: no
+    list, empty or not, says that every gap was seen."""
+    return {"cartilage_cuts": cuts, "cartilage_dark_not_cut": unsure, "cartilage_cuts_note": CUT_NOTE}
+
+
+def dark_places(vox: np.ndarray, spacing) -> list:
+    """Each separate place among these voxels (N, 3): its middle, the ml and how far it reaches, biggest first. Crumbs no
+    more than about 4 mm apart are one place, so the count means something."""
+    if not len(vox):
+        return []
+    pad = np.ceil(_mm_to_vox(2.0, spacing)).astype(int)
+    at = tuple((vox - vox.min(0) + pad).T)
+    where = np.zeros(np.ptp(vox, axis=0) + 1 + 2 * pad, bool)
+    where[at] = True
+    number, places = ndi.label(_grow(where, 2.0, spacing), np.ones((3, 3, 3), bool))[0][at], []
+    order = np.argsort(number, kind="stable")
+    for at in np.split(vox[order], np.flatnonzero(np.diff(number[order])) + 1):
+        middle = at[np.argmin((((at - at.mean(0)) * spacing) ** 2).sum(1))]      # (a voxel of the place itself)
+        size = np.linalg.norm((np.ptp(at, axis=0) + 1) * spacing)
+        places.append({"at_voxel": [int(v) for v in middle], "ml": round(float(len(at) * np.prod(spacing) / 1000), 3),
+                       "size_mm": round(float(size), 1)})
+    return sorted(places, key=lambda p: -p["ml"])
+
+
 def segment(hu: np.ndarray, spacing, s: Settings | None = None,
             z_range: tuple[int, int] | None = None, seeds_vox: list | None = None,
             log=None, progress=None, description: str = "", peek=None) -> dict:
     """Run the full CT pipeline. Returns masks for 'bone' and 'cartilage', a
-    list of the gaps in bone that were joined under 'repairs', and the short gaps in the
-    cartilage, all left open, under 'cartilage_gaps_open'.
+    list of the gaps in bone that were joined and of the places where cartilage was left out
+    under 'repairs' (see cut_report), and the short gaps in the cartilage, all left open,
+    under 'cartilage_gaps_open'.
 
     progress(done, text), if given, is called as each step starts: done is the
     rough share of the work finished (0 to 1), text names the step. It may raise
@@ -4149,6 +4756,14 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         cart = np.zeros_like(cart)
         cart[box] = c3
         del band, c3, e3, t3
+    # The blurred copies fill in a gap of a few mm, and the edges are traced into it from both sides: the scan decides
+    unsure = np.zeros_like(cart)
+    dark = bands.gaps_through(hu, cart, bone | dropped, tissue, spacing, unsure)
+    cut_vox, unsure_vox = np.argwhere(dark).astype(np.int32), np.argwhere(unsure).astype(np.int32)
+    del unsure
+    if dark.any():
+        cart &= ~dark
+        log(f"Left {dark.sum() * vox_ml:.2f} ml out of the cartilage at dark spots that look like gaps")
     show(bone=bone, cartilage=cart)
     followed_ml = 0.0
     if s.follow_faint:
@@ -4156,7 +4771,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         step(0.66, "Following faint cartilage from the ends of the ribs")
         z0, z1, x0, x1 = limits or (0, hu.shape[0], 0, hu.shape[2])
         cage = np.s_[z0:z1, :_front_limit(body), x0:x1]
-        may = tissue[cage] & body[cage]
+        may = tissue[cage] & body[cage] & ~dark[cage]
         if inside is not None:
             may &= ~inside[cage]
         big = _big_pieces(bone, spacing, s.skeleton_min_ml)[cage]
@@ -4166,6 +4781,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         followed_ml = round(float(more.sum() * vox_ml), 1)
         del may, big, more
         show(bone=bone, cartilage=cart)
+    del dark
     repairs = {"bone": []}
     step(0.7, "Joining short gaps in bone and checking the cartilage for gaps")
     if s.bridge_bone_mm > 0:
@@ -4335,7 +4951,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     if drop.any():
         bone &= ~drop
         fixes[drop] = 0
-        again = cartilage_under_walls(drop, cart, bone, med, spacing, max(cart_level, edge_level), s.cart_hi_hu)
+        again = cartilage_under_walls(drop, cart, bone, med, max(cart_level, edge_level), s.cart_hi_hu)
         cart |= again
         walls_out = {"ml": round(float(drop.sum() * vox_ml), 3), "cartilage_ml": round(float(again.sum() * vox_ml), 3)}
         log(f"Left out {walls_out['ml']:.2f} ml of thin wall with no marrow behind it. {walls_out['cartilage_ml']:.2f} ml of "
@@ -4397,7 +5013,19 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     log(f"As found: {as_found['inferred_ml']:.0f} ml of marrow space inside seen bone is colored in (inferred from the "
         f"bone round it, not seen itself). {as_found['left_out_ml']:.0f} ml of other filled bone is left out; it meets open "
         f"tissue at {as_found['openings']} place(s)")
+    # No cut is silent: each is listed, and so is each place left as it was because the scan doesn't settle it
+    lo, hi, _ = kept.indices(len(cart))
+    cut_vox, unsure_vox = (v[(v[:, 0] >= lo) & (v[:, 0] < hi)] for v in (cut_vox, unsure_vox))
+    at = tuple(cut_vox.T)
+    cut_vox = cut_vox[~(bone[at] | cart[at] | discs[at] | calc[at] | metal[at])]
+    unsure_vox = unsure_vox[cart[tuple(unsure_vox.T)]]
+    repairs["cartilage_cut"], not_cut = dark_places(cut_vox, spacing), dark_places(unsure_vox, spacing)
+    if len(cut_vox) or len(unsure_vox):
+        log(f"Cartilage left out at {len(repairs['cartilage_cut'])} dark spot(s); {len(not_cut)} more left as found, because "
+            "the scan doesn't settle them")
     return {"bone": bone, "cartilage": cart, "discs": discs, "calcium": calc, "metal": metal, "metal_info": metal_info,
+            # where the scan looks dark in the cartilage: cut there, or left as found. (N, 3) z/y/x voxels, and the places left
+            "cut_voxels": cut_vox, "unsure_voxels": unsure_vox, "cartilage_dark_not_cut": not_cut,
             # metal at the skin or outside the body (skin markers, ECG leads): (N, 3) z/y/x voxels
             "skin_metal": skin_vox,
             # possible skin markers that aren't metal (oil capsules, plastic markers): (N, 3) z/y/x voxels

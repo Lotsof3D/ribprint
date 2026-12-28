@@ -28,9 +28,21 @@ const COLORS = { 1: [79, 163, 255], 2: [242, 201, 76], 3: [242, 153, 74], 4: [22
   // scan, and the marrow space inside found bone (13) is colored in by the program.
   // 13 is deep blue: lime ran into cartilage and fitted discs with red-green color blindness, and they meet at the rib ends
   11: [168, 85, 247], 12: [34, 197, 94], 13: [0, 0, 160], 14: [0, 229, 192],
-  15: [244, 114, 182], 16: [255, 176, 32], 17: [167, 139, 250] };
+  15: [244, 114, 182], 16: [255, 176, 32], 17: [167, 139, 250],
+  // both models: cartilage left out at a dark spot, and dark spots left as found
+  18: [255, 255, 255], 19: [0, 0, 0] };
 // a code this page has no color for: still drawn, never hidden, and named in the key under the slices
 const OTHER_COLOR = [150, 90, 40];
+// dark spots in the cartilage, said after every search. The last line is always there: no list says that every gap was seen
+const cutWords = x => {
+  if (x.dark_unknown) return " The number of dark spots in the cartilage couldn't be brought up to date, so it isn't given. Check the slices with “show automatic fixes” checked. Other gaps may still be hidden, even outside the marked spots.";
+  const cut = (x.cartilage_cuts || []).length, unsure = (x.cartilage_dark_not_cut || []).length;
+  return (cut ? ` The program left out cartilage at ${cut} dark spot(s). Some may be sound cartilage.` : "") +
+    (unsure ? ` ${unsure} dark spot(s) in the cartilage were left as found, because the scan doesn't settle them.` : "") +
+    (cut || unsure ? ` With “show automatic fixes” checked, the slices show ${[cut && "what was left out in white", unsure && "the spots left as found in black"].filter(Boolean).join(" and ")}. ` +
+      "Compare them with the scan, colors off. Other gaps may still be hidden, even outside the marked spots." :
+      " Gaps in the cartilage may still be hidden, even though no dark spot is marked.");
+};
 // found on the skin, never part of the model: metal (purple) and possible markers that aren't metal (teal)
 const SKIN_NAMES = ["skin_metal", "skin_markers"];
 // every scan starts with the model as found. It can print badly and look broken: said in step 4 and again at the export button
@@ -53,7 +65,7 @@ let pieces3d = { gen: -1, names: [], ml: [] };   // the separate bones of the 3D
 // skinMm (with it), preview }. After an export only the size of what was saved is known.
 let printSize = null;
 // goes up whenever the print size shown stops holding (an edit, a height change, another model...).
-// A preview or an export started before that never brings its size back (see sizeFrom).
+// A preview or an export started before that never brings its size back.
 let sizeGen = 0, jobSizeGen = 0;
 function dropSize() { printSize = null; sizeGen++; }
 
@@ -453,7 +465,7 @@ async function afterJob(s) {
     const gaps = (open ? ` ${open} short cartilage gap(s) were left open.` : "") +
       (joined ? ` ${joined} bone gap(s) were joined` + (asFound() ? " in the model with the automatic fixes, and are open in this one." :
         " (green on the slices with “show automatic fixes” checked).") : "") +
-      (open || joined ? " A gap can be real, or faint tissue the scan didn't show, so compare the model with the slices. " + GAP_WHY : "");
+      (open || joined ? " A gap can be real, or faint tissue the scan didn't show, so compare the model with the slices. " + GAP_WHY : "") + (cutSaid = cutWords(x));
     const nj = (x.spine_joints || []).length, thinDiscs = (x.spine_joints || []).filter(j => j.seen === "line").length;
     const spineNote = (nj ? ` Found ${nj} joint(s) between vertebrae` +
       (thinDiscs ? `, ${thinDiscs} of them with a disc too thin to show as a gap (drawn from its dark line on the scan)` : "") + "." : "") +
@@ -631,7 +643,8 @@ function showSearchAdvice() {
   const off = (info.fix_sliders && info.fix_sliders.bone_joins_open) || 0;
   $("#searchFacts").textContent = `${grain} · ${status} · ${x.loose_cartilage_count} loose pieces` +
     (search.followed_faint_ml ? ` · ${search.followed_faint_ml} ml of faint cartilage followed from the ribs` : "") +
-    ` · ${open} short cartilage gap(s) left open · ` + (asFound() && joins ? "in the model with the fixes, " : "") +
+    ` · ${open} short cartilage gap(s) left open · ` + (x.dark_unknown ? "number of dark spots in the cartilage unknown · " :
+    `cartilage left out at ${(x.cartilage_cuts || []).length} dark spot(s), ${(x.cartilage_dark_not_cut || []).length} more left as found · `) + (asFound() && joins ? "in the model with the fixes, " : "") +
     `${joins - off} bone gap(s) joined` + (off ? ` and ${off} left open with the slider in step 4` : "");
   let tip;
   if (search.grainy) {
@@ -647,6 +660,27 @@ function showSearchAdvice() {
   }
   $("#searchTip").textContent = tip;
   $("#gapWhy").textContent = GAP_WHY;
+}
+
+// The dark spots counted are the ones in the slices kept and not edited by hand, so ask again once the app has such a change
+let countsAsked = 0, cutSaid = "";      // cutSaid: the words on them in the summary of the last search
+function sayCounts() {         // the search's own words too: the ones on screen and the ones still to be repeated
+  if (!cutSaid || !st.hasLabels) return;
+  const now = cutWords(st.info.extra), log = $("#log");
+  if (log.textContent.includes(cutSaid)) log.title = log.textContent = log.textContent.replace(cutSaid, now);
+  st.summary = st.summary.replace(cutSaid, now); cutSaid = now;
+}
+async function refreshCounts() {
+  const asked = ++countsAsked;
+  if (!st.info || !st.hasLabels) return;
+  try {
+    const r = await api("dark_spots");
+    if (asked !== countsAsked || !st.info) return;
+    Object.assign(st.info.extra, r, { dark_unknown: false }); showSearchAdvice(); sayCounts();
+  } catch (e) {        // no answer: an old number is never left standing
+    if (asked !== countsAsked || !st.info) return;
+    st.info.extra.dark_unknown = true; showSearchAdvice(); sayCounts();
+  }
 }
 
 async function loadInfo(resetPos) {
@@ -670,7 +704,8 @@ async function loadInfo(resetPos) {
   showRange();
   setModelPick();
   if (!newFix) buildFixRows();
-  $("#scanInfo").textContent = `${st.info.modality} · ${nz} slices · ${(nx * sp[2]).toFixed(0)}×${(ny * sp[1]).toFixed(0)}×${(nz * sp[0]).toFixed(0)} mm` +
+  if (newRange) refreshCounts(); else { countsAsked++; sayCounts(); }     // an older answer still on its way is dropped
+  $("#scanInfo").textContent = `${st.info.modality} · ${nz} slices of ${+sp[0].toFixed(2)} mm · ${(nx * sp[2]).toFixed(0)}×${(ny * sp[1]).toFixed(0)}×${(nz * sp[0]).toFixed(0)} mm` +
     (st.info.phi_fields ? " · patient details hidden" : "");
   enable(); refreshAll();
 }
@@ -685,7 +720,7 @@ async function loadSlice(v) {
   const asked = v.asked = (v.asked || 0) + 1;
   const fixes = st.hasLabels && $("#c_fixes").checked ? 1 : 0;   // for show only: never changes the model
   const faint = st.hasLabels && $("#c_faint").checked ? 1 : 0;
-  const buf = await api(`slice?axis=${v.axis}&i=${sliceIndex(v)}&window=${$("#window").value}&fixes=${fixes}&faint=${faint}&k=${KEY}`);
+  const buf = await api(`slice?axis=${v.axis}&i=${sliceIndex(v)}&window=${$("#window").value}&fixes=${fixes}&faint=${faint}`);
   if (asked !== v.asked) return;    // a newer slice was asked for while this one was on its way: drop it
   const dv = new DataView(buf);
   const w = dv.getUint16(0, true), h = dv.getUint16(2, true);
@@ -770,6 +805,7 @@ $("#btnInspect").onclick = async () => {
     let text = `Original scan ${value}. Before hand edits the selected model shows ${p.automatic}.`;
     if (p.edit) text += ` Hand edit shows ${p.edit}.`;
     if (p.fix) text += ` Automatic step here: ${p.fix}` + (p.fix_left_out ? " (only in the model with the automatic fixes)." : ".");
+    if (p.dark) text += ` In both models: ${p.dark}.`;
     if (p.automatic === "nothing") text += p.enclosed.length
       ? ` Bone surrounds this point in the ${p.enclosed.join(" and ")} view. The filling rules also check size and brightness.`
       : " The blue bone outline is open in all three slice views here. A continuous rim in 3D can still have a hole.";
@@ -840,7 +876,7 @@ for (const v of views) {
       const r = await api("paint", { axis: v.axis, i: sliceIndex(v), points: pts, radius_mm: parseFloat($("#s_brush").value),
         label: st.tool === "erase" ? 0 : st.label, depth: parseInt($("#s_depth").value) });
       setLog(`${st.tool === "erase" ? "Erased" : "Painted"} ${r.changed.toLocaleString()} voxels.`);
-      if (r.changed) { markStale(); enable(); }
+      if (r.changed) { markStale(); enable(); refreshCounts(); }
     } catch (err) { setLog(err.message, true); }
     refreshAll();
   };
@@ -922,9 +958,9 @@ function afterDelete(r) {
   // the 3D model hides it straight away when it was built from the same split
   if (had3d && r.gen === pieces3d.gen) viewer3d.setHidden([...viewer3d.hidden, r.piece]);
   else markStale();
-  enable(); refreshAll();
+  enable(); refreshAll(); refreshCounts();
 }
-async function show3d(r, keepCamera, gen = sizeGen) {
+async function show3d(r, keepCamera, gen) {
   if (!viewer3d) {
     viewer3d = RibViewer.create($("#c3d"), { orientation: $("#orientation"), background: [0, 0, 0] });
     viewer3d.onClick = click3d;
@@ -1021,7 +1057,7 @@ $("#btnSpecks").onclick = async () => {
     if (!ok) return;
     const done = await api("remove_specks", { max_ml: 1.0, apply: true });
     setLog(`Removed ${done.pieces} loose cartilage speck(s) (${done.ml} ml). Press Undo (Ctrl+Z) to bring them back.`);
-    markStale(); enable(); refreshAll();
+    markStale(); enable(); refreshAll(); refreshCounts();
     if (had3d) start("preview", {});
   } catch (err) { setLog(err.message, true); }
 };
@@ -1045,17 +1081,22 @@ function updatePrintSize() {
     status.textContent = "The fit check needs the print size.";
     return;
   }
+  const bed = ["X", "Y", "Z"].map(a => $("#bed" + a).valueAsNumber), bedKnown = bed.every(v => Number.isFinite(v) && v > 0);
+  const fit = bedKnown ? Math.floor(Math.min(...bed.map((v, i) => 100 * v / life[i])) + 1e-8) : 0;
+  // by itself only from the 3D preview: files already saved keep the size they were saved with
+  const auto = $("#fitAuto").checked && bedKnown;
+  if (auto && printSize.preview && fit >= +$("#s_scale").min) $("#s_scale").value = $("#v_scale").textContent = Math.min(100, fit);
   const scale = +$("#s_scale").value, size = life.map(v => v * scale / 100);
   $("#modelSize").textContent = (printSize.preview ? "Print size, from the 3D preview: " : "Print size: ") +
     size.map(v => v.toFixed(0)).join(" × ") + " mm (width × depth × height)" +
-    (withSkin ? ", with the markers and metal on the skin" : "");
-  const bed = ["X", "Y", "Z"].map(a => $("#bed" + a).valueAsNumber);
-  if (!bed.every(v => Number.isFinite(v) && v > 0)) { status.textContent = "Enter all three sizes to check."; return; }
+    (withSkin ? ", with the markers and metal on the skin" : "") +
+    (auto && printSize.preview && scale < 100 && fit >= scale ? `. Shrunk to ${scale}% of life size to fit your printer` : "");
+  if (!bedKnown) { status.textContent = "Enter all three sizes to check."; return; }
   const over = ["width", "depth", "height"].filter((_, i) => size[i] > bed[i] + 1e-8);
   if (!over.length) { status.textContent = "Fits standing as it is. Check in your slicer too."; return; }
   status.classList.add("err");
   status.textContent = "Too big for this printer: " + over.join(", ") + ".";
-  const fit = Math.floor(Math.min(...bed.map((v, i) => 100 * v / life[i])) + 1e-8);
+  if (auto) $("#modelSize").textContent += ". Too big for your printer";      // the box with the check may be closed
   if (fit < +$("#s_scale").min) { status.textContent += " Try turning it in your slicer, or printing it in parts."; return; }
   button.textContent = `Shrink every part together to ${fit}%`;
   button.hidden = false; button.disabled = st.busy;
@@ -1067,6 +1108,9 @@ function hasSkinMetal() {
   const x = st.hasLabels && st.info && st.info.extra;
   return !!(x && ((x.metal && x.metal.skin_pieces > 0) || (x.skin_markers && x.skin_markers.pieces > 0)));
 }
+function setFitAuto(on) { $("#fitAuto").checked = on; api("settings", { fit_auto: on ? "on" : "off" }).catch(() => {}); }
+$("#fitAuto").addEventListener("change", () => { setFitAuto($("#fitAuto").checked); updatePrintSize(); });
+$("#s_scale").addEventListener("input", () => { if ($("#fitAuto").checked) setFitAuto(false); });      // a size set by hand stays
 for (const id of ["#bedX", "#bedY", "#bedZ", "#s_scale"]) $(id).addEventListener("input", updatePrintSize);
 $("#printSkin").addEventListener("change", updatePrintSize);
 for (const id of ["#bedX", "#bedY", "#bedZ"]) $(id).addEventListener("change", () => {
@@ -1077,6 +1121,7 @@ for (const id of ["#bedX", "#bedY", "#bedZ"]) $(id).addEventListener("change", (
 api("settings").then(s => {
   const bed = ((s && s.printer_bed) || "").split("x").map(Number);
   if (bed.length === 3) ["X", "Y", "Z"].forEach((a, i) => { $("#bed" + a).value = bed[i]; });
+  $("#fitAuto").checked = !!s && s.fit_auto === "on";
   updatePrintSize();
 }).catch(() => {});
 
@@ -1256,7 +1301,7 @@ async function undo() {
       if (r.piece && had3d && r.gen === pieces3d.gen && viewer3d.hidden.has(r.piece)) {
         const h = new Set(viewer3d.hidden); h.delete(r.piece); viewer3d.setHidden([...h]);
       } else markStale();
-      enable();
+      enable(); refreshCounts();
     }
     refreshAll();
   } catch (e) { setLog(e.message, true); }
@@ -1265,7 +1310,7 @@ $("#btnUndo").onclick = undo;
 document.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && document.activeElement.tagName !== "INPUT") { e.preventDefault(); if (st.hasLabels) undo(); } });
 $("#btnClear").onclick = async () => {
   if (!(await ask("Remove every hand edit and go back to the automatic result?", "", false))) return;
-  await api("clear_edits", {}); setLog("All hand edits removed."); markStale(); enable(); refreshAll();
+  await api("clear_edits", {}); setLog("All hand edits removed."); markStale(); enable(); refreshAll(); refreshCounts();
 };
 function showRange() {
   if (!st.info) return;
@@ -1290,6 +1335,7 @@ function sendRange() {         // one at a time, so the last height set is the o
       await api("range", range).catch(e => setLog(e.message, true));
     }
     rangeSending = null;
+    refreshCounts();
   })();
   return rangeSending;
 }

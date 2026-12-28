@@ -184,6 +184,19 @@ def slice_warnings(files) -> list:
             "for a new copy."]
 
 
+SHARP_MM = 1.25               # what ribprint works best with
+ROUGHER_MM = 1.6              # said before the search from here on: 1.5 mm scans are what most of the testing was done on
+
+
+def sharpness_note(slice_mm: float) -> list[str]:
+    """Said as soon as a scan is open, before anyone waits for a search that a thinner series would do better."""
+    if not slice_mm > ROUGHER_MM:
+        return []
+    return [f"The slices of this scan are {slice_mm:.1f} mm apart. ribprint works best with sharp scans "
+            f"({SHARP_MM:g} mm or thinner). This one still runs, but the model comes out rougher: thin cartilage and "
+            "small gaps can be missed or joined. If the scan came with a thinner soft-tissue series, open that one instead."]
+
+
 def list_series(folder: str) -> list[dict]:
     """List scans with the suggested series first. Opening a single file bypasses ranking."""
     if is_volume_file(folder):

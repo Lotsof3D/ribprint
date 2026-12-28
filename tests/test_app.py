@@ -45,9 +45,8 @@ def check_slice_map_and_specks(s, parts):
     import base64, gzip, struct
     lab0 = s.labels().copy()
     lo, hi = s.z_range
-    off, shift = s._screen
     # a click on the 3D model finds its slices with this map
-    assert s.preview_info["slice_map"] == {"offset_zyx": off.tolist(), "shift_xyz": shift.tolist()}
+    off, shift = (np.array(s.preview_info["slice_map"][k]) for k in ("offset_zyx", "shift_xyz"))
 
     def drawn_at(mask):          # where the preview draws these voxels, mm
         zyx = np.argwhere(mask).astype(float)
@@ -361,8 +360,10 @@ def test_theme_setting_is_remembered():
             assert call() == {}
             assert call({"theme": "dark", "evil": "x"}) == {"theme": "dark"}
             assert call({"theme": "purple"}) == {"theme": "dark"}
+            assert call({"fit_auto": "on"})["fit_auto"] == "on" and call({"fit_auto": "maybe"})["fit_auto"] == "on"
+            assert call({"fit_auto": "off"}) == {"theme": "dark", "fit_auto": "off"}
             httpd.shutdown()
-            assert srv.load_settings() == {"theme": "dark"}
+            assert srv.load_settings() == {"theme": "dark", "fit_auto": "off"}
             page = (srv.WEB / "app.html").read_text(encoding="utf-8")
             assert 'id="btnTheme"' in page
         finally:
@@ -399,7 +400,7 @@ def test_update_check():
                 calls.append(1)
                 raise OSError("no network")
             uc.fetch_releases = offline
-            assert uc.check(True)["newer"] is False and calls        # offline: quiet
+            assert uc.check()["newer"] is False and calls        # offline: quiet
             calls.clear()
             srv.save_settings({"update_check": "off"})
             app = srv.App()
@@ -741,7 +742,7 @@ def test_stop_frees_the_app_at_once():
     httpd, url = start(app, 0)
     base, key = url.split("/?")[0], app.token
     names = ("scan", "folder", "source_file", "auto", "auto_fixed", "fixes", "edits", "settings", "z_range", "extra",
-             "skin_metal", "skin_markers", "pieces", "pieces_gen", "preview_info", "_screen", "compute", "live",
+             "skin_metal", "skin_markers", "pieces", "pieces_gen", "preview_info", "compute", "live",
              "_compute_live", "model", "model_version", "fix_keep", "_fix_pieces", "_kept_previews", "_preview_hides",
              "chest", "last_report", "last_export_dir")
 
@@ -1526,6 +1527,103 @@ def test_faint_overlay_is_display_only():
     assert s.slice_bytes("z", 0) == before and s.labels().tobytes() == before[-6:]
 
 
+def test_cut_cartilage_is_said_and_shown():
+    """Where the search left cartilage out at a dark spot, and where it was not sure: listed with place and size, only in the slices kept, counted in the log without places, told at the crosshairs, colored on the slices when asked, and in report.json.
+    None of it is in the model or the print files."""
+    from ribprint import scan_io
+    from ribprint.app.session import NO_EDIT, CUT_SHOWN, UNSURE_SHOWN
+    shape = (20, 24, 40)
+    hu = np.full(shape, 50, np.float32)
+    bone, cart = np.zeros((2, *shape), bool)
+    bone[5:15, 8:18, 2:10], cart[5:15, 8:18, 10:36] = True, True
+    cut, unsure = np.zeros((2, *shape), bool)
+    cut[5:15, 8:18, 20:22], unsure[5:15, 8:12, 30] = True, True
+    cart &= ~cut
+    cut_vox, unsure_vox = np.argwhere(cut), np.argwhere(unsure)
+    none = np.zeros(shape, bool)
+    found = {"bone": bone, "cartilage": cart, "discs": none, "calcium": none, "metal": none, "fixes": np.zeros(shape, np.uint8),
+             "metal_info": {}, "loose_cartilage": [], "left_out": {}, "warnings": [], "chest_range": (0, 20),
+             "repairs": {"bone": [], "cartilage_cut": seg.dark_places(cut_vox, (1, 1, 1))}, "cut_voxels": cut_vox,
+             "unsure_voxels": unsure_vox, "cartilage_dark_not_cut": seg.dark_places(unsure_vox, (1, 1, 1))}
+    got = {}
+    real = seg.segment
+    for said in (True, False):
+        s = Session()
+        s.scan = scan_io.Scan(hu, (1, 1, 1), (0, 0, 0))
+        s.edits = np.full(shape, NO_EDIT, np.uint8)
+        s.z_range = (0, 20)
+        seg.segment = lambda *a, **k: {k: v for k, v in found.items() if said or k not in ("cut_voxels", "unsure_voxels")}
+        try:
+            s.find_tissues({}); wait(s)
+        finally:
+            seg.segment = real
+        plain, shown = (np.frombuffer(s.slice_bytes(a, i, fixes=f), np.uint8)[12:] for f in (False, True) for a, i in (("y", 10),)) if said else (None, None)
+        if said:
+            told = s.info()["extra"]
+            place = told["cartilage_cuts"]
+            assert len(place) == 1 and place[0]["ml"] == 0.2 and cut[tuple(place[0]["at_voxel"])] and 14 < place[0]["size_mm"] < 15, place
+            assert len(told["cartilage_dark_not_cut"]) == 1 and "Some may be sound cartilage" in told["cartilage_cuts_note"]
+            assert s.extra["gaps_repaired"] == {"bone": 0}
+            n = 20 * 40
+            assert (plain[:n] == shown[:n]).all()                      # the gray picture is the same
+            a, b = plain[n:].reshape(20, 40), shown[n:].reshape(20, 40)
+            want = np.where(cut[::-1, 10], CUT_SHOWN, np.where(unsure[::-1, 10], UNSURE_SHOWN, a))
+            assert (b == want).all() and (a[::-1] == s.labels()[:, 10]).all() and not (a == CUT_SHOWN).any()
+            for axis, i, view in (("z", 7, cut[7]), ("x", 20, cut[::-1, :, 20])):
+                b = np.frombuffer(s.slice_bytes(axis, i, fixes=True), np.uint8)[12 + view.size:].reshape(view.shape)
+                assert ((b == CUT_SHOWN) == view).all(), axis
+            assert "left out cartilage" in s.inspect_voxel(7, 10, 20)["dark"] and "as found" in s.inspect_voxel(7, 10, 30)["dark"]
+            assert s.inspect_voxel(7, 10, 25)["dark"] is None
+            s.paint("y", 10, [[20, 10]], 1.0, 2)                       # painted by hand: shown as painted
+            b = np.frombuffer(s.slice_bytes("y", 10, fixes=True), np.uint8)[12 + n:].reshape(20, 40)
+            assert b[10, 20] == 2
+            s.undo()
+            # edited by hand since: no longer listed, at the crosshairs or in the files. Undone: listed again
+            first = s.info()["extra"]
+            for z in range(5, 15):
+                s.paint("z", z, [[20.5, 12.5]], 9.0, 2)
+            s.paint("z", 9, [[30, 9]], 0.4, 0)
+            told = s.info()["extra"]
+            assert s.dark_spots() == {k: told[k] for k in s.dark_spots()} and len(s.dark_spots()) == 3
+            assert told["cartilage_cuts"] == [] and [p["ml"] for p in told["cartilage_dark_not_cut"]] != [0.04], told
+            assert s.inspect_voxel(9, 10, 20)["dark"] is None and s.inspect_voxel(9, 9, 30)["dark"] is None
+            with tempfile.TemporaryDirectory() as tmp:
+                s.export(tmp, "edited", scale=0.5)
+                wait(s)
+                rep = json.load(open(os.path.join(s.job["result"]["folder"], "report.json")))
+                assert all(rep[k] == told[k] for k in told if k.startswith("cartilage_")), rep
+            for _ in range(11):
+                s.undo()
+            again = s.info()["extra"]
+            assert again == first and again["cartilage_cuts"] == place and "left out" in s.inspect_voxel(9, 10, 20)["dark"]
+            s.paint("z", 9, [[30, 9]], 0.4, 0)
+            assert s.info()["extra"] != first
+            s.clear_edits()
+            assert s.info()["extra"] == first
+        with tempfile.TemporaryDirectory() as tmp:
+            s.export(tmp, "cut test", scale=0.5)
+            wait(s)
+            out = s.job["result"]["folder"]
+            rep = json.load(open(os.path.join(out, "report.json")))
+            # (the note is there with nothing to list too: gaps can be hidden where nothing is marked)
+            assert rep["cartilage_cuts"] == (place if said else []) and rep["cartilage_cuts_note"] == seg.CUT_NOTE
+            if said:
+                # another height: only what is in the slices kept is listed, with its size in them, in the summary and in the files
+                for (lo, hi), ml, doubt in (((11, 15), 0.08, 0.016), ((15, 20), None, None), ((0, 20), 0.2, 0.04)):
+                    s.set_range(lo, hi)
+                    told = s.info()["extra"]
+                    for what, size in (("cartilage_cuts", ml), ("cartilage_dark_not_cut", doubt)):
+                        assert [p["ml"] for p in told[what]] == ([size] if size else []), (lo, hi, what, told[what])
+                        assert all(lo <= p["at_voxel"][0] < hi for p in told[what]), told[what]
+                    if lo == 11:
+                        s.export(tmp, "kept", scale=0.5)
+                        wait(s)
+                        kept = json.load(open(os.path.join(s.job["result"]["folder"], "report.json")))
+                        assert kept["slices_kept"] == [11, 15] and all(kept[k] == told[k] for k in told if k.startswith("cartilage_"))
+            got[said] = {f: open(os.path.join(out, f), "rb").read() for f in os.listdir(out) if f.endswith(".stl")}
+    assert got[True] and got[True] == got[False]                       # showing it changes no print file
+
+
 def test_find_tissues_ignores_removed_controls():
     """An old page can still send zeroes that would switch off faint cartilage recovery."""
     from ribprint import scan_io
@@ -1750,8 +1848,8 @@ def test_skin_metal_shows_and_prints_only_if_chosen():
     assert set(parts) == {"bone", "cartilage", "skin_metal"}, set(parts)
     assert "ids" not in parts["skin_metal"] and parts["skin_metal"]["color"] == "#A855F7"
     # drawn where it lay, with the map a click on the model uses
-    off, shift = s._screen
-    mesh = s._skin_metal_mesh(s.z_range, s._screen)
+    off, shift = (np.array(s.preview_info["slice_map"][k]) for k in ("offset_zyx", "shift_xyz"))
+    mesh = s._skin_metal_mesh(s.z_range, (off, shift))
     mid = ((np.array([19.5, 35.5, 55.5]) - off) * 1.0)[::-1] + shift
     assert np.abs(mesh.bounds.mean(0) - mid).max() < 0.5, (mesh.bounds.mean(0), mid)
     without, with_skin = np.array(s.preview_info["size_mm"]), np.array(s.preview_info["size_with_skin_metal_mm"])
@@ -2112,7 +2210,7 @@ def test_one_search_two_models():
     say plainly which model they are."""
     import trimesh
     from ribprint import scan_io
-    from ribprint.app.session import NO_EDIT, FIX_SHOWN, MODELS, Busy
+    from ribprint.app.session import NO_EDIT, FIX_SHOWN, CUT_SHOWN, UNSURE_SHOWN, MODELS, Busy
     vol = R.build(seed=1, noise_sd=18, shoulders=True, fatty_marrow=True)     # has several kinds of fix
     s = Session()
     s.scan = scan_io.Scan(hu=vol, spacing=(R.SZ, R.SY, R.SX), origin=(0, 0, 0))
@@ -2176,7 +2274,7 @@ def test_one_search_two_models():
         a = np.frombuffer(plain, np.uint8, w * h, 12 + w * h)
         b = np.frombuffer(shown, np.uint8, w * h, 12 + w * h)
         assert (b > FIX_SHOWN).any() and ((a == b) | (b > FIX_SHOWN)).all(), axis
-        assert set(np.unique(b[b > FIX_SHOWN]).tolist()) <= {FIX_SHOWN + c for c in seg.FIX_NAMES}
+        assert set(np.unique(b[b > FIX_SHOWN]).tolist()) <= {FIX_SHOWN + c for c in seg.FIX_NAMES} | {CUT_SHOWN, UNSURE_SHOWN}
     assert (s.labels() == found).all() and (s.auto_fixed == before).all()
 
     # back to the model with the fixes: exactly as it was
@@ -2773,6 +2871,22 @@ def _tiny_series(folder, heights, uid, first=0, **tags):
         ds.save_as(os.path.join(folder, f"{first + i:04d}.dcm"), enforce_file_format=True)
 
 
+def test_thick_slices_are_said_before_the_search():
+    """What ribprint works best with is said as soon as a scan is open, not after minutes of waiting. A sharp scan
+    gets no such note, and nothing promises that its model is right."""
+    from ribprint import scan_io
+    assert scan_io.sharpness_note(0.8) == scan_io.sharpness_note(1.25) == scan_io.sharpness_note(1.5) == []
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, step, said in (("sharp", 1.0, False), ("thick", 2.5, True)):
+            d = os.path.join(tmp, name)
+            _tiny_series(d, [step * i for i in range(40)], "1.2.3.4")
+            s = Session()
+            s.open(d)
+            wait(s)
+            notes = s.info()["scan_warnings"]
+            assert (len(notes) == 1 and "2.5 mm apart" in notes[0] and "1.25 mm or thinner" in notes[0]) if said else not notes, notes
+
+
 def test_missing_slices_are_said():
     """A scan with slices missing opens with a warning that also reaches the search's
     warnings (and so report.json and the page). An even one, rounded or not, has none."""
@@ -2945,6 +3059,7 @@ if __name__ == "__main__":
     test_fix_provenance_and_export_selection()
     t = time.time()
     test_scrub_paths_and_ids()
+    test_thick_slices_are_said_before_the_search()
     test_missing_slices_are_said()
     test_tilted_scan_is_said()
     test_series_split_over_folders_is_whole()
@@ -2960,6 +3075,7 @@ if __name__ == "__main__":
     test_list_series_skips_unreadable_header()
     test_slice_shows_edits_without_copying_the_scan()
     test_faint_overlay_is_display_only()
+    test_cut_cartilage_is_said_and_shown()
     test_find_tissues_ignores_removed_controls()
     test_cartilage_noise_controls()
     test_empty_preview_says_so()

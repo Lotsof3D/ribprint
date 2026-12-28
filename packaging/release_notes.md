@@ -6,7 +6,19 @@
 * Far less liver, bowel, heart and kidney is taken for cartilage or bone on scans with contrast dye.
 * A small ECG clip or wire on the skin is less likely to make the search leave out cartilage near it.
 
-We compared both versions on 27 public research scans with the cartilage already marked. On average 64% of it is found (59% before), with 30 ml of false cartilage (97 ml before). It varies a lot, from 38% to 88% found. Two of the 27 scans came out about 1% worse, and two got 3 to 4 ml more false cartilage. Many of these scans were also used while making the changes, so your scan can do better or worse.
+We compared both versions on 27 public research scans with the cartilage already marked. On average 64% of it is found (59% before), with 30 ml of false cartilage (97 ml before). It varies a lot, from 38% to 88% found. Two of the 27 scans came out about 1% worse, and two got 3 to 4 ml more false cartilage. Many of these scans were also used while making the changes, so your scan can do better or worse. These numbers are from before the check for dark spots below was added.
+
+**Fewer gaps closed by mistake.** Cartilage that looks torn on the scan could still come out in one piece. The search now looks for dark spots that split the cartilage, and leaves cartilage out there. We cut 41 made-up gaps of 3 mm or more into the cartilage of public scans: 2 came out closed, where 16 did before this check was added.
+
+* Some of what is left out can be sound cartilage, because noise can look the same. Dark spots the scan doesn't settle are left as they are.
+* The message after a search counts both kinds. Check **show automatic fixes** to see them on the slices: left out in white, left as found in black. `report.json` lists where they are.
+* Smaller, partial or very faint tears can still be hidden, even where nothing is marked.
+
+**Faster.** On our test computer with an NVIDIA card, a search of a sharp full chest scan takes a bit over half the time it did: about 5 minutes instead of 8.
+
+**New: shrink the print to fit your printer by itself.** Open **Check it fits my printer** in step 4, type your printer's size and check the box. The print size is then set each time the 3D preview is updated, never above life size. It is off unless you check it.
+
+**Best with sharp scans.** The app and README now say so plainly: slices of 1.25 mm or thinner work best, and 2 mm still works.
 
 **New warnings,** shown only when they apply:
 
@@ -16,7 +28,7 @@ We compared both versions on 27 public research scans with the cartilage already
 * No discs are seen in a long stretch at the top of the spine.
 * The metal warning now says which slices the metal is on.
 
-**What it still can't do.** Dye in the bowel or in small blood vessels can still show as bone. Grainy scans still give rougher models. Compare the model with the slices.
+**What it still can't do.** Very thin bone near the joint of a rib and its cartilage can be missed in both models. That looks like a hole or a gap, so check such a place on the slices before you make anything of it. Dye in the bowel or in small blood vessels can still show as bone. Grainy scans still give rougher models. Compare the model with the slices.
 
 As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
 

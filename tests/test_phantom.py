@@ -3,6 +3,8 @@
 import os
 import sys
 import tempfile
+import threading
+import time
 from functools import cache
 
 import numpy as np
@@ -829,14 +831,14 @@ def test_walls_taken_out_become_cartilage_only_on_the_scan():
     cart[drop] = False
     hu[9:11, 13:16, 40:46] = 30                                      # the second one lies in a dark gap
     def back(cart):
-        return segment.cartilage_under_walls(drop, cart, bone, hu, sp, 85, 190)
+        return segment.cartilage_under_walls(drop, cart, bone, hu, 85, 190)
     out = back(cart)
     assert out[9:11, 14, 10:16].all() and out.sum() == 12
     hu[drop] = 115
     apart = cart.copy()
     apart[:, 14] = False                                             # now each lies between two pieces
     assert not back(apart).any()
-    assert not segment.cartilage_under_walls(drop, cart, bone, np.full_like(hu, 300), sp, 85, 190).any()
+    assert not segment.cartilage_under_walls(drop, cart, bone, np.full_like(hu, 300), 85, 190).any()
 
 
 def test_dark_marrow_in_closed_rings_is_filled_everywhere():
@@ -1419,6 +1421,161 @@ def test_a_wide_faint_gap_stays_open():
         assert got["cartilage"][rod & (x >= 25) & (x < 45)].mean() > 0.7, (noise, seed)
 
 
+def _sides_joined(cart, bone):
+    """Whether the two ends of faint.cut_band hang together through what was found, even by a corner."""
+    lab, _ = ndi.label(cart | bone, np.ones((3, 3, 3), bool))
+    return bool((set(np.unique(lab[:, :, 2])) & set(np.unique(lab[:, :, -3]))) - {0})
+
+
+def test_a_gap_the_blur_fills_in_stays_open():
+    """Cartilage is searched for on a copy blurred over 3 mm, which lifts a gap of 3 to 6 mm to the brightness of faint
+    cartilage. The scan itself shows it, so it stays open, with both its sides there. Not cut, it is one piece."""
+    for width, tilt, fill in ((0, 0, 50), (3.0, 0, 50), (3.0, 40, 50), (4.5, 0, 50), (4.5, 20, 65), (6.0, 0, 50)):
+        hu, sp, truth = faint.cut_band(width, tilt, fill, seed=2)
+        got = segment.segment(hu, sp, segment.Settings(skeleton_min_ml=1))
+        assert _sides_joined(got["cartilage"], got["bone"]) == (width == 0), (width, tilt, fill)
+        assert got["cartilage"][truth["band"]].mean() > 0.85, (width, tilt, got["cartilage"][truth["band"]].mean())
+        # no cut is silent: every one is listed with its place and size, and where the gap is
+        cuts, vox = got["repairs"]["cartilage_cut"], got["cut_voxels"]
+        assert (len(cuts) > 0) == (len(vox) > 0) and not got["cartilage"][tuple(vox.T)].any()
+        assert abs(sum(p["ml"] for p in cuts) - len(vox) * np.prod(sp) / 1000) < 0.01
+        if width == 0:
+            assert not cuts, cuts
+        elif width == 3.0:
+            assert cuts and np.min(np.linalg.norm((np.argwhere(truth["gap"]) - cuts[0]["at_voxel"]) * sp, axis=1)) < 3, cuts
+
+
+def test_tracing_the_edges_does_not_close_a_gap():
+    """The search leaves this gap open. The edges are then traced up to 2.5 mm outward from both its sides, and in grain
+    they met in the middle."""
+    apart = 0
+    for seed in range(1, 5):
+        hu, sp, truth = faint.cut_band(4.5, noise_sd=32, seed=seed)
+        seen = []
+        got = segment.segment(hu, sp, segment.Settings(skeleton_min_ml=1, cart_faint_min_hu=0),
+                              peek=lambda **m: seen.append(m["cartilage"].copy()) if "cartilage" in m else None)
+        apart += not _sides_joined(seen[0], got["bone"])
+        assert not _sides_joined(got["cartilage"], got["bone"]), seed
+    assert apart >= 3, "the search itself must leave them open, or this shows nothing"
+
+
+def test_gaps_are_seen_in_many_noise_patterns():
+    """gaps_through alone, handed a band with its gap already filled in, the worst case: at every width from 3 mm, every
+    angle and in many noise patterns the gap is emptied, and where there is none nothing is taken."""
+    for seed in range(1, 7):
+        for spacing, width, tilt in (((1.5, 1.5, 1.5), 0, 0), ((1.5, 1.5, 1.5), 3.0, 0), ((1.5, 1.5, 1.5), 3.0, 40),
+                                     ((1.5, 1.5, 1.5), 4.5, 20), ((1.5, 1.5, 1.5), 6.0, 40), ((2.5, 0.9, 0.9), 0, 0),
+                                     ((2.5, 0.9, 0.9), 4.0, 0)):
+            hu, sp, truth = faint.cut_band(width, tilt, noise_sd=30, seed=seed, spacing=spacing)
+            whole = truth["band"] | truth["gap"]
+            out = bands.gaps_through(hu, whole, truth["bone"], np.ones(hu.shape, bool), sp)
+            assert _sides_joined(whole & ~out, truth["bone"]) == (width == 0), (seed, spacing, width, tilt)
+            assert out[truth["band"]].mean() < (0.12 if width else 0.001), (seed, spacing, width, tilt)
+
+
+def test_a_gap_right_beside_the_rib_opens():
+    """A gap 4.5 mm from the bone leaves too little cartilage there to tell its side by: the bone is that side. And the sound
+    end of a rib, with the same bone beside it, loses nothing."""
+    for seed in range(1, 6):
+        hu, sp, truth = faint.cut_band(0, seed=seed)
+        x = (np.arange(hu.shape[2]) - hu.shape[2] // 2) * 1.5
+        dark = np.broadcast_to(65 * np.clip(1.5 - abs(x - 39) / 1.5, 0, 1), hu.shape) * truth["band"]
+        for cut in (True, False):
+            out = bands.gaps_through(hu - cut * dark.astype(np.float32), truth["band"], truth["bone"], np.ones(hu.shape, bool), sp)
+            assert _sides_joined(truth["band"] & ~out, truth["bone"]) == (not cut), (seed, cut)
+            assert out.any() == cut and out[truth["band"]].mean() < 0.12, (seed, cut)
+
+
+def test_half_dark_gaps_open_or_are_said():
+    """A gap that is only partly dark (65 HU, muscle 50, cartilage 115), all the way through: it opens, and where grain hides that
+    it is at least said. One of 6 mm is still going on where the sides of a narrower one are."""
+    for width in (4.5, 6.0):
+        opened = 0
+        for seed in range(1, 7):
+            hu, sp, truth = faint.cut_band(width, 20, 65, seed=seed)
+            whole, unsure = truth["band"] | truth["gap"], np.zeros(hu.shape, bool)
+            out = bands.gaps_through(hu, whole, truth["bone"], np.ones(hu.shape, bool), sp, unsure)
+            apart = not _sides_joined(whole & ~out, truth["bone"])
+            opened += apart
+            # said at the gap itself, not just somewhere
+            assert apart or (unsure & ndi.binary_dilation(truth["gap"], iterations=2)).sum() > 20, (width, seed)
+        assert opened >= 5, (width, opened)
+
+
+def test_a_few_dark_places_do_not_speak_for_a_whole_seam():
+    """Where most of a seam can't be read, because its sides are too thin there, what the rest shows is no gap: it is in doubt."""
+    raw, sides, seam = np.full((30, 30, 30), 110, np.float32), np.ones((30, 30, 30), int), np.zeros((30, 30, 30), bool)
+    raw[:, :, 14:17], sides[:, :, 15:], seam[4:26, 4:26, 14:16] = 50, 2, True
+    solid, corner = np.ones(raw.shape, bool), np.zeros(raw.shape, bool)
+    corner[:12, :12] = True
+    bridge = raw.copy()
+    bridge[:, 19:] = 110        # (dark for most of its way, but the cartilage goes on in the rest)
+    for hu, there, said in ((raw, solid, True), (raw, corner, None), (raw, ~solid, None), (bridge, solid, None)):
+        assert bands._through(seam, sides, hu, there, 50.0, 110.0, np.full(4, 3.0), (1.0, 1.0, 1.0)) is said, said
+
+
+def test_a_thread_is_no_gap_and_neighbors_are_not_parted():
+    """A strip of sound cartilage beside a tear is found a few voxels wide in one place: dark there or not, it stays, and is said. Two
+    cartilages that touch side by side are not torn: nothing is taken, and the place is said. A tear at an angle still opens."""
+    for kind, seeds in (("partial", (1,)), ("touch", (1, 4, 6, 8)), ("slant", (2, 3, 4))):
+        for n in seeds:
+            hu, sp, truth = faint.shaped_band(kind, n)
+            got = segment.segment(hu, sp, segment.Settings(skeleton_min_ml=1))
+            lab, _ = ndi.label(got["cartilage"] | got["bone"], np.ones((3, 3, 3), bool))
+            middle = hu.shape[2] // 2
+            joined = bool((set(np.unique(lab[truth["bone"] & (np.arange(hu.shape[2]) < middle)]))
+                           & set(np.unique(lab[truth["bone"] & (np.arange(hu.shape[2]) > middle)]))) - {0})
+            assert joined == (kind != "slant"), (kind, n)
+            cut, unsure = got["cut_voxels"], got["unsure_voxels"]
+            if kind == "slant":
+                assert truth["tear"][tuple(cut.T)].mean() > 0.9, n
+            else:
+                assert not len(cut) and got["cartilage_dark_not_cut"], (kind, n, len(cut))
+            if kind == "partial":
+                assert truth["tear"][tuple(unsure.T)].any(), n
+
+
+def test_a_broken_number_does_not_switch_the_gap_check_off():
+    """One voxel that is no number, in the cartilage or in the gap itself: the gap opens as it did, and nothing else changes."""
+    hu, sp, truth = faint.cut_band(4.5, 20, seed=2)
+    whole = truth["band"] | truth["gap"]
+    right = bands.gaps_through(hu, whole, truth["bone"], np.ones(hu.shape, bool), sp)
+    assert right.sum() > 100
+    for where in ("band", "gap"):
+        for number in (np.nan, np.inf):
+            broken, at = hu.copy(), np.argwhere(truth[where])
+            broken[tuple(at[len(at) // 2])] = number
+            out = bands.gaps_through(broken, whole, truth["bone"], np.ones(hu.shape, bool), sp)
+            assert not _sides_joined(whole & ~out, truth["bone"]) and (out != right).sum() < 0.05 * right.sum(), (where, number)
+            assert np.isnan(number) == np.isnan(broken).any()       # (the scan itself is not touched)
+
+
+def test_sound_cartilage_is_not_cut():
+    """Cartilage that is no gap: brighter and dimmer along its way (down to 85 HU, with muscle at 50) with calcium in its skin, dark
+    inside, narrow in one place, and bent. And where two run side by side, the muscle between them costs neither more than its
+    edge. These noise patterns are the ones that fooled an earlier rule, which asked how dark the seam is on average."""
+    n = (44, 40, 84)
+    z, y, x = np.meshgrid(*((np.arange(k) - k // 2) * 1.5 for k in n), indexing="ij")
+    u = (z / 7) ** 2 + (y / 5) ** 2
+    whole, waist = u <= 1, u <= np.where(abs(x) < 3, 0.25, 1)
+    bent = (((np.hypot(x, z + 25) - 25) / 6.5) ** 2 + (y / 5) ** 2 <= 1) & (z > -25)
+    pair = (((abs(z) - 8.5) / 7) ** 2 + (y / 5) ** 2 <= 1)
+    skin = whole & ~ndi.binary_erosion(whole) & (np.sin(x / 4 + z / 3) > 0.6)
+    uneven, brighter = (np.where(skin, 190, np.where(whole, level + 15 * np.sin(x / 6), 50)) for level in (100, 105))
+    for name, band, hu, seeds, most in (("uneven", whole, uneven, (1, 2, 6, 11, 20), 0), ("uneven, brighter", whole, brighter, (11, 20), 0),
+                                        ("dark inside", whole, np.where(u < 0.42, 55, np.where(whole, 85, 50)), (1, 5, 13, 20), 0),
+                                        ("narrow", waist, np.where(waist, 85, 50), (1, 7, 19), 0),
+                                        ("bent", bent, np.where(bent, 105, 50), (1, 2, 3), 0),
+                                        ("side by side", pair, np.where(pair, 105, 50), (1, 2, 3), 0.05)):
+        for seed in seeds:
+            grain = ndi.gaussian_filter(np.random.default_rng(seed).standard_normal(n), 0.6)
+            scan = (hu + 30 * grain / grain.std()).astype(np.float32)
+            unsure = np.zeros(n, bool)
+            out = bands.gaps_through(scan, band, np.zeros(n, bool), np.ones(n, bool), (1.5, 1.5, 1.5), unsure)
+            assert out[band].mean() <= most, (name, seed, out[band].mean())
+            assert not (unsure & (out | ~band)).any()             # in doubt: still cartilage, and not cut as well
+
+
 def test_a_bone_at_the_edge_of_the_scan_is_no_organ():
     """The scan ends right beside a loose bone with soft marrow: how deep it lies can't be seen. And with no dye
     anywhere in the scan, one deep inside stays as well."""
@@ -1580,7 +1737,7 @@ def test_weak_dye_whole_body(verbose=False):
     """A whole made-up chest with weak, late dye (make_phantom_dye.py): heart, aorta, kidneys and thyroid
     hardly brighter than the inside of a bone, one kidney against a rib and one against the spine."""
     import make_phantom_dye as D
-    vol, truth, organs = D.build("late", touch=True, seed=1)
+    vol, truth, organs = D.build(seed=1)
     outline, real = {}, segment.deep_in_cage
 
     def spy(ring, *rest, **kwargs):
@@ -1856,7 +2013,7 @@ def test_slipping_rib_gaps(verbose=False):
     a, b = lab[vox(end_a)], lab[vox(end_b)]
     assert a > 0 and a != b, (a, b)            # found, and the two ends not joined
     gaps = m["cartilage_gaps_open"]
-    assert gaps and list(m["repairs"]) == ["bone"]
+    assert gaps and set(m["repairs"]) == {"bone", "cartilage_cut"}       # joined bone, and cartilage left out: none joined
     assert all(g["median_hu"] > 65 and g["to"] in ("bone", "cartilage") for g in gaps), gaps
     assert not (m["fixes"][m["cartilage"]] & segment.FIX_KIND).any()
     if verbose:
@@ -2381,10 +2538,218 @@ def test_bone_cut_by_the_scan_edge_is_filled():
     fill3, _ = segment.fill_sealed_hollows(side, other, np.transpose(hu, (1, 0, 2)), sp, max_ml=60.0)
     assert not fill3.any()
 
+def test_shared_out_filters_give_scipys_numbers():
+    """segment.py shares scipy's slow filters out over the cores, and answers "how far" without a whole
+    distance map. Every number has to be scipy's own (skimage's for _peaks), or the model would change."""
+    from skimage.morphology import h_maxima
+    rng = np.random.default_rng(7)
+    faces, every = ndi.generate_binary_structure(3, 1), np.ones((3, 3, 3), bool)
+    shapes = [None, every, ndi.generate_binary_structure(3, 2), np.ones((1, 3, 3), bool), np.ones((5, 1, 1), bool),
+              segment._ball(np.array([2.1, 3.4, 3.4])), segment._ball(np.array([1.2, 4.0, 3.1])), np.array([[[0, 1, 1]]], bool)]
+    flat = faces.copy()
+    flat[[0, 2], 1, 1] = False
+    spacings = [(1.5, 1.5, 1.5), (0.7, 0.7, 0.7), (1.0, 0.68, 0.68), (2.5, 0.8, 0.8)]
+    kept = {k: getattr(segment, k) for k in ("QUICK_VOXELS", "QUICK_SPREAD", "QUICK_LEAST")}
+    quick = segment.ndi
+
+    def same(a, b, what):
+        assert a.dtype == b.dtype and np.array_equal(a, b), (what, mask.shape)
+    try:
+        for limits in ((1, 1, 1), (10 ** 9, 10 ** 9, 1)):      # shared out, and all on one core
+            segment.QUICK_VOXELS, segment.QUICK_SPREAD, segment.QUICK_LEAST = limits
+            for i in range(24):
+                a = rng.standard_normal(rng.integers(12, 60, 3)).astype(np.float32)
+                a = ndi.gaussian_filter(a, (0.0, 1.0, 2.5)[i % 3])
+                mask = a > np.quantile(a, (0.03, 0.4, 0.8, 0.97)[i % 4])
+                shape, times, sp = shapes[i % len(shapes)], 1 + i % 3, spacings[i % 4]
+                for f in ("binary_dilation", "binary_erosion", "binary_opening", "binary_closing"):
+                    same(getattr(ndi, f)(mask, shape, times), getattr(quick, f)(mask, shape, times), f)
+                for s in (faces, every, flat):
+                    (want, n), (lab, m) = ndi.label(mask, s), quick.label(mask, s)
+                    assert n == m
+                    same(want, lab, "label")
+                    assert np.array_equal(np.bincount(want.ravel(), minlength=n + 1), segment._count(lab, n))
+                same(ndi.binary_fill_holes(mask), quick.binary_fill_holes(mask), "fill_holes")
+                f = (1 + i % 3, 1 + i % 2, 1 + i // 2 % 4)
+                whole = np.pad(mask, [(0, -n % k) for n, k in zip(mask.shape, f)])
+                blocks = whole.reshape([v for n, k in zip(whole.shape, f) for v in (n // k, k)])
+                same(blocks.any(axis=(1, 3, 5)), segment._block_any(mask, f), "block_any")
+                sigma, size = [(0.0, 1.3, 1.3), (0.9, 2.2, 0.4)][i % 2], [(1, 3, 3), (5, 3, 7)][i % 2]
+                same(ndi.gaussian_filter(a, sigma), quick.gaussian_filter(a, sigma), "gaussian_filter")
+                same(ndi.uniform_filter(a, size), quick.uniform_filter(a, size), "uniform_filter")
+                same(ndi.median_filter(a, size=3), quick.median_filter(a, size=3), "median_filter")
+                depth = ndi.distance_transform_edt(mask, sampling=sp)
+                for mm in (1.5, 3.0, 9.0, float(rng.uniform(0.3, 12))):
+                    same(depth > mm, segment._farther_than(mask, mm, sp), "farther than")
+                    same(depth >= mm, segment._farther_than(mask, mm, sp, True), "at least as far")
+                same(depth.astype(np.float32), segment._depth(mask, sp), "depth")
+                deepest = ndi.distance_transform_edt(np.pad(mask, 1), sampling=sp).max()
+                for mm in (1.5, 3.0, float(deepest), float(deepest) * 0.99, float(deepest) * 1.01):
+                    assert segment._narrow(mask, sp, mm) == (deepest <= mm)
+                    flat_deep = ndi.distance_transform_edt(np.pad(mask[len(mask) // 2], 1), sampling=sp[1:]).max()
+                    assert segment._narrow(mask[len(mask) // 2], sp[1:], mm) == (flat_deep <= mm)
+                want = h_maxima(depth.astype(np.float32), 1.0).astype(bool) & (depth.astype(np.float32) >= 2.0)
+                same(want, segment._peaks(depth.astype(np.float32), 1.0, 2.0), "peaks")
+                flat_mask, sp2 = mask[len(mask) // 2], sp[1:]
+                y, x = (rng.integers(0, n, 30) for n in flat_mask.shape)
+                away = ndi.distance_transform_edt(flat_mask, sampling=sp2)[y, x]
+                same(away.astype(np.float32), segment._depth_at(flat_mask, y, x, sp2), "depth at")
+                for mm in (0.7, 1.5, 3.0):
+                    for some in (away, away[:1], away[:2], away[:29]):
+                        assert segment._median_under(some >= mm, mm, lambda: some) == (np.median(some) < mm)
+    finally:
+        for k, v in kept.items():
+            setattr(segment, k, v)
+
+
+def test_a_depth_within_rounding_of_its_limit():
+    """contrast_blood follows dye only CONTRAST_DEEP_MM deep in the bone, measured in float32: three voxels of
+    0.8333333 mm are 2.4999999 mm, which rounds to 2.5 and counts. Other distances are compared unrounded."""
+    sp, shape = (1.5, 1.5, 0.8333333), (50, 80, 200)
+    z, y, x = np.meshgrid(*[np.arange(n) * v for n, v in zip(shape, sp)], indexing="ij", sparse=True)
+    x = x - 83.0
+    hu, bone = np.full(shape, 50.0, np.float32), np.zeros(shape, bool)
+    lung = (np.abs(x) > 32) & (np.abs(x) < 75) & (np.abs(y - 60.0) < 50) & (z >= 0)
+    hu[lung] = -850.0
+    spine = np.hypot(y - 95.0, x) + 0 * z
+    for where, value in ((spine < 16, 700.0), (spine < 12.5, 220.0),
+                         ((np.abs(np.hypot(y - 66.0, x - 3.0)) + 0 * z < 11.5) & (spine >= 16), 600.0),       # the aorta
+                         (((z - 37) / 30) ** 2 + ((y - 32) / 22) ** 2 + (x / 27) ** 2 < 1, 600.0)):            # the heart
+        hu[where], bone[where] = value, True
+    hu = ndi.gaussian_filter(hu, 0.7)
+    seen, real = [], segment._farther_than
+
+    def spy(mask, mm, spacing=None, or_just=False):
+        out = real(mask, mm, spacing, or_just)
+        if abs(mm - segment.CONTRAST_DEEP_MM) < 1e-3 and or_just:
+            seen.append((mask.copy(), out.copy()))
+        return out
+    segment._farther_than = spy
+    try:
+        gone = segment.contrast_blood(bone, hu, (lung, (0, shape[0])), sp, segment.Settings(), noise=12.0)
+    finally:
+        segment._farther_than = real
+    assert gone.any() and len(seen) == 1, "the dye was not followed"
+    mask, out = seen[0]
+    far = ndi.distance_transform_edt(mask, sampling=sp)
+    want = far.astype(np.float32) >= segment.CONTRAST_DEEP_MM
+    assert (want != (far >= segment.CONTRAST_DEEP_MM)).sum() > 100      # (rounding does matter here)
+    assert np.array_equal(out, want), int((out != want).sum())
+
+    # limits that a few voxels reach, just reach or just miss, for voxels of odd sizes
+    mask = np.zeros((26, 40, 44), bool)
+    mask[4:-4, 5:-5, 5:-5] = True
+    mask[12, 20, 9], mask[8, 11, 30] = False, False
+    odd = (0.8333333, 0.7421875, 0.9765625, 1.25, 0.8, 0.6666667, 0.7, 1.0)
+    for i, one in enumerate(odd):
+        for sp in ((1.0, 1.0, one), (one, 0.8, 0.8), (1.25, one, one), (one, odd[i - 1], odd[i - 2])):
+            far = ndi.distance_transform_edt(mask, sampling=sp)
+            least = {2.5, 3.0, *(k * one for k in range(1, 5)), *(float(np.float32(k * one)) for k in range(1, 5)),
+                     *(round(k * one, 3) for k in range(1, 5))}
+            for mm in least:
+                assert np.array_equal(far > mm, segment._farther_than(mask, mm, sp)), (sp, mm)
+                assert np.array_equal(far >= mm, segment._farther_than(mask, mm, sp, True)), (sp, mm)
+                assert np.array_equal(far.astype(np.float32) >= np.float32(mm),
+                                      segment._farther_than(mask, segment._rounds_to(mm), sp, True)), (sp, mm, "rounded")
+
+
+def test_distance_settings_of_nothing_or_without_end():
+    """A distance setting of 0, less than 0 or without end gives the answer a whole distance map gives."""
+    sp = (1.0, 0.8, 0.8)
+    mask = np.zeros((30, 40, 40), bool)
+    mask[5:25, 5:35, 5:35] = True
+    far = ndi.distance_transform_edt(mask, sampling=sp)
+    for mm in (0.0, -0.0, -1.0, 1e-9, 300.0, 1e6, float("inf")):
+        for m in (mask, ~mask, np.zeros_like(mask)):
+            d = ndi.distance_transform_edt(m, sampling=sp)
+            assert np.array_equal(d > mm, segment._farther_than(m, mm, sp)), mm
+            assert np.array_equal(d >= mm, segment._farther_than(m, mm, sp, True)), mm
+        assert segment._narrow(mask, sp, mm) == (far.max() <= mm), mm
+        assert segment._narrow(mask[15], sp[1:], mm) == (ndi.distance_transform_edt(mask[15], sampling=sp[1:]).max() <= mm), mm
+    for across in (0.0, -1.0):
+        core = far > across / 2.0
+        want = (ndi.distance_transform_edt(~core, sampling=sp) <= across / 2.0) & mask
+        assert np.array_equal(segment._thick_parts(mask, sp, across), want), across
+    # the settings themselves: a loose bright piece 10 mm from the skeleton, deep in the body
+    body, bone = np.ones((60, 100, 100), bool), np.zeros((60, 100, 100), bool)
+    bone[5:55, 40:70, 20:50] = True
+    loose = np.zeros_like(bone)
+    loose[28:32, 50:54, 63:67] = True
+    for gap, left_out in ((5.0, True), (0.0, True), (-1.0, True), (20.0, False), (1e6, False), (float("nan"), True)):
+        s = segment.Settings(dye_gap_mm=gap, dye_depth_mm=10.0)
+        found = segment.loose_dye(bone | loose, np.zeros_like(bone), body, sp, s)
+        assert np.array_equal(found, loose if left_out else np.zeros_like(bone)), gap
+
+
+def test_a_shape_with_gaps_is_left_to_scipy():
+    """A structuring element that skips voxels along any direction must not have its gaps closed."""
+    mask = np.zeros((24, 40, 44), bool)
+    mask[12, 20, 22] = mask[3:9, 5:12, 30:40] = mask[15:20, 25:35, 5:20] = True
+    apart = np.zeros((5, 5, 1), bool)
+    apart[[0, 2, 4], 2, 0] = True
+    corners = np.zeros((5, 5, 5), bool)
+    corners[::2, ::2, ::2] = True
+    for shape in (apart, corners, *(apart.transpose(p) for p in ((1, 0, 2), (2, 1, 0), (2, 0, 1)))):
+        for f in ("binary_dilation", "binary_erosion", "binary_opening", "binary_closing"):
+            for times in (1, 2):
+                assert np.array_equal(getattr(ndi, f)(mask, shape, times), getattr(segment.ndi, f)(mask, shape, times)), (f, shape.shape)
+
+
+def test_the_middle_of_27_is_proven():
+    """The comparisons that find a median (segment.MIDDLE_STEPS) for every cube of zeros and ones in order along all
+    three directions: right for these is right for any numbers. And a voxel without a number is left to scipy."""
+    ones = np.stack(np.meshgrid(*[np.arange(4)] * 9, indexing="ij"), -1).reshape(-1, 3, 3)      # ones in each row
+    ones = ones[(np.diff(ones, axis=1) >= 0).all((1, 2)) & (np.diff(ones, axis=2) >= 0).all((1, 2))]
+    cubes = (np.arange(3) >= 3 - ones[..., None]).reshape(-1, 27)
+    assert len(cubes) == 980
+    found = segment._middle_step([v.astype(np.float32) for v in cubes.T])
+    assert np.array_equal(found, cubes.sum(1) >= 14)
+    odd = np.random.default_rng(3).standard_normal((30, 40, 50)).astype(np.float32)
+    odd[12, 20, 25], odd[3, 0, 0], odd[29, 39, 10] = np.nan, np.inf, -np.inf
+    assert np.array_equal(ndi.median_filter(odd, size=3), segment.ndi.median_filter(odd, size=3), equal_nan=True)
+
+
+def test_stop_leaves_no_helper_running():
+    """Stop, pressed while the cores share a filter, ends the step, and not before every helper has ended."""
+    from ribprint import stopping
+    event, begun, running = threading.Event(), [], set()
+
+    def work(a, b):
+        running.add(a)
+        begun.append(a)
+        event.set()                                     # (Stop is pressed as soon as the work has started)
+        time.sleep(0.02)
+        running.discard(a)
+    before = threading.active_count()
+    with stopping.watch(event):
+        try:
+            segment._share_out(work, 4000, 1)
+            raise AssertionError("a stopped step went on")
+        except stopping.Stopped:
+            pass
+    assert not running and threading.active_count() == before
+    assert len(begun) <= segment._cores(), "blocks were begun after Stop"
+
+    def fails(a, b):
+        raise MemoryError("no room")
+    try:
+        segment._share_out(fails, 4000, 1)
+        raise AssertionError("a helper's error was lost")
+    except MemoryError:
+        pass
+    assert threading.active_count() == before
+
+
 if __name__ == "__main__":
     listed = open(__file__, encoding="utf-8").read().split('if __name__ == "__main__":')[-1]
     forgotten = [n for n in list(globals()) if n.startswith("test_") and n + "(" not in listed]
     assert not forgotten, f"never run: {forgotten}"
+    test_shared_out_filters_give_scipys_numbers()
+    test_a_depth_within_rounding_of_its_limit()
+    test_distance_settings_of_nothing_or_without_end()
+    test_a_shape_with_gaps_is_left_to_scipy()
+    test_the_middle_of_27_is_proven()
+    test_stop_leaves_no_helper_running()
     test_only_the_rib_cage_shapes_its_outline()
     test_a_clip_on_the_skin_is_not_the_rib_cage()
     test_a_hand_on_the_belly_takes_no_cartilage(verbose=True)
@@ -2398,6 +2763,15 @@ if __name__ == "__main__":
     test_real_bone_is_no_free_organ()
     test_two_cartilages_that_touch_are_not_bowel()
     test_a_wide_faint_gap_stays_open()
+    test_a_gap_the_blur_fills_in_stays_open()
+    test_tracing_the_edges_does_not_close_a_gap()
+    test_gaps_are_seen_in_many_noise_patterns()
+    test_a_gap_right_beside_the_rib_opens()
+    test_half_dark_gaps_open_or_are_said()
+    test_a_few_dark_places_do_not_speak_for_a_whole_seam()
+    test_a_thread_is_no_gap_and_neighbors_are_not_parted()
+    test_a_broken_number_does_not_switch_the_gap_check_off()
+    test_sound_cartilage_is_not_cut()
     test_a_bone_at_the_edge_of_the_scan_is_no_organ()
     test_a_short_piece_of_rib_still_holds_its_cartilage()
     test_faint_strip_to_a_left_out_vessel_is_no_cartilage()

@@ -72,6 +72,13 @@ syndrome, looking at a model of their own body.
   sides (`DIP_SHARE`), against grain measured in the scan's own muscle (`patch_grain`: CT grain isn't independent from voxel to
   voxel). Judge a change to these over many noise patterns, never one: a single pattern has pointed the wrong
   way. A tear as bright as muscle and one or two voxels wide can still be painted over, and the README says so.
+- **Dark spots in found cartilage (`bands.gaps_through`):** a dark layer on a blurred copy only marks where to look. The seam
+  where its two sides meet decides, in the unfiltered scan: it is cut when it is dark all along, with its sides read
+  3.5 and 5 mm off. What isn't settled is left as found and marked. Every cut and doubtful spot is listed
+  (`cut_report`), and the app counts only those in the height kept and not edited by hand since
+  (`Session._dark_report`; the page asks again after such a change, and never leaves an old number standing).
+- **Thin slanted walls at the rib joints are a known hole.** Averaging along the wall found most of them, but joined
+  real breaks of 1 to 2 mm too, so it was left out. Test any new try against such breaks first.
 - **Not only one person's scan:** the rules were once tuned on too few people. Grade changes on many labelled
   public scans (right, wrong and lost cartilage for each), and look at every loss in pictures before accepting it.
 - **Calcium in cartilage** can't be told from bone by any safe rule tried so far (the best one cut real ribs), so

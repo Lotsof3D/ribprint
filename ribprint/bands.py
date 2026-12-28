@@ -13,7 +13,8 @@ from itertools import groupby
 
 import numpy as np
 
-from .stopping import check, ndi
+from .segment import ndi      # scipy.ndimage on several cores
+from .stopping import check
 
 BLUR_MM = 0.9                 # light blur, over lean tissue only (no bone, no fat)
 FIND_MM = 1.6                 # a stronger one, only to find where bands start
@@ -317,13 +318,13 @@ def _stretch(s: _Scan, start, way, before=None, known=()):
 
 def walk(s: _Scan, start, way):
     """The whole band, in stretches: past a gap, the same band is looked for a little farther on, in line
-    and with the same cross-section. The gap itself stays empty. Returns (stretches, why it ended, middles)."""
+    and with the same cross-section. The gap itself stays empty. Returns (stretches, why it ended)."""
     way = np.array(way, float)
     part, why, centers, u, before = _stretch(s, np.array(start, float) + 1.5 * way, way)
     parts = [part] if part else []
     while part and why not in ("bone", "left out", "too long") and len(parts) < 2:
         for far in np.arange(2.0, GAP_MM + 0.1, 1.0):
-            more, end, mids, u2, b2 = _stretch(s, centers[-1] + (far + 1.0) * u, u, before,
+            more, end, _, u2, b2 = _stretch(s, centers[-1] + (far + 1.0) * u, u, before,
                                              [v[2] for q in parts for v in q])
             if len(more) * STATION_MM >= (8.0 if end == "bone" else 12.0):
                 break
@@ -331,8 +332,7 @@ def walk(s: _Scan, start, way):
             break
         part, why, u, before = more, end, u2, b2
         parts.append(part)
-        centers = centers + mids
-    return parts, why, centers
+    return parts, why
 
 
 @cache
@@ -625,14 +625,454 @@ def _add_band(s: _Scan, parts, start, img, tissue, pieces, done, gaps):
                             s.grain)
 
 
-def follow(hu, bone, hard, cart, tissue, spacing, big, deep=None, log=None, raw=None):
+# a gap right through cartilage found on a blurred copy (gaps_through)
+THROUGH_MM = 6.0              # looked for with a patch of this radius, about a rib cartilage's cross-section
+THROUGH_LOOKS_MM = (3.5, 1.5), (5.0, 3.0)    # how far off its two sides are, and how thick the dark layer between
+THROUGH_SIGMA = 4.0, 2.0      # ...darker than both sides by this many times what the grain explains, and beside that
+THROUGH_SHARE = 0.5           # ...and at least this share of the way from them to the soft tissue around: nearer to that
+THROUGH_MM2 = 25.0            # ...over at least this much of the patch with cartilage on both sides
+THROUGH_BLUR_MM = 1.3         # what is as bright as cartilage on this light blur is given back to its side of a gap
+THROUGH_BESIDE_MM = 8.0       # how far around a gap its two sides are told apart
+THROUGH_PIECE_MM3 = 60.0      # ...and a side is at least this big: less is a crumb left in the gap
+# too faint to be looked at as a gap at all, but dark enough to be said (never cut):
+THROUGH_FAINT = 3.0, 0.3      # so many times the grain, and this share of the way to the soft tissue
+THROUGH_FAINT_NEAR = 0.35     # ...with at least this share of the places beside it in the same layer saying the same
+THROUGH_FAINT_MM3 = 25.0      # ...over this much, all in all
+# its two sides are apart where the seam between them is dark all along, read in round places of each radius that fits in it
+THROUGH_ROUND_MM = 2.5, 3.5, 4.5, 6.0
+THROUGH_HALF = 0.5            # dark: halfway between its typical and its brightest place lies nearer to the soft tissue (0)
+                              #    than to cartilage (1)...
+THROUGH_GRAIN = 1.64          # ...and the brightest is no brighter than grain makes 1 in 20 places that are half dark (so many times
+                              #    its spread). Or: evenly dim, no more uneven than that, and below half by more than the grain
+THROUGH_AROUND_MM = 20.0      # which way its two sides run is seen this far around the seam...
+THROUGH_LONG = 4.0            # ...where a side is twice as long as it is wide (4 in variance): a shorter one has no clear way
+THROUGH_LONG_FAINT = 2.0      # ...or a little longer than wide, where nothing is cut and only a mark is at stake
+THROUGH_ALONG = 0.35          # ...and the seam lies along a side if it faces no more than this toward its length (cosine: 20 degrees)
+THROUGH_UNCLEAR = 0.2         # where grain changes the biggest that fits by more than this, the scan can't tell: nothing is taken
+
+
+def _disc(n, radius, fine):
+    """Points of a flat round patch across n, about `fine` mm apart."""
+    g = np.arange(-np.ceil(radius / fine), np.ceil(radius / fine) + 1) * fine
+    v, w = (q.ravel() for q in np.meshgrid(g, g, indexing="ij"))
+    disc = np.hypot(v, w) <= radius
+    a = np.cross(n, (0.0, 1.0, 0.0) if abs(n[1]) < 0.8 else (1.0, 0.0, 0.0))
+    a /= np.linalg.norm(a)
+    return v[disc][:, None] * a + w[disc][:, None] * np.cross(n, a)
+
+
+def _look_across(raw, on, at, way, spacing):
+    """Read across a seam at each of the places at (N, 3 voxels), in the directions way (N, 3): how far its darkest layer lies from
+    its darker side to it (HU), and how bright that side is, for each of THROUGH_ROUND_MM. The layer may lie up to 1.6 mm off and
+    lean a little. A side is read 3.5 and 5 mm off, and the brighter counts: nearer by, a gap of 6 mm is still going on.
+    Not a number where less than half of the round place has both its sides on `on`."""
+    sp, radii = np.array(spacing, float), np.array(THROUGH_ROUND_MM)
+    off, g = np.arange(-7.5, 7.51, 0.5), np.arange(-radii[-1], radii[-1] + 0.1)
+    v, w = (q.ravel() for q in np.meshgrid(g, g, indexing="ij"))
+    far = np.hypot(v, w)
+    v, w, far = (q[far <= radii[-1]] for q in (v, w, far))
+    inner = np.flatnonzero(abs(off) <= 1.6)
+
+    def across(n):
+        a = np.cross(n, np.where(abs(n[:, 1:2]) < 0.8, [[0.0, 1.0, 0.0]], [[1.0, 0.0, 0.0]]))
+        a /= np.linalg.norm(a, axis=1, keepdims=True)
+        return a, np.cross(n, a)
+    dip, side = np.full((2, len(at), len(radii)), np.nan)
+    for k in range(0, len(at), 50):
+        here, n = at[k:k + 50], way[k:k + 50]
+        row, (a, b) = np.arange(len(here)), across(n)
+        for lean_a, lean_b in ((0, 0), (0.25, 0), (-0.25, 0), (0, 0.25), (0, -0.25)):
+            check()
+            m = n + lean_a * a + lean_b * b
+            m /= np.linalg.norm(m, axis=1, keepdims=True)
+            p, q = across(m)
+            x = ((here * sp)[:, None, None] + v[:, None, None] * p[:, None, None] + w[:, None, None] * q[:, None, None]
+                 + off[:, None] * m[:, None, None]) / sp
+            x = np.moveaxis(x, -1, 0)
+            hu = ndi.map_coordinates(raw, x, order=1, mode="nearest")
+            there = ndi.map_coordinates(on, x, order=0) > 0
+            both = np.logical_and(*(there[:, :, (s * off >= 3.4) & (s * off <= 5.6)].mean(2) >= 0.5 for s in (-1, 1)))
+            for i, radius in enumerate(radii):
+                use = both & (far <= radius)
+                line = (hu * use[:, :, None]).sum(1) / np.maximum(use.sum(1), 1)[:, None]
+                three = (line[:, :-2] + line[:, 1:-1] + line[:, 2:]) / 3
+                j = inner[three[:, inner - 1].argmin(1)]
+                beside = np.minimum(*(np.max([np.mean([line[row, np.clip(j + s * far_off + e, 0, len(off) - 1)] for e in range(-2, 3)],
+                                                      axis=0) for far_off in (7, 10)], axis=0) for s in (-1, 1)))
+                deep = beside - three[row, j - 1]
+                best = (use.sum(1) >= 0.5 * (far <= radius).sum()) & ~(dip[k:k + 50, i] >= deep)
+                dip[k:k + 50, i][best], side[k:k + 50, i][best] = deep[best], beside[best]
+    return dip, side
+
+
+def _two_sides(seam, sides):
+    """The two sides (labels) that meet at this seam, 0 for one that isn't there."""
+    beside = sides[ndi.binary_dilation(seam, np.ones((3, 3, 3), bool))]
+    count = np.bincount(beside[beside > 0], minlength=2)
+    one, other = np.argsort(-count)[:2]
+    return one, other if count[other] else 0
+
+
+def _where_they_meet(seam, sides, near, spacing):
+    """Halfway between the two sides of a seam, all around it, where they are no more than 8 mm apart: the whole of the gap a
+    thread is the rest of, open or not. Returns it as a seam, and which side each voxel is nearer to."""
+    one, other = _two_sides(seam, sides)
+    a, b = (ndi.distance_transform_edt(sides != k, sampling=spacing) for k in (one, other))
+    meet = near & (a <= 4.5) & (b <= 4.5) & (abs(a - b) <= 1.25 * np.cbrt(np.prod(spacing)))
+    return meet, np.where(near, np.where(a < b, one, other), 0)
+
+
+def _runs_along(seam, sides, solid, start, spacing, long=THROUGH_LONG):
+    """Does this seam lie along both its sides: two cartilages side by side that touch, and no tear across one?
+    seam, sides: a box that begins at `start` in solid, the bone and cartilage around with the gap left out."""
+    from . import segment as seg
+    one, other = _two_sides(seam, sides)
+    if not other:
+        return False
+    sp, at = np.array(spacing, float), np.argwhere(seam)
+    middle = at[np.argmin((((at - at.mean(0)) * sp) ** 2).sum(1))] + start
+    pad = np.ceil(seg._mm_to_vox(THROUGH_AROUND_MM, spacing)).astype(int)
+    lo = np.maximum(middle - pad, 0)
+    here = solid[tuple(slice(a, b) for a, b in zip(lo, middle + pad + 1))]
+    # (the two sides are only known near the gap: further on, what hangs together with one belongs to the nearer of them)
+    known = np.argwhere((sides == one) | (sides == other))
+    to = known + start - lo
+    ok = ((to >= 0) & (to < here.shape)).all(1)
+    mark = np.zeros(here.shape, np.int32)
+    mark[tuple(to[ok].T)] = sides[tuple(known[ok].T)]
+    lab, n = ndi.label(here, np.ones((3, 3, 3), bool))
+    ours = np.zeros(n + 1, bool)
+    ours[np.unique(lab[mark > 0])] = True
+    ours[0] = False
+    nearest = ndi.distance_transform_edt(mark == 0, sampling=spacing, return_distances=False, return_indices=True)
+    place = np.argwhere(ours[lab])
+    place = place[(((place + lo - middle) * sp) ** 2).sum(1) <= THROUGH_AROUND_MM ** 2]
+    which = mark[tuple(nearest)][tuple(place.T)]
+    slope = np.stack(np.gradient(ndi.gaussian_filter((sides == one).astype(np.float32), 3.0 / sp)
+                                 - ndi.gaussian_filter((sides == other).astype(np.float32), 3.0 / sp), *spacing), -1)[seam]
+    slope /= np.maximum(np.linalg.norm(slope, axis=1, keepdims=True), 1e-9)
+    for k in (one, other):
+        side = place[which == k] * sp
+        if len(side) < 10:
+            return False
+        spread, axes = np.linalg.eigh(np.cov(side.T))
+        if spread[2] < long * spread[1] or np.median(abs(slope @ axes[:, 2])) > THROUGH_ALONG:
+            return False
+    return True
+
+
+def _faint_marks(faint, raw, taken, cart, hard, usual, around, spacing):
+    """Dark layers too faint to be looked at as a gap, where neighboring places agree: a mask of what is worth saying.
+    faint: for each angle looked at, (its direction, the places (N, 3) that look dark there). taken: what is cut or in doubt already.
+    Left out: what lies within 8 mm of that, the groove between two cartilages side by side (see _runs_along), and a spot that
+    is itself hardly darker than the cartilage beside it."""
+    from . import segment as seg
+    sp, full = np.array(spacing, float), np.ones((3, 3, 3), bool)
+    hit, angle, out, solid = np.zeros(cart.shape, bool), np.zeros(cart.shape, np.int16), np.zeros(cart.shape, bool), cart | hard
+    reach = np.maximum(np.round(3.0 / sp).astype(int), 1)
+    layer = THROUGH_FAINT_NEAR / 2 / (2 * reach.min() + 1)      # (every other voxel is looked at, and one layer of the box counts)
+    for k, (_, at) in enumerate(faint, start=1):
+        check()
+        if len(at) < 3:
+            continue
+        lo = at.min(0) - reach
+        place = np.zeros(at.max(0) - lo + reach + 1, np.float32)
+        place[tuple((at - lo).T)] = 1
+        agree = at[ndi.uniform_filter(place, 2 * reach + 1, mode="constant")[tuple((at - lo).T)] >= layer]
+        hit[tuple(agree.T)], angle[tuple(agree.T)] = True, k
+    if taken.any():
+        hit &= ~seg._grow(taken, THROUGH_BESIDE_MM, spacing)
+    lab, n = ndi.label(ndi.binary_dilation(hit, full), full)
+    lab *= hit
+    big = np.bincount(lab.ravel(), minlength=n + 1) * 2 * np.prod(sp) >= THROUGH_FAINT_MM3
+    pad = np.ceil(seg._mm_to_vox(THROUGH_BESIDE_MM, spacing)).astype(int)
+    for i, o in enumerate(ndi.find_objects(lab), start=1):
+        check()
+        if o is None or not big[i]:
+            continue
+        box = tuple(slice(max(a.start - p, 0), a.stop + p) for a, p in zip(o, pad))
+        mark = lab[box] == i
+        spot = mark & cart[box]
+        by = cart[box] & seg._grow(mark, 6.0, spacing) & ~seg._grow(mark, 1.0, spacing)
+        side = min(float(raw[box][by].mean()), usual) if by.any() else usual
+        if not spot.any() or side - raw[box][spot].mean() < THROUGH_FAINT[1] * (side - around):
+            continue
+        way = np.array(faint[np.bincount(angle[box][mark]).argmax() - 1][0])
+        # its two sides: what is found on either side of the layer, next to it
+        grid = np.moveaxis(np.indices(mark.shape), 0, -1)
+        away = ((grid - np.argwhere(mark).mean(0)) * sp) @ way
+        beside = np.where(solid[box] & ~mark & seg._grow(mark, THROUGH_BESIDE_MM, spacing), np.where(away > 0, 1, 2), 0)
+        if not _runs_along(mark, beside, solid, np.array([b.start for b in box]), spacing, THROUGH_LONG_FAINT):
+            out[box] |= mark
+    return out
+
+
+def _through(seam, sides, raw, solid, around, usual, grain, spacing, beyond=False):
+    """Does the scan show a gap all along this seam between two sides: True, False, or None where it looks dark but does not
+    settle it. Grain makes some places in sound cartilage as dark as a gap, and a path through the darkest of them is what was
+    found. So the question is not how dark the seam is on average but whether it is dark everywhere: a real gap is, up to
+    its brightest place. One that is only half dark is still as dark in one place as in the next, but for the grain, where
+    cartilage that is dim in places is not. grain: how much it changes the reading of a round place, for each of THROUGH_ROUND_MM.
+    beyond: the seam is the whole gap around a thread (see _where_they_meet). It goes on past the cartilage, where there is
+    nothing to read, and it has to be dark at its brightest place without any allowance for grain: that place may be a last
+    sound bridge."""
+    sp = np.array(spacing, float)
+    one, other = _two_sides(seam, sides)
+    if not other:
+        return False
+    slope = np.stack(np.gradient(ndi.gaussian_filter((sides == one).astype(np.float32), 3.0 / sp)
+                                 - ndi.gaussian_filter((sides == other).astype(np.float32), 3.0 / sp), *spacing), -1)
+    at = np.argwhere(seam)
+    at = at[np.unique(np.round(at * sp / 2.0).astype(int), axis=0, return_index=True)[1]]
+    way = slope[tuple(at.T)]
+    steep = np.linalg.norm(way, axis=1)
+    at, way = at[steep > 1e-6], (way / np.maximum(steep, 1e-9)[:, None])[steep > 1e-6]
+    if not len(at):
+        return False
+    dip, side = _look_across(raw, solid.astype(np.float32), at, way, spacing)
+    # (no brighter than cartilage usually is here: beside calcium, plain cartilage would look like a gap)
+    level = []
+    for d, s in zip(dip.T, side.T):
+        d, s = d[np.isfinite(d)], s[np.isfinite(d)]
+        level.append((s - d - around) / max(np.median(np.minimum(s, usual)) - around, 1.0) if len(d) else d)
+    # Those that fit in the seam (some 2.5 voxels thick) and could be read along at least half of it. A big one evens out the
+    # grain but takes in muscle from around the cartilage, a small one sees where the cartilage goes on: so they all have to agree
+    area = seam.sum() * np.cbrt(np.prod(sp)) ** 2 * (len(level[0]) / len(at) if beyond else 1)
+    fits = [i for i, radius in enumerate(THROUGH_ROUND_MM)
+            if 2 * np.pi * radius ** 2 <= area and len(level[i]) > 0.5 * len(level[0])]
+    if not len(level[0]) and 2 * np.pi * THROUGH_ROUND_MM[0] ** 2 <= area:
+        return None
+    if not fits:
+        # a thread of a few voxels, thinner than any cartilage: by itself, dark ones show no gap (see _still_apart)
+        if not len(level[0]):
+            return None if (raw[seam].mean() - around) / max(usual - around, 1.0) <= THROUGH_HALF else False
+        return bool(np.median(level[0]) <= THROUGH_HALF)
+    typical, brightest = np.array([np.percentile(level[i], (50, 95)) for i in fits]).T
+    if typical[-1] > THROUGH_HALF:
+        return False
+    share = grain[fits] / (usual - around)
+    dark = ((np.maximum(typical, 0) + brightest) / 2 <= THROUGH_HALF).all()
+    even = ((typical <= THROUGH_HALF).all() and typical[-1] <= THROUGH_HALF - share[-1]
+            and (brightest - typical <= THROUGH_GRAIN * share).all())
+    # (what was read must speak for most of the seam, not for a few places of it)
+    clear = share[-1] <= THROUGH_UNCLEAR and (beyond or 2 * len(level[0]) >= len(at))
+    allowed = 0 if beyond else THROUGH_GRAIN * share
+    return True if (dark or even) and (brightest <= THROUGH_HALF + allowed).all() and clear else None
+
+
+def _still_apart(sheet, cart, raw, light, around, usual, calm, hard, spacing, unsure=None):
+    """What of `sheet` stays out of the cartilage. The sheet that shows a gap also takes in some of the cartilage beside
+    it: what is bright there (on `light`, a light blur) goes back to its own side, but never so that two sides touch,
+    even by a corner. Where the cartilage goes on around it, it is a dark place, not a gap through it, and nothing is
+    taken out. Nor where the scan does not show it dark all along the seam where its two sides would meet (see _through):
+    where that can't be told, it is marked in `unsure`. So is a seam that lies along two neighbors that touch (see
+    _runs_along), and a thread of a few voxels unless the whole gap around it is dark. Bone (hard) can be one of the two sides: that is where a rib ends.
+    calm: soft tissue, where the grain is measured."""
+    from skimage.segmentation import watershed
+    from . import segment as seg
+    full, gap, solid, grain = np.ones((3, 3, 3), bool), sheet & cart, cart | hard, None
+    out, half = np.zeros_like(gap), around + (1 - THROUGH_SHARE) * (usual - around)
+    lab, _ = ndi.label(gap, full)
+    pad = np.ceil(seg._mm_to_vox(THROUGH_BESIDE_MM, spacing)).astype(int)
+    for n_gap, o in enumerate(ndi.find_objects(lab), start=1):
+        check()
+        box = tuple(slice(max(a.start - p, 0), a.stop + p) for a, p in zip(o, pad))
+        here = lab[box] == n_gap
+        near = seg._grow(here, THROUGH_BESIDE_MM, spacing)
+        sides, n = ndi.label(solid[box] & ~gap[box] & near, full)
+        ok = np.bincount(sides.ravel(), minlength=n + 1) * np.prod(spacing) >= THROUGH_PIECE_MM3
+        ok[0] = False
+        touch = np.zeros(n + 1, bool)
+        touch[np.unique(sides[ndi.binary_dilation(here, full)])] = True
+        if (ok & touch).sum() < 2:
+            continue
+        crumbs = (sides > 0) & ~ok[sides] & touch[sides] & cart[box]
+        sides[~ok[sides]] = 0
+        mine = here | crumbs
+        # (each side grows into the sheet from bright to dark, so they meet where it is darkest)
+        wide = mine | (sheet[box] & near)
+        sides = watershed(-light[box], sides, full, mask=wide | (sides > 0))
+        seam = mine & (ndi.maximum_filter(sides, 3) != ndi.minimum_filter(np.where(sides > 0, sides, n + 1), 3))
+        seams, k = ndi.label(seam, full)
+        if not k:
+            continue
+        if grain is None:
+            at = np.argwhere(calm)
+            at = at[::max(1, len(at) // 300)]
+            some = np.array(_directions())
+            read = _look_across(raw, (~hard).astype(np.float32), at, some[np.arange(len(at)) % len(some)], spacing)[0]
+            grain = np.array([seg._spread(q[np.isfinite(q)]) for q in read.T])
+        found, start = [], np.array([b.start for b in box])
+        for i in range(1, k + 1):
+            one = seams == i
+            said = _through(one, sides, raw[box], solid[box], around, usual, grain, spacing)
+            if said and one.sum() * np.cbrt(np.prod(spacing)) ** 2 < 2 * np.pi * THROUGH_ROUND_MM[0] ** 2:
+                meet, nearer = _where_they_meet(one, sides, near, spacing)
+                said = _through(meet, nearer, raw[box], solid[box], around, usual, grain, spacing, beyond=True) or None
+            if said and _runs_along(one, sides, solid & ~gap, start, spacing):
+                said = None
+            found.append(said)
+        # what lies nearest to a seam that is a gap: that seam, and all that is dark
+        far, at = ndi.distance_transform_edt(~seam, sampling=spacing, return_indices=True)
+        near_seam = seams[tuple(at)]
+        dark = mine & (seam | ((light[box] < half) & (far <= THROUGH_BESIDE_MM / 2)))
+        out[box] |= dark & np.array([False, *(f is True for f in found)])[near_seam]
+        if unsure is not None:
+            unsure[box] |= dark & np.array([False, *(f is None for f in found)])[near_seam]
+    if unsure is not None:
+        unsure &= ~out
+    return out
+
+
+def gaps_through(raw, cart, hard, tissue, spacing, unsure=None):
+    """Cartilage voxels that lie in a gap the scan itself shows. Thick cartilage is found on a copy blurred over several
+    mm: that lifts a gap of up to about 5 mm to the brightness of faint cartilage, and tracing the edges on the lighter
+    copy grows both its sides 2.5 mm into it. So wherever cartilage was found, the scan itself (raw, not blurred, noise
+    not filtered) is read along a thin layer about as wide as a cartilage, at any angle, and compared with the same
+    patch moved a few mm to each side. Only places with cartilage or bone on BOTH sides count (bone is read
+    as no brighter than cartilage), whether or not the place in between was found, so grain that let through a few bright
+    voxels can't hide a gap. One voxel says nothing in a grainy scan; a whole cross-section does. The grain of such a patch
+    is measured in the soft tissue of this scan. Places that look dark but are not settled are marked in `unsure`."""
+    from . import segment as seg
+    out = np.zeros_like(cart)
+    box = seg._bbox(cart, int(np.ceil(26.0 / min(spacing))), cart.shape)
+    if box is None:
+        return out
+    whole, (raw, cart, hard, tissue) = out[box], (v[box] for v in (raw, cart, hard, tissue))
+    sp = np.array(spacing, float)
+    if not np.isfinite(raw).all():      # (one voxel that is no number would make every average it is in no number either)
+        raw = raw[tuple(ndi.distance_transform_edt(~np.isfinite(raw), return_distances=False, return_indices=True))]
+    lean = tissue & ~seg._grow(hard, 1.5, spacing) & (raw < 300)
+    total, weight = lean_blur(raw, lean, spacing)
+    img = np.where(weight > 0.3, total / np.maximum(weight, 0.3), -1000)
+    lean &= img > 10
+    ring = seg._grow(cart, 10.0, spacing) & ~seg._grow(cart, 5.0, spacing) & lean
+    calm = ndi.binary_erosion(lean, iterations=2) & ~seg._grow(cart, 3.0, spacing) & seg._grow(cart, 25.0, spacing)
+    if ring.sum() < 100 or calm.sum() < 500:
+        return out
+    around, usual = float(np.median(img[ring])), float(np.median(raw[cart]))
+    total, weight = lean_blur(np.clip(raw, around - 60.0, 260.0), ~hard, spacing, THROUGH_BLUR_MM)
+    light = np.where(weight > 0.02, total / np.maximum(weight, 0.02), around)
+    del img, ring, total, weight
+    # every place looked at is a voxel, so a patch is a fixed list of steps through the scan laid out in one row
+    more = int(np.ceil((THROUGH_MM + max(far for far, _ in THROUGH_LOOKS_MM) + 2.0) / min(spacing))) + 1
+    shape = tuple(n + 2 * more for n in raw.shape)
+    row = np.array([shape[1] * shape[2], shape[2], 1])
+    # (one very dark or bright voxel, fat or calcium, must not decide for a whole patch)
+    plain = np.clip(raw, around - 60.0, 260.0)
+    plain[hard] = usual
+    value = np.pad(plain, more).ravel().astype(np.float32)
+
+    def laid_out(on):
+        return np.where(np.pad(on, more).ravel(), value, np.float32(np.nan))       # (what doesn't count is no number)
+
+    own, soft, any_soft = laid_out(cart | hard), laid_out(lean), laid_out(~hard)
+    del value, lean
+    at = np.argwhere(cart)
+    at = at[at.sum(1) % 2 == 0] if min(spacing) >= 1.0 else at[(at[:, 1:] % 2 == 0).all(1)]    # (neighbors' patches overlap)
+    still = np.argwhere(calm)
+    at, still = ((q + more) @ row for q in (at, still[::max(1, len(still) // 1500)]))
+    found, near, faint = np.zeros(own.size, bool), np.ones((3, 3, 3), bool), []
+
+    # every voxel some patch reaches, in one row: what a patch reads there is worked out once for all patches
+    reach = seg._grow(cart, THROUGH_MM + 1.5 * max(spacing), spacing)
+    reach = (np.argwhere(reach) + more) @ row
+    slot = np.zeros(own.size, np.int32)
+    slot[reach] = np.arange(len(reach))
+
+    def level(places, volume, steps):
+        total, count = np.zeros(len(places), np.float32), np.zeros(len(places), np.uint8)
+        for o in steps:
+            v = volume.take(places + o)
+            on = v == v
+            total += np.where(on, v, np.float32(0))
+            count += on
+        return total / np.maximum(count, 1), count > 0
+
+    def three(places, volume, up, down, mid):
+        """At each place how bright it is on one side, on the other and in between, and whether all three show there."""
+        out = np.zeros((len(places), 4), np.float32)
+        for k in range(0, len(places), 100_000):
+            check()
+            o = places[k:k + 100_000]
+            (a, in_a), (b, in_b), (c, in_c) = level(o, volume, up), level(o, volume, down), level(o, any_soft, mid)
+            ok = in_a & in_b & in_c
+            out[k:k + 100_000] = np.stack([a, b, c, ok], 1) * ok[:, None]
+        return out
+
+    def compare(places, patch, read):
+        """The same for whole patches: the average of each, and at how many points of the patch all three show."""
+        sums = np.zeros((len(places), 4), np.float32)
+        for k in range(0, len(places), 20_000):
+            o = places[k:k + 20_000]
+            for some in np.array_split(patch, -(-len(patch) * len(o) // 100_000)):     # (many points in one go)
+                check()
+                for one in read((some[:, None] + o).ravel()).reshape(len(some), len(o), 4):
+                    sums[k:k + 20_000] += one
+        return (sums[:, :3] / np.maximum(sums[:, 3:], 1)).T, sums[:, 3]
+
+    for n in _directions():
+        check()
+        # (measured at points about a millimeter apart, marked at every voxel)
+        patch, every = (np.unique(np.round(_disc(n, THROUGH_MM, max(0.9 * min(spacing), fine)) / sp).astype(int), axis=0) @ row
+                        for fine in (1.1, 0.5))
+        for far, thick in THROUGH_LOOKS_MM:
+            def line(*steps):
+                return sorted({int(np.round(h * n / sp).astype(int) @ row) for h in steps})
+            up, down, mid = line(far, far + 1.0), line(-far, -far - 1.0), line(*np.arange(-thick / 2 + 0.25, thick / 2, 0.5))
+            (a, b, c), points = compare(still, patch, lambda v: three(v, soft, up, down, mid))
+            grain = ((a + b) / 2 - c)[points > 0.8 * len(patch)]
+            if len(grain) < 50:
+                continue
+            grain = seg._spread(grain)
+            there = three(reach, own, up, down, mid)
+            (a, b, c), points = compare(at, patch, lambda v: there[slot[v]])
+            del there
+            # (no brighter than cartilage usually is here: beside calcium, plain cartilage would look like a gap)
+            side = np.minimum(np.minimum(a, b), usual)
+            grain = grain * np.sqrt(len(patch) / np.maximum(points, 1))
+            some = ((points * np.pi * THROUGH_MM ** 2 / len(patch) >= THROUGH_MM2)
+                    & (side - c > np.maximum(THROUGH_SIGMA[1] * grain, THROUGH_SHARE * (side - around))))
+            sure = some & (side - c > THROUGH_SIGMA[0] * grain)
+            if unsure is not None:
+                dim = ((points * np.pi * THROUGH_MM ** 2 / len(patch) >= THROUGH_MM2) & (side > around + 10.0)
+                       & (side - c > np.maximum(THROUGH_FAINT[0] * grain, THROUGH_FAINT[1] * (side - around))))
+                faint.append((n, np.stack(np.unravel_index(at[dim], shape), 1) - more))
+            if not sure.any():
+                continue
+            # a sure place, and what goes on from it at the same angle and looks the same: near the rim of a gap, or
+            # where grain fills it, one patch alone is not enough
+            k = np.stack(np.unravel_index(at[some], shape))
+            k = tuple(k - k.min(1, keepdims=True) + 1)
+            seen, seed = np.zeros((2, *(v.max() + 2 for v in k)), bool)
+            seen[k], seed[k] = True, sure[some]
+            at_gap = ndi.binary_propagation(seed, near, ndi.binary_dilation(seen, near))[k]
+            places, bar = at[some][at_gap], (side - THROUGH_SHARE * (side - around))[some][at_gap]
+            # (at the surface of the band a tilted gap has it on one side only)
+            beside = level(reach, own, up)[1] | level(reach, own, down)[1]
+            for i in range(len(mid)):
+                check()
+                # only the layers that are dark themselves: the edges of the cartilage beside a gap stay
+                dark = places[level(places, any_soft, patch + mid[i])[0] < bar]
+                for some in np.array_split(dark, -(-len(dark) * len(every) // 1_000_000)) if len(dark) else ():
+                    check()
+                    o = (some[:, None] + every).ravel()
+                    found[o[beside[slot[o]]] + mid[i]] = True
+    found = found.reshape(shape)[(slice(more, -more),) * 3] & ~hard
+    whole |= _still_apart(found, cart, plain, light, around, usual, calm, hard, spacing,
+                          None if unsure is None else unsure[box])
+    if unsure is not None:
+        unsure[box] |= _faint_marks(faint, plain, whole | unsure[box], cart, hard, usual, around, spacing) & cart & ~whole
+    return out
+
+
+def follow(hu, bone, hard, cart, tissue, spacing, big, raw, deep=None, log=None):
     """Bands that go on from a rib's end (big: the skeleton), added to the cartilage already found.
     raw: the scan itself, where hu has its noise filtered. Every place painted is checked on it for gaps.
     hard: bone, left-out bone included. tissue: voxels that may be cartilage at all.
     deep: places deep in the belly, where no rib ends (a vessel bright with dye can look like one)."""
     from . import segment as seg
     log = log or (lambda *a: None)
-    raw = hu if raw is None else raw
     done, gaps = np.zeros_like(cart), np.zeros_like(cart)
     if not big.any():
         return done
@@ -688,7 +1128,7 @@ def follow(hu, bone, hard, cart, tissue, spacing, big, deep=None, log=None, raw=
                 c = c + corner
                 if any(np.linalg.norm(c - d) < 6.0 for d in begun):
                     continue
-                parts, ended, _ = walk(reader, c, way)
+                parts, ended = walk(reader, c, way)
                 if _is_band(reader, [v for q in parts for v in q], ended, clear):
                     begun.append(c)
                     _add_band(reader, parts, c, img, tissue, pieces, done, gaps)

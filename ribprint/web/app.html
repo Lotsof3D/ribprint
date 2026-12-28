@@ -64,20 +64,20 @@
         <input type="range" id="s_calc" name="calc_hu" min="150" max="450" step="10" value="200" data-unit="HU" aria-describedby="help_calc">
         <span id="help_calc">Raise to keep only brighter spots.</span>
       </div>
-      <label class="ck"><input type="checkbox" id="c_discs" name="find_discs" checked> Spinal discs (printed with cartilage)</label>
+      <label class="ck"><input type="checkbox" name="find_discs" checked> Spinal discs (printed with cartilage)</label>
       <label class="ck"><input type="checkbox" id="c_calc" name="find_calcium" checked> Possible calcium buildup</label>
-      <label class="ck" title="Screws, plates, rods, wires and clips, as their own part. Plastic implants (such as PEEK) look like soft tissue on CT and can't be found."><input type="checkbox" id="c_metal" name="find_metal" checked> Metal implants</label>
-      <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" id="c_shoulders" name="keep_shoulders"> Shoulder blades, collar bones and arms</label>
-      <label class="ck"><input type="checkbox" id="c_noise" name="auto_cart_noise" checked> Automatic noise compensation</label>
+      <label class="ck" title="Screws, plates, rods, wires and clips, as their own part. Plastic implants (such as PEEK) look like soft tissue on CT and can't be found."><input type="checkbox" name="find_metal" checked> Metal implants</label>
+      <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" name="keep_shoulders"> Shoulder blades, collar bones and arms</label>
+      <label class="ck"><input type="checkbox" name="auto_cart_noise" checked> Automatic noise compensation</label>
       <p class="hint">Reduces grain before looking for cartilage on noisy scans. It can soften thin tips or narrow gaps. Your slider values stay the same.</p>
-      <label class="ck"><input type="checkbox" id="c_markers" name="find_markers"> Look for nonmetal skin markers (experimental, tested on simulated scans only)</label>
+      <label class="ck"><input type="checkbox" name="find_markers"> Look for nonmetal skin markers (experimental, tested on simulated scans only)</label>
       <p class="hint warnline" id="searchPending" role="status" hidden>The model still uses the previous settings. Run the search again to apply your changes.</p>
       <button id="btnFind" class="primary wide" disabled>Find bone and cartilage</button>
       <p class="hint">This runs by itself when you open a scan, then the 3D model is built. To redo it, change the
         numbers and press the button again. Lower numbers find fainter tissue but may grab extra. Your hand edits are kept.</p>
     </section>
 
-    <section id="secTouch">
+    <section>
       <h2>2. Touch up</h2>
       <div class="sliceOnly">
       <label class="ck"><input type="checkbox" id="c_faint" disabled> Highlight faint cartilage in cyan</label>
@@ -157,6 +157,9 @@
             <label>Depth Y<input type="number" id="bedY" min="1" step="any"></label>
             <label>Height Z<input type="number" id="bedZ" min="1" step="any"></label>
           </div>
+          <label class="ck"><input type="checkbox" id="fitAuto"> Shrink the print to fit by itself</label>
+          <p class="hint">Sets the print size each time the 3D preview is updated, never above life size (100%). Moving the
+            Print size slider turns this off.</p>
           <p id="fitStatus" role="status" class="hint"></p>
           <button id="btnFit" class="wide" hidden></button>
         </details>
@@ -224,12 +227,13 @@
     <label><input type="checkbox" id="c_overlay" checked> show colors</label>
     <label title="Color what the automatic fixes add: filled insides of bones, sealed rib ends, bone joined across a gap, and more. The model as found leaves these out. Thin bone walls (followed on the scan) and the marrow space inside found bone (colored in by the program) get a color too: they are in both models. Only changes what the slices show, never the model."><input type="checkbox" id="c_fixes" disabled> show automatic fixes</label>
     <label><select id="window"><option value="soft">soft tissue view</option><option value="bone">bone view</option></select></label></div>
-  <div id="log">Open a CT scan (a DICOM folder, or a .nrrd / .nii.gz / .mha file) to begin. ribprint then finds the bone and cartilage and builds the 3D model by itself. Nothing leaves this computer.</div>
+  <div id="log">Open a CT scan (a DICOM folder, or a .nrrd / .nii.gz / .mha file) to begin. ribprint then finds the bone and cartilage and builds the 3D model by itself, by fixed rules (no AI). It works best with sharp scans: slices of 1.25 mm or thinner, in the soft-tissue series. Nothing leaves this computer.</div>
   <button id="btnAbout" title="About ribprint, safety and licenses">Not a medical device · About</button>
   <div id="fixKey" hidden>
     <span>Only in the model with the automatic fixes: <i style="background:#A855F7"></i>filled inside of a bone <i style="background:#00E5C0"></i>sealed rib end
       <i style="background:#22C55E"></i>bone joined across a gap <i style="background:#FFB020"></i>fitted disc <i style="background:#A78BFA"></i>false disc turned back into bone</span>
-    <span>In both models: <i style="background:#F472B6"></i>thin bone wall, followed on the scan <i style="background:#0000A0"></i>marrow space inside found bone, colored in by the program</span>
+    <span>In both models: <i style="background:#F472B6"></i>thin bone wall, followed on the scan <i style="background:#0000A0"></i>marrow space inside found bone, colored in by the program
+      <i style="background:#FFFFFF"></i>cartilage left out at a dark spot (it may be sound cartilage) <i style="background:#000000"></i>dark spot left as found</span>
   </div>
 </footer>
 
@@ -263,8 +267,11 @@
   <p><b>ribprint is not a medical device.</b> The models are for understanding and education, not for diagnosis or
     planning treatment. They can miss things or show things that aren't there. Talk to your doctor about what your scan shows.</p>
   <p><b>A CT scan is a still picture.</b> A normal-looking model cannot rule out a problem that only
-    appears when you move, breathe or twist. Faint cartilage can look like a gap in the model.
-    Check gaps against the original slices.</p>
+    appears when you move, breathe or twist. A gap in the model, or a place where two parts are joined, can be
+    ribprint's mistake: faint cartilage gets missed, and close parts can run together. Check both against the original slices.</p>
+  <p><b>Rules, not AI.</b> ribprint reads the scan by fixed rules about brightness and shape. It works best with sharp
+    scans (slices of 1.25 mm or thinner). Scans with thicker slices still run, but the model comes out rougher.
+    A sharp scan doesn't make sure the model is right.</p>
   <p>Your scan stays on this computer. Nothing is uploaded.</p>
   <p><label><input type="checkbox" id="c_updates" checked> Check for a newer version when ribprint starts.</label>
     <span class="muted">It only asks GitHub for the list of ribprint versions. Nothing about you, this computer or your scans is sent.</span>

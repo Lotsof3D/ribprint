@@ -36,7 +36,8 @@ from __future__ import annotations
 import numpy as np
 
 from . import pieces
-from .stopping import check, ndi
+from .segment import ndi      # scipy.ndimage on several cores
+from .stopping import check
 
 LOOK_MM = 5.0          # bright end plates are looked for this far above and below a spot
 BLUR_MM = 1.5          # in-slice blur before scoring (the scan's own grain would score too)

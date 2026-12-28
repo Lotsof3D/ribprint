@@ -150,11 +150,12 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         # metal-bright contrast dye in the blood, in left-out shoulders and arms
         "metal": metal_info,
         **({"metal_note": seg.METAL_NOTE} if metal_info.get("pieces") else {}),
-        "gaps_repaired": {k: len(v) for k, v in masks["repairs"].items()},
+        "gaps_repaired": {"bone": len(masks["repairs"]["bone"])},
         # places to check against the slices: a join can hide a real separation, and an
         # open gap can be faint cartilage the rules missed (voxel numbers are z, y, x)
         "cartilage_gaps_open": masks.get("cartilage_gaps_open", []),
         "bone_joins": masks["repairs"]["bone"],
+        **seg.cut_report(masks["repairs"].get("cartilage_cut", []), masks.get("cartilage_dark_not_cut", [])),
         # what the automatic steps added (filled bone, bone joined across gaps, sealed rib
         # ends...), in ml; the desktop app can show where, or leave the guesses out. "wall"
         # (followed on the scan) and "inside" (marrow space inside seen bone: inferred, not seen)
@@ -170,6 +171,8 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
     log(f"Spinal discs found: {n_discs} (saved with the cartilage, same material)")
     if masks.get("spine_joints"):
         log(f"Joints between vertebrae found: {len(masks['spine_joints'])} (the spine is saved as spine.stl)")
+    log(f"Cartilage left out at {len(report['cartilage_cuts'])} dark spot(s), {len(report['cartilage_dark_not_cut'])} left as "
+        "found. " + seg.CUT_NOTE)
     log(f"Calcium spots found: {n_calc} ({calc_ml:.2f} ml)" + ("  -> calcium.stl" if n_calc else ""))
     if metal_info.get("pieces"):
         log(f"Metal pieces found: {metal_info['pieces']} ({metal_info['ml']:.2f} ml)  -> metal.stl")

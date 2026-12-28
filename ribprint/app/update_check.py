@@ -68,19 +68,19 @@ def compare(releases, current: str = __version__) -> dict:
     return {"newer": True, "current": current, "version": ver, "url": PAGE_URL + tag}
 
 
-def fetch_releases(timeout: float = TIMEOUT_S):
+def fetch_releases():
     req = urllib.request.Request(API_URL, headers={
         "User-Agent": "ribprint", "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
         if r.status != 200:
             return None
         return json.loads(r.read(2_000_000))
 
 
-def check(enabled: bool) -> dict:
+def check() -> dict:
     """Never raises. {"newer": False} on any problem or when turned off."""
-    if not enabled or os.environ.get("RIBPRINT_NO_UPDATE_CHECK"):
-        return {"newer": False, "current": __version__, "off": True}
+    if os.environ.get("RIBPRINT_NO_UPDATE_CHECK"):
+        return {"newer": False, "current": __version__}
     try:
         return compare(fetch_releases())
     except Exception:

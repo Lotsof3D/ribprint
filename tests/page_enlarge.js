@@ -52,7 +52,7 @@ function newPage(code) {
     canvas.size = () => !$("#views").names.has("big") ? [400, 300 - BAR] : el.names.has("chosen") ? [804, 604 - BAR] : [0, 0];
     return { axis, el, canvas, bar, box, title };
   });
-  const srv = { job: { busy: false, task: "", log: [] }, open: true, labels: true, sent: [], slices: [], confirm: false, extra: {}, fix_sliders: null, codes: [] };
+  const srv = { job: { busy: false, task: "", log: [] }, open: true, labels: true, sent: [], slices: [], extra: {}, fix_sliders: null, codes: [] };
   const info = () => ({ open: srv.open, shape: SHAPE, spacing: MM, modality: "CT", z_range: [0, SHAPE[0]], settings: {}, model: "fixed", scan_warnings: [], phi_fields: 0, extra: srv.extra, fix_sliders: srv.fix_sliders });
   const slice = q => {
     const [c, r] = PLANE[q.get("axis")], w = SHAPE[c], h = SHAPE[r], b = new ArrayBuffer(12 + 2 * w * h), d = new DataView(b);
@@ -65,7 +65,7 @@ function newPage(code) {
     info, preview: () => ({ parts: [{ name: "bone" }], current: true, gen: 1, names: ["", "bone"], ml: [0, 1] }),
     list_series: () => ({ series: [{ uid: "1", slices: 40, modality: "CT" }] }),
     stop: () => { Object.assign(srv.job, { busy: false, stopped: true }); return {}; },
-    paint: () => ({ changed: 5 }), delete_blob: () => srv.confirm ? { needs_confirm: true, label: "bone", ml: 90, piece: 1, gen: 1 } : { deleted: false } };
+    paint: () => ({ changed: 5 }), delete_blob: () => ({ deleted: false }) };
   const job = task => { srv.job = { busy: true, task, log: [] }; return {}; };
   const fetch = async (url, opt = {}) => {
     const [path, q] = url.replace("/api/", "").split("?"), body = opt.body ? JSON.parse(opt.body) : null;

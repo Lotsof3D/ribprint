@@ -64,6 +64,9 @@ SKIN_METAL_NOTE = ("The metal at the skin is in this print, as chosen: skin mark
 # what the slice views draw for a voxel an automatic fix added, when asked to show them:
 # FIX_SHOWN + the fix's seg.FIX_* code, in place of its tissue label
 FIX_SHOWN = 10
+CUT_SHOWN, UNSURE_SHOWN = 18, 19    # cartilage left out at a dark spot, and dark spots left as found
+DARK_WORDS = {CUT_SHOWN: "the program left out cartilage at this dark spot. It may be sound cartilage",
+              UNSURE_SHOWN: "a dark spot. The scan doesn't settle whether it is a gap, so the cartilage was left as found"}
 FAINT_SHOWN = 6  # slice display only, never a paint label
 WINDOWS = {"soft": (50.0, 450.0), "bone": (400.0, 1800.0)}   # (level, width) in HU
 UNDO_LIMIT = 40
@@ -128,6 +131,9 @@ class Session:
         self.z_range = None       # (lo, hi) slice indices kept for preview/export
         self.range_by_hand = False  # True once the user has moved the height sliders
         self.extra = {}           # results of the automatic step (repairs, loose pieces...)
+        # where cartilage was left out of both models, or found but in doubt: ((N, 3) z/y/x voxels, code shown on the slices)
+        self.dark_places = ()
+        self._dark_said = None    # the last answer of _dark_report, and what it was worked out from
         # metal at the skin or outside the body (skin markers, ECG leads), (N, 3) z/y/x voxels:
         # never part of the model or its edits. Shown in the 3D preview, printed only if chosen.
         self.skin_metal = None
@@ -143,7 +149,6 @@ class Session:
         self._preview_hides = None   # {"version": model_version it holds for, "pieces": [ids]}
         self.chest = None         # (first, last+1) slice of the rib cage, from the automatic step
         self.last_undone_piece = 0
-        self._screen = None       # where the 3D preview draws the voxels (see _screen_map)
         self.history = []         # what was done to the model, in order (see note())
         self.last_report = None   # report.json of the last export, for a troubleshooting report
         self.last_export_dir = None   # folder of the last export of this scan ("Reveal export folder")
@@ -413,11 +418,11 @@ class Session:
                 else:
                     self.source_file = folder if scan_io.is_volume_file(folder) else ""
                 self.auto = self.auto_fixed = self.fixes = None
+                self.dark_places = ()
                 self.skin_metal = self.skin_markers = None    # the last scan's markers are no part of this one
                 self.compute = {}         # the last search was of another scan
                 self.model = "found"      # each scan starts as found, whatever was chosen for the last one
                 self.fix_keep, self._fix_pieces = {}, None
-                self._screen = None
                 self.preview_info = {}
                 self._kept_previews = {}
                 self._preview_hides = None
@@ -449,13 +454,11 @@ class Session:
         s = self.scan
         if s is None:
             return {"open": False}
-        return {"open": True, "folder": os.path.basename(os.path.normpath(self.folder)),
-                "shape": list(s.hu.shape), "spacing": list(s.spacing), "modality": s.modality,
-                "description": s.description, "scan_warnings": s.warnings, "phi_fields": len(s.phi_found),
+        return {"open": True, "shape": list(s.hu.shape), "spacing": list(s.spacing), "modality": s.modality,
+                "scan_warnings": s.warnings + scan_io.sharpness_note(float(s.spacing[0])), "phi_fields": len(s.phi_found),
                 "z_range": list(self.z_range), "settings": asdict(self.settings), "model": self.model,
                 "fix_sliders": self.fix_state() if self.auto_fixed is not None else None,
-                "edits": int((self.edits != NO_EDIT).sum()) if self.edits is not None else 0,
-                "extra": self.extra,
+                "extra": {**self.extra, **self._dark_report(self.z_range)},
                 # the last export's files are of the model as it now is
                 "export_current": self.last_export_dir is not None and self.last_export_of == self._model_now()}
 
@@ -534,7 +537,7 @@ class Session:
             "metal": m["metal_info"],
             # possible skin markers that aren't metal (oil capsules, plastic markers): shown in 3D
             "skin_markers": m.get("markers_info") or {"pieces": 0},
-            "gaps_repaired": {k: len(v) for k, v in m["repairs"].items()},
+            "gaps_repaired": {"bone": len(m["repairs"]["bone"])},
             # short gaps in the cartilage, all left open, and where bone was joined across a gap:
             # counted in the summary after a search, and listed in report.json
             "cartilage_gaps_open": m.get("cartilage_gaps_open", []),
@@ -555,6 +558,8 @@ class Session:
         }
         with self._commit():
             self.auto_fixed, self.fixes, self.settings = lab, fixes, st
+            self.dark_places = tuple((m[name], code) for name, code in (("cut_voxels", CUT_SHOWN), ("unsure_voxels", UNSURE_SHOWN))
+                                     if len(m.get(name, ())))
             for name in SKIN_PARTS:
                 sk = m.get(name)
                 setattr(self, name, sk if sk is not None and len(sk) else None)
@@ -575,14 +580,34 @@ class Session:
                 self.log(f"Keeping the chest: {lo * sz:.0f}-{hi * sz:.0f} mm of the scan's {n * sz:.0f} mm. "
                          "Drag 'Keep this height' to take in more.")
             self.note("found bone and cartilage", **found)
-        lists = ("cartilage_gaps_open", "bone_joins", "spine_joints", "spine_notes")
-        ex = {k: v for k, v in extra.items() if k not in lists}
+        lists = ("cartilage_gaps_open", "bone_joins", "cartilage_cuts", "cartilage_dark_not_cut", "spine_joints", "spine_notes")
+        said = {**extra, **self._dark_report(self.z_range)}
+        ex = {k: v for k, v in said.items() if k not in lists and k != "cartilage_cuts_note"}
         for k in lists:
-            ex[k] = len(extra.get(k) or [])
+            ex[k] = len(said.get(k) or [])
         tlog.logger.info("Found: " + json.dumps(ex, default=str))
         for w in extra.get("warnings") or []:
             tlog.logger.warning("Shown to the user: " + str(w))
         self.log("Done. Check the slices, touch up anything that's off, then preview in 3D.")
+
+    def _dark_report(self, z_range):
+        """Where cartilage was left out at a dark spot and where one was left as found, in the slices kept and not edited by
+        hand since: the summary and report.json must not list or count what isn't so in the model (see seg.cut_report)."""
+        with self.lock:      # a snapshot: the edits are changed in place
+            if self.auto is None:
+                return {}
+            dark, said, spacing = self.dark_places, self._dark_said, self.scan.spacing
+            here = [(vox[:, 0] >= z_range[0]) & (vox[:, 0] < z_range[1]) & (self.edits[tuple(vox.T)] == NO_EDIT) for vox, _ in dark]
+        of = [h.tobytes() for h in here]
+        if said is None or said[0] is not dark or said[1] != of:
+            lists = {CUT_SHOWN: [], UNSURE_SHOWN: []}
+            for (vox, code), h in zip(dark, here):
+                lists[code] = seg.dark_places(vox[h], spacing)
+            said = self._dark_said = (dark, of, seg.cut_report(lists[CUT_SHOWN], lists[UNSURE_SHOWN]))
+        return said[2]
+
+    def dark_spots(self):
+        return self._dark_report(self.z_range)
 
     def labels(self):
         if self.auto is None:
@@ -777,7 +802,7 @@ class Session:
                 # after click deletes, the split they were numbered by is kept too: worked out
                 # again now, without those bones, its numbers could differ from the preview's
                 self._kept_previews[self.model] = {"version": self.model_version, "parts": shown,
-                                                   "info": dict(self.preview_info), "screen": self._screen,
+                                                   "info": dict(self.preview_info),
                                                    "hides": hides, "pieces": self.pieces if hides is not None else None}
             self._preview_hides = None   # they were on the preview of the model left behind
             self.model, self.auto = model, auto
@@ -792,7 +817,6 @@ class Session:
                 # nothing has changed since this model's preview was built: show it again.
                 # The split comes out the same as then, so its bone numbers still hold.
                 self.preview_info = dict(kept["info"], gen=self.pieces_gen)
-                self._screen = kept["screen"]
                 parts = kept["parts"]
                 if kept["hides"] is not None:
                     # bones were deleted on it with a click: it is shown again with them
@@ -824,6 +848,9 @@ class Session:
                       "automatic": NAMES[int(self.auto[pos])],
                       "edit": NAMES[edit] if edit != NO_EDIT else None,
                       "fix": FIX_WORDS[seg.FIX_NAMES[code]] if code else None,
+                      # cartilage left out here, or in doubt (both models), unless edited by hand since
+                      "dark": next((DARK_WORDS[code] for vox, code in self.dark_places if (vox == pos).all(1).any()), None)
+                      if edit == NO_EDIT else None,
                       # a guess, so not in the model as found
                       "fix_left_out": bool(code and self.model == "found" and seg.guessed(self.fixes[pos])),
                       "enclosed": []}
@@ -840,27 +867,28 @@ class Session:
         column, then gray pixels, then label pixels (one byte each).
 
         fixes=True draws each voxel an automatic fix added as FIX_SHOWN + its fix code
-        instead of its tissue (unless edited by hand), in either model. For show
+        instead of its tissue (unless edited by hand), in either model, and the places where
+        the scan looks dark in the cartilage as CUT_SHOWN or UNSURE_SHOWN. For show
         only: it changes nothing in the model or the print files."""
         s = self.scan
         if s is None:
             raise ValueError("No scan open")
-        img, _, row_mm, col_mm = _cut(s.hu, None, axis, i, s.spacing)
-        live, auto, fx = self.live, self.auto, self.fixes
+        img, row_mm, col_mm = _cut(s.hu, axis, i, s.spacing)
+        live, auto, fx, dark, k = self.live, self.auto, self.fixes, self.dark_places, "zyx".index(axis)
         if live is not None:
             # still searching: what's been found so far, with hand edits on top as in labels()
             lb = np.zeros(img.shape, np.uint8)
             for k, ref in sorted(live.items()):
                 m = ref()
                 if m is not None:        # None: the search has just replaced it
-                    lb[_cut(m, None, axis, i, s.spacing)[0]] = k
+                    lb[_cut(m, axis, i, s.spacing)[0]] = k
         elif auto is not None:
-            lb = _cut(auto, None, axis, i, s.spacing)[0]
+            lb = _cut(auto, axis, i, s.spacing)[0]
         else:
             lb = None
         if lb is not None and self.edits is not None:
             # only this slice: labels() would copy the whole scan for every slice shown
-            e = _cut(self.edits, None, axis, i, s.spacing)[0]
+            e = _cut(self.edits, axis, i, s.spacing)[0]
             lb = np.where(e != NO_EDIT, e, lb)
             if faint and live is None and s.modality == "CT":
                 # Compare the original CT value to the applied clear threshold.
@@ -868,8 +896,12 @@ class Session:
                 weak = (lb == 2) & (e == NO_EDIT) & (img < self.settings.cart_lo_hu)
                 lb[weak] = FAINT_SHOWN
             if fixes and live is None and fx is not None:
-                f = _cut(fx, None, axis, i, s.spacing)[0] & seg.FIX_KIND
+                f = _cut(fx, axis, i, s.spacing)[0] & seg.FIX_KIND
                 lb = np.where((f != 0) & (e == NO_EDIT), FIX_SHOWN + f, lb)
+                for vox, code in dark:
+                    mark = np.zeros(auto.shape[:k] + auto.shape[k + 1:], bool)
+                    mark[tuple(np.delete(vox[vox[:, k] == int(i)], k, axis=1).T)] = True
+                    lb[(mark[::-1] if k else mark) & (e == NO_EDIT)] = code
         lvl, wid = WINDOWS.get(window, WINDOWS["soft"])
         g = np.clip((img - (lvl - wid / 2)) / wid * 255, 0, 255).astype(np.uint8)
         if lb is None:
@@ -1171,7 +1203,7 @@ class Session:
                 # (_preview_outdated), so it comes wholly before this or wholly after.
                 if self.model_version == version:
                     info.update(sizes)
-                self.preview_info, self._screen = info, screen
+                self.preview_info = info
                 self._preview_hides = None       # this preview is built without the deleted bones
                 if self.pieces is None and self.pieces_gen == gen:
                     self.pieces = pc             # still the split of the model as it is
@@ -1219,7 +1251,7 @@ class Session:
         """Nothing is left to draw: clear any old model and say so plainly, rather
         than show an empty view as if it were a finished model."""
         with self._commit():
-            self.preview_info, self._screen = {}, None
+            self.preview_info = {}
             done([])
         raise ValueError("Nothing left to show in 3D: no bone or cartilage is left in the chosen height "
                          "range. Undo the last delete, widen the height range, or open the scan again.")
@@ -1404,7 +1436,7 @@ class Session:
                          if self.model != "found" and self.fixes is not None else {}),
                       "slices_kept": list(kept), "settings": asdict(self.settings),
                       "hand_edited_voxels": int((self.edits != NO_EDIT).sum()),
-                      **self.extra, "edit_history": list(self.history), "parts": {}}
+                      **self.extra, **self._dark_report(kept), "edit_history": list(self.history), "parts": {}}
             meshlib.save_stls(placed, single, out_dir, report, self.log)
             if filled is not None:
                 # chosen by hand for this export, and said in the report: what was filled, and that
@@ -1492,7 +1524,7 @@ class Session:
                                  + _skipped_words(summary))
             msg = f"Wrote {n} scan slices without patient details to {out_dir}. " + _skipped_words(summary)
             self.log(msg)
-            self._own()["result"] = {"folder": out_dir, "copied": n, "message": msg.strip(),
+            self._own()["result"] = {"folder": out_dir, "message": msg.strip(),
                                   "skipped": _skipped_words(summary)}
         self._run("making an anonymous copy", work)
 
@@ -1586,18 +1618,18 @@ def discard_unfinished(folder):
         return "The unfinished files couldn't be removed: don't print anything from that new export folder."
 
 
-def _cut(hu, lab, axis, i, spacing):
+def _cut(hu, axis, i, spacing):
     """Slice in display orientation. Axial: front at top, patient's left on the
     right. Front (coronal) and side (sagittal): head at top."""
     sz, sy, sx = spacing
     if axis == "z":
         i = int(np.clip(i, 0, hu.shape[0] - 1))
-        return hu[i], (None if lab is None else lab[i]), sy, sx
+        return hu[i], sy, sx
     if axis == "y":
         i = int(np.clip(i, 0, hu.shape[1] - 1))
-        return hu[::-1, i, :], (None if lab is None else lab[::-1, i, :]), sz, sx
+        return hu[::-1, i, :], sz, sx
     i = int(np.clip(i, 0, hu.shape[2] - 1))
-    return hu[::-1, :, i], (None if lab is None else lab[::-1, :, i]), sz, sy
+    return hu[::-1, :, i], sz, sy
 
 
 def _minutes(lo, hi):
