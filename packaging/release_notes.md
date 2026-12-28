@@ -1,4 +1,38 @@
-### New in this version (since 0.3.32)
+### New in this version (since 0.3.33)
+
+**Better rib cartilage, for more people's scans.** The search had been tuned on too few people. In this version:
+
+* Cartilage that is hardly brighter than the muscle around it is now followed from the end of its rib. Before, a whole rib cartilage could be missing even though you could see it on the slices.
+* Far less liver, bowel, heart and kidney is taken for cartilage or bone on scans with contrast dye.
+* A small ECG clip or wire on the skin is less likely to make the search leave out cartilage near it.
+
+We compared both versions on 27 public research scans with the cartilage already marked. On average 64% of it is found (59% before), with 30 ml of false cartilage (97 ml before). It varies a lot, from 38% to 88% found. Two of the 27 scans came out about 1% worse, and two got 3 to 4 ml more false cartilage. Many of these scans were also used while making the changes, so your scan can do better or worse. These numbers are from before the check for dark spots below was added.
+
+**Fewer gaps closed by mistake.** Cartilage that looks torn on the scan could still come out in one piece. The search now looks for dark spots that split the cartilage, and leaves cartilage out there. We cut 41 made-up gaps of 3 mm or more into the cartilage of public scans: 2 came out closed, where 16 did before this check was added.
+
+* Some of what is left out can be sound cartilage, because noise can look the same. Dark spots the scan doesn't settle are left as they are.
+* The message after a search counts both kinds. Check **show automatic fixes** to see them on the slices: left out in white, left as found in black. `report.json` lists where they are.
+* Smaller, partial or very faint tears can still be hidden, even where nothing is marked.
+
+**Faster.** On our test computer with an NVIDIA card, a search of a sharp full chest scan takes a bit over half the time it did: about 5 minutes instead of 8.
+
+**New: shrink the print to fit your printer by itself.** Open **Check it fits my printer** in step 4, type your printer's size and check the box. The print size is then set each time the 3D preview is updated, never above life size. It is off unless you check it.
+
+**Best with sharp scans.** The app and README now say so plainly: slices of 1.25 mm or thinner work best, and 2 mm still works.
+
+**New warnings,** shown only when they apply:
+
+* The cartilage is very faint. A gap or tear in it can then be too faint to tell and be shown as cartilage, and a gap in the model can also be cartilage that is just too faint.
+* Much of the cartilage has bone color on it. That is most often calcium, which is common with age, and CT can't tell it from bone.
+* The slices are thick, so the model shows steps and can miss thin cartilage and small gaps.
+* No discs are seen in a long stretch at the top of the spine.
+* The metal warning now says which slices the metal is on.
+
+**What it still can't do.** Very thin bone near the joint of a rib and its cartilage can be missed in both models. That looks like a hole or a gap, so check such a place on the slices before you make anything of it. Dye in the bowel or in small blood vessels can still show as bone. Grainy scans still give rougher models. Compare the model with the slices.
+
+As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
+
+### Earlier changes (0.3.33)
 
 **If you made a model from a scan with contrast dye, please make it again.** Dye can make blood as bright as bone. When ribprint took that blood out, real bone could go with it, without a warning. In one public test scan with very strong dye, four whole ribs and a large part of the spine were missing. In this version all of them are found. When the app notices dye, it now also says that a missing or cut-off bone can be a mistake of the app and not something in your body. It can miss dye, so compare the model with the slices.
 
@@ -28,7 +62,7 @@ As always, a normal-looking model doesn't rule slipping rib out: a still CT can 
 
 **Stop now works right away.** Before, Stop waited for the current part of the work to finish, which could take a minute or more on a big scan. Now the app is ready again within about a second, and everything is as it was before the step you stopped, including your 3D model. The stopped work can take a little longer to end in the background. If you start something new before it has, the box says it is waiting for that first. Making the print files still can't be stopped once it has begun.
 
-**Removed: Join small gaps in cartilage.** Joining a gap could hide a real separation, and it was already off unless you turned it on. Gaps in cartilage now always stay open. The command line options `--join-cartilage-gaps` and `--leave-cartilage-gaps` are gone too. If you made a model with joining turned on, open the scan again in this version and make a new one.
+**Removed: Join small gaps in cartilage.** Joining a gap could hide a real separation, and it was already off unless you turned it on. The automatic fixes no longer join any gap in cartilage. The command line options `--join-cartilage-gaps` and `--leave-cartilage-gaps` are gone too. If you made a model with joining turned on, open the scan again in this version and make a new one.
 
 **Removed: Spots to check, and the colored balls in 3D.** Gaps are no longer marked in the 3D model: not the short gaps left open in cartilage (pink), and not the gaps joined in bone (green). A model without marks can still have gaps. Here is where to find them now:
 

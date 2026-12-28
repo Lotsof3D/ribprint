@@ -32,11 +32,10 @@ aside h2 { font-size:14px; margin:6px 0 8px; }
 .ck { display:block; font-size:12.5px; margin:6px 0; }
 .hint { font-size:11.5px; color:var(--muted); margin:6px 0 0; line-height:1.35; }
 #printMeasure { margin:8px 0; font-size:12px; }
-#printMeasure[hidden], #btnFit[hidden] { display:none; }
 #modelSize { font-variant-numeric:tabular-nums; line-height:1.5; }
 #printer summary { cursor:pointer; color:var(--label); padding:5px 0; }
 #printer .axes { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-top:8px; }
-#printer input { width:100%; margin-top:3px; padding:5px; border:1px solid var(--line); border-radius:5px;
+#printer .axes input { width:100%; margin-top:3px; padding:5px; border:1px solid var(--line); border-radius:5px;
   color:var(--ink); background:var(--field); font:inherit; }
 #fitStatus.err { color:var(--err); }
 .tools, .labels { display:grid; grid-template-columns: 1fr 1fr; gap:5px; margin-bottom:6px; }
@@ -70,7 +69,6 @@ footer { background:var(--panel); border-top:1px solid var(--line); padding:6px 
 #legend label { margin-left:10px; }
 /* a row of its own, so the messages next to the key above always have room */
 #fixKey { flex:1 0 100%; font-size:12px; line-height:1.5; }
-#fixKey[hidden] { display:none; }
 #fixKey i { box-shadow:0 0 0 1px var(--muted); }     /* the deep blue would sink into the dark look */
 #fixKey span { margin-right:12px; }
 #log { font-size:12px; color:var(--label); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
@@ -103,7 +101,6 @@ button.nudge:not(:disabled) { outline:2px solid var(--accent); background:var(--
 #workStep { font-size:14.5px; }
 #work .muted { font-size:12.5px; }
 #work .wbtn { display:flex; justify-content:flex-end; margin-top:12px; }
-#work .wbtn button[hidden] { display:none; }
 #work.err .spin, #work.err .bar { display:none; }
 #work.err #workTitle { color:var(--err); }
 #work.err #workStep { white-space:pre-wrap; word-break:break-word; max-height:40vh; overflow:auto; }
@@ -128,7 +125,6 @@ button.nudge:not(:disabled) { outline:2px solid var(--accent); background:var(--
 .pages button + button { border-left:1px solid var(--line); }
 .pages button.on { background:var(--accent); color:#fff; }
 #viewHead, .viewOnly { display:none; }
-#views { transition:none; }
 body.page-view main { grid-template-columns:minmax(0, 1fr); position:relative; }
 body.page-view #views { grid-template-columns:minmax(0, 1fr); grid-template-rows:minmax(0, 1fr); padding:0; }
 body.page-view .view[data-axis] { display:none; }

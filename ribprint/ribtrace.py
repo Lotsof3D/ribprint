@@ -23,7 +23,8 @@ import numpy as np
 from scipy.spatial import cKDTree
 from scipy.special import ndtr
 
-from .stopping import check, ndi
+from .segment import ndi      # scipy.ndimage on several cores
+from .stopping import check
 
 DEPTH = np.arange(-4.5, 1.51, 0.25)     # mm outward from the surface
 DISC_MM = 1.3
@@ -291,7 +292,7 @@ def _true_gaps(bone, seen, missing, spacing):
     return out
 
 
-def seen_walls(hu, bone, seen, missing, exclude, spacing, log=None, debug=None):
+def seen_walls(hu, bone, seen, missing, exclude, spacing, log=None):
     """The voxels of `missing` (bone the fixes filled) at which the scan does show the rib's wall.
     seen: bone found on the scan. exclude: where not to look (near cartilage: an open rib end is normal).
     hu: the scan itself, not blurred."""
@@ -330,8 +331,6 @@ def seen_walls(hu, bone, seen, missing, exclude, spacing, log=None, debug=None):
         if good.any() and not good.all():
             good &= cKDTree(x[want[~good]]).query(x[want])[0] > CLEAR_MM
         out[box][tuple(at[want[good]].T)] = True
-        if debug is not None:
-            debug.append((at[want] + [s.start for s in box], over, good, ok))
     if log:
         log(f"Faint rib walls: {int(out.sum())} of {int(gaps.sum())} voxels of missing wall are shown by the scan "
             f"(blur {scan.blur:.2f} mm, soft tissue {scan.soft:.0f} HU, bar {scan.bar:.0f}, notch {scan.notch:.0f} HU)")

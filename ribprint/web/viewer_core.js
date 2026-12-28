@@ -224,9 +224,9 @@ void main(){
   const VIEWS = { front: [0, 0.12], back: [Math.PI, 0.12], left: [Math.PI / 2, 0.1], right: [-Math.PI / 2, 0.1], top: [0, 1.45] };
 
   function create(canvas, opts = {}) {
-    let gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserveDrawingBuffer: !!opts.preserve });
+    let gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
     if (!gl) {
-      gl = canvas.getContext("webgl", { antialias: true, alpha: false, preserveDrawingBuffer: !!opts.preserve });
+      gl = canvas.getContext("webgl", { antialias: true, alpha: false });
       if (gl && !gl.getExtension("OES_element_index_uint")) gl = null;
     }
     if (!gl) throw new Error("This browser can't show 3D graphics (WebGL is off). Try another browser.");
@@ -400,9 +400,9 @@ void main(){
         gl.depthFunc(gl.LESS);
       }
     }
-    function setView(name, keepZoom) {
+    function setView(name) {
       [cam.yaw, cam.pitch] = VIEWS[name];
-      if (!keepZoom) cam.dist = cam.radius * 2.6;
+      cam.dist = cam.radius * 2.6;
       cam.target = cam.center.slice(); draw();
     }
     async function setParts(list, keepCamera) {
@@ -468,7 +468,7 @@ void main(){
     window.addEventListener("resize", draw);
     if (typeof ResizeObserver !== "undefined") new ResizeObserver(draw).observe(canvas);
 
-    return { setParts, setView, draw, pick, setHidden, highlight, get parts() { return parts; }, cam,
+    return { setParts, setView, draw, pick, setHidden, highlight, get parts() { return parts; },
       set onClick(fn) { onClick = fn; }, get hidden() { return hidden; } };
   }
 
