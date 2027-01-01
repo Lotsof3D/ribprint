@@ -79,16 +79,22 @@ def sample_parts():
     calc.apply_translation((0, 0, 30))                # inside the cartilage
     spine = trimesh.creation.box((20, 20, 40))
     spine.apply_translation((0, 30, 5))               # behind the bone: its own part, same filament
-    return meshlib.place_for_printing({"bone": bone, "spine": spine, "cartilage": cart, "calcium": calc})
+    canal = trimesh.creation.box((6, 6, 40))
+    canal.apply_translation((0, 34, 5))               # the filled-in canal and a disc: parts of their own too,
+    disc = trimesh.creation.box((18, 8, 4))           # on the cartilage's filament
+    disc.apply_translation((0, 25, 5))
+    return meshlib.place_for_printing({"bone": bone, "spine": spine, "cartilage": cart, "discs": disc,
+                                       "spinal_canal": canal, "calcium": calc})
 
 
 def check_file(got, placed, tol):
     want = {"Bone": ("bone", "#EDE6D0FF", 1), "Spine": ("spine", "#EDE6D0FF", 1),
-            "Cartilage and discs": ("cartilage", "#F2C94CFF", 2),
+            "Cartilage": ("cartilage", "#F2C94CFF", 2), "Spinal discs": ("discs", "#F2994AFF", 2),
+            "Spinal canal (filled in)": ("spinal_canal", "#9BE7C0FF", 2),
             "Calcium buildup": ("calcium", "#D62828FF", 3)}
     assert set(got["parts"]) == set(want), got["parts"].keys()
     assert 'Extension="config"' in got["types"] and "/3D/3dmodel.model" in got["rels"]
-    # one model made of the three parts, none of them moved inside it
+    # one model made of all the parts, none of them moved inside it
     wid, wname, comps = got["whole"]
     assert sorted(c[0] for c in comps) == sorted(p["id"] for p in got["parts"].values())
     assert all(c[1] is None for c in comps)
@@ -126,13 +132,14 @@ def test_parts_named_colored_and_in_place():
     placed = sample_parts()
     with tempfile.TemporaryDirectory() as tmp:
         f = os.path.join(tmp, "print_model.3mf")
-        assert threemf.save_3mf(placed, f, 'Jo\'s "chest" & ribs') == ["bone", "spine", "cartilage", "calcium"]
+        assert threemf.save_3mf(placed, f, 'Jo\'s "chest" & ribs') == ["bone", "spine", "cartilage", "discs",
+                                                                      "spinal_canal", "calcium"]
         got = read_3mf(f)
         check_file(got, placed, 1e-3)
         assert got["whole"][1] == 'Jo\'s "chest" & ribs'          # odd characters survive
         # same triangle and corner counts as the meshes: nothing dropped, nothing split
-        for label, key in (("Bone", "bone"), ("Spine", "spine"), ("Cartilage and discs", "cartilage"),
-                           ("Calcium buildup", "calcium")):
+        for label, key in (("Bone", "bone"), ("Spine", "spine"), ("Cartilage", "cartilage"), ("Spinal discs", "discs"),
+                           ("Spinal canal (filled in)", "spinal_canal"), ("Calcium buildup", "calcium")):
             assert len(got["parts"][label]["f"]) == len(placed[key].faces)
             assert len(got["parts"][label]["v"]) == len(placed[key].vertices)
 
@@ -140,15 +147,16 @@ def test_parts_named_colored_and_in_place():
 def test_missing_parts_left_out():
     placed = sample_parts()
     placed["calcium"] = trimesh.Trimesh()                # no calcium found
-    del placed["bone"], placed["spine"]                  # (and say all bone was deleted)
+    for name in ("bone", "spine", "discs", "spinal_canal"):         # (and say the ribs and spine were deleted)
+        del placed[name]
     with tempfile.TemporaryDirectory() as tmp:
         f = os.path.join(tmp, "m.3mf")
         assert threemf.save_3mf(placed, f) == ["cartilage"]
         got = read_3mf(f)
-        assert list(got["parts"]) == ["Cartilage and discs"]
-        assert got["colors"] == [("Cartilage and discs", "#F2C94CFF")]
+        assert list(got["parts"]) == ["Cartilage"]
+        assert got["colors"] == [("Cartilage", "#F2C94CFF")]
         # cartilage keeps filament 2 even alone, so filament 3 always means red
-        assert got["settings"][got["parts"]["Cartilage and discs"]["id"]][1] == 2
+        assert got["settings"][got["parts"]["Cartilage"]["id"]][1] == 2
         try:
             threemf.save_3mf({"calcium": None}, f)
             raise AssertionError("an empty model should not be saved")

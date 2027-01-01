@@ -57,6 +57,9 @@ jobs:
       - name: Rib tracing tests
         if: matrix.part == 'converter'
         run: python tests/test_ribtrace.py
+      - name: Spinal canal tests
+        if: matrix.part == 'converter'
+        run: python tests/test_canal.py
       - name: 3MF print file tests
         if: matrix.part == 'app'
         run: python tests/test_threemf.py

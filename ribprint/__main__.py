@@ -28,7 +28,9 @@ def main():
     p.add_argument("--smooth", type=int, default=15, help="smoothing strength (0 = raw voxel steps)")
     p.add_argument("--no-cartilage-noise-compensation", action="store_true",
                    help="turn off automatic compensation for grainy scans")
-    p.add_argument("--no-discs", action="store_true", help="don't add spinal discs to the cartilage file")
+    p.add_argument("--no-discs", action="store_true", help="don't look for spinal discs")
+    p.add_argument("--no-canal", action="store_true",
+                   help="don't look for the spinal canal (it is filled in, as a part of its own, so supports can't go up it)")
     p.add_argument("--calcium-hu", type=float, default=200,
                    help="calcium sensitivity: lower finds fainter calcium (default 200 HU)")
     p.add_argument("--no-calcium", action="store_true", help="don't look for calcium buildup")
@@ -87,7 +89,8 @@ def main():
         except stand.NoStand as e:
             p.error("no display stand can be made: " + e.for_screen())
     s = segment.Settings(bone_hu=a.bone_hu, cart_lo_hu=a.cart_lo, cart_hi_hu=a.cart_hi,
-                         find_discs=not a.no_discs, find_calcium=not a.no_calcium, find_metal=not a.no_metal,
+                         find_discs=not a.no_discs, find_canal=not a.no_canal,
+                         find_calcium=not a.no_calcium, find_metal=not a.no_metal,
                          calc_hu=a.calcium_hu, calc_peak_hu=a.calcium_hu + 100,
                          keep_shoulders=a.keep_shoulders,
                          auto_cart_noise=not a.no_cartilage_noise_compensation)

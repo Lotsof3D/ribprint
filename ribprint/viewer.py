@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import math
 import struct
 from pathlib import Path
 
@@ -21,7 +22,11 @@ PART_STYLE = {
     # name: (label, color, opacity, print note)
     "bone": ("Bone", "#EDE6D0", 1.0, "ivory"),
     "spine": ("Spine", "#EDE6D0", 1.0, "ivory"),
-    "cartilage": ("Cartilage and discs", "#F2C94C", 0.55, "translucent yellow"),
+    "cartilage": ("Cartilage", "#F2C94C", 0.55, "translucent yellow"),
+    # these two have a color of their own on screen, to tell them apart. They share the cartilage's filament
+    # (see SLOTS) unless another one is picked in the slicer
+    "discs": ("Spinal discs", "#F2994A", 0.55, "translucent yellow"),
+    "spinal_canal": ("Spinal canal (filled in)", "#9BE7C0", 1.0, "translucent yellow"),
     "calcium": ("Calcium buildup", "#D62828", 1.0, "red"),
     "metal": ("Metal (screws, plates, wires)", "#7D8794", 1.0, "gray or silver"),
     # shown in the app's 3D preview; printed only when chosen at export
@@ -30,10 +35,12 @@ PART_STYLE = {
                      "gray or silver, with the metal"),
 }
 # filament / extruder number for each part in the .3mf files (always the same, so
-# filament 3 is always the red one and 4 the gray one)
-SLOTS = {"bone": 1, "spine": 1, "cartilage": 2, "calcium": 3, "metal": 4, "skin_metal": 4, "skin_markers": 4}
-MAX_FACES = {"bone": 220_000, "spine": 120_000, "cartilage": 120_000, "calcium": None, "metal": None,
-             "skin_metal": None, "skin_markers": None}
+# filament 3 is always the red one and 4 the gray one). Four in all, for a printer that holds four;
+# every part is separate, so with more filaments each can be given its own in the slicer
+SLOTS = {"bone": 1, "spine": 1, "cartilage": 2, "discs": 2, "spinal_canal": 2, "calcium": 3, "metal": 4,
+         "skin_metal": 4, "skin_markers": 4}
+MAX_FACES = {"bone": 220_000, "spine": 120_000, "cartilage": 120_000, "discs": 60_000, "spinal_canal": 60_000,
+             "calcium": None, "metal": None, "skin_metal": None, "skin_markers": None}
 SINGLE_MAX_FACES = 400_000    # the one-color surface the viewer can download (all_parts.stl)
 
 # always shown in viewer.html: people may take the lowest ribs, apart in the model, for an injury. The first
@@ -41,16 +48,86 @@ SINGLE_MAX_FACES = 400_000    # the one-color surface the viewer can download (a
 GAP_NOTE = ("A CT can't tell the soft tissue that holds ribs together from muscle, so the model doesn't show it. "
             "The lowest front ribs often end free in the model. A gap in the model is not a sign of an injury by itself. "
             "A gap can also be real, so ask your doctor about it.")
+# said wherever the spinal canal is in the model. From "A CT can't tell" on, web/app.html and the README say the same
+CANAL_NOTE = ("The spinal canal is the space the spinal cord and nerves run through, filled in as one solid part. "
+              "A CT can't tell the cord from the fluid and fat around it, so this isn't the shape of the cord. "
+              "It can't show a bulging disc, or a pressed cord or nerve.")
+CANAL_FAILED = ("The spinal canal isn't filled in, because looking for it went wrong. Your slicer can still build supports "
+                "in it.")
 
 
-def colors_note(discs: int, calcium: int, metal: bool = False) -> str:
+def canal_words(info: dict | None) -> str:
+    """What came of looking for the spinal canal, in plain words, or "" if it wasn't looked for.
+    info: segment's "canal_info"."""
+    if not info or not info.get("looked", True):
+        return ""
+    if info.get("failed"):
+        return CANAL_FAILED
+    left = canal_open_at(info.get("missing"), ", where ribprint couldn't follow its walls")
+    if not info.get("found"):
+        return "No spinal canal was filled in. " + left if left else (
+            "No spinal canal was found, so none is filled in. If this model has a spine, your slicer can still build supports "
+            "inside it.")
+    undone = info.get("taken_from_bone_ml", 0)
+    if undone >= .05:       # the one thing that is taken out of the bone: a broken vertebra could be in it
+        low, high = info["taken_from_bone_mm"]
+        undone = (f"An automatic fix had filled {undone:.1f} ml of it with bone by mistake, at {math.floor(low)}-{math.ceil(high)} mm, and "
+                  "that was undone. If a vertebra is broken there, compare with the slices: bone pushed into the canal can look the same. ")
+    else:
+        undone = ""
+    return (f"Filled in the spinal canal, {info['from_mm']:.0f}-{info['to_mm']:.0f} mm from the bottom of the scan "
+            f"({info['ml']:.0f} ml), as a part of its own. {undone}{left}").strip()
+
+
+def canal_open_at(stretches, why: str = "") -> str:
+    """Where the spinal canal is left open, in plain words, or "" with no stretch.
+    stretches: [{"from_mm", "to_mm"}], from the bottom of the scan. Rounded outward: never less than what is open."""
+    left = [f"{math.floor(round(m['from_mm'], 1))}-{math.ceil(round(m['to_mm'], 1))}" for m in stretches or []]
+    where = " and ".join([", ".join(left[:-1]), left[-1]] if len(left) > 1 else left)
+    return (f"The spinal canal is left open at {where} mm from the bottom of the scan{why}, so your slicer can still build "
+            "supports in it.") if left else ""
+
+
+def canal_left_open(report: dict) -> str:
+    """Where the saved files leave the spinal canal open, for viewer.html, or "". report: from canal_report."""
+    if report["search"].get("failed") and not report["in_these_files"]["ml"]:
+        return CANAL_FAILED
+    return canal_open_at(report["in_these_files"].get("left_open"))
+
+
+def canal_report(info: dict | None, canal, spacing, first: int = 0) -> dict:
+    """The spinal canal in report.json: what the search found, and what these files hold, after hand edits
+    and the height kept: where it is, and where they leave it open (as the search did, or erased since).
+    canal: the mask they are made from, None or empty if it isn't in them, with slice `first` of the scan as
+    its lowest."""
+    info, dz = info or {"found": False}, float(spacing[0])
+    filled = canal.any(axis=(1, 2)) if canal is not None else np.zeros(0, bool)
+    ends = [m[k] for m in (info, *(info.get("missing") or [])) for k in ("from_mm", "to_mm") if m.get(k) is not None]
+    middle = (np.arange(len(filled)) + first + 0.5) * dz
+    left = ~filled & (middle > min(ends, default=0)) & (middle < max(ends, default=0))
+
+    def stretches(there):
+        at = np.flatnonzero(np.diff(there, prepend=False, append=False)).reshape(-1, 2) + first
+        return [{"from_mm": round(float(a) * dz, 1), "to_mm": round(float(b) * dz, 1)} for a, b in at]
+    here, there = {"ml": 0.0}, stretches(filled)
+    if there:
+        here = {"ml": round(float(np.count_nonzero(canal) * np.prod(spacing)) / 1000.0, 2),
+                "from_mm": there[0]["from_mm"], "to_mm": there[-1]["to_mm"]}
+    here["left_open"] = stretches(left)
+    return {"search": {k: v for k, v in info.items() if k != "words"}, "in_these_files": here}
+
+
+def colors_note(discs: int, calcium: int, metal: bool = False, canal: bool = False) -> str:
     """The line under the model in viewer.html: what was found and the suggested colors."""
     found = f"{discs} spinal discs and {calcium} possible calcium spot(s) found"
     if metal:
         found += ", and metal (screws, plates or wires; plastic implants don't show on CT)"
-    return (found + ". Suggested print colors: bone and spine ivory, cartilage and discs translucent yellow, calcium red"
-            + (", metal gray" if metal else "") + ". The colors are print materials: they can't show an injury "
-            "or healing.")
+    return (found + ". Suggested print colors: bone and spine ivory, cartilage" + (", discs and the spinal canal" if canal
+            else " and discs") + " translucent yellow, calcium red"
+            + (", metal gray" if metal else "") + ". Each is a separate part, so with more filaments each can have its own "
+            "color, such as light tan for the spine" + (", translucent orange for the discs and mint green for the spinal canal"
+            if canal else " and translucent orange for the discs") + ". The colors are print materials: they can't show an injury "
+            "or healing." + (" " + CANAL_NOTE if canal else ""))
 
 
 def _pack(mesh) -> str:
@@ -129,8 +206,8 @@ def parts_payload(meshes: dict, max_faces: dict | None = None, face_ids=None) ->
 
 def build_viewer(meshes: dict, out_path: str, title: str = "3D model from CT scan",
                  note: str = "", single=None, repair_info=None) -> dict:
-    """meshes: {'bone': trimesh, 'cartilage': trimesh, 'calcium': trimesh, 'metal': trimesh}, already
-    placed for printing (mm). Writes out_path, returns a small summary."""
+    """meshes: {'bone': trimesh, 'cartilage': trimesh, 'calcium': trimesh, 'metal': trimesh...} (the names in
+    PART_STYLE), already placed for printing (mm). Writes out_path, returns a small summary."""
     parts, summary = parts_payload(meshes)
     if single is not None and len(single.faces) > SINGLE_MAX_FACES:
         try:                      # a slightly simplified copy, like the parts, so the page stays small
@@ -214,7 +291,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   <p id="gaps" role="note">__GAP_NOTE__</p>
   <p class="sub">Drag to turn · scroll or pinch to zoom · right-drag or two fingers to move</p>
   <div id="parts"></div>
-  <div class="row">Cartilage see-through</div>
+  <div class="row">Cartilage and disc see-through</div>
   <input id="alpha" type="range" min="0.15" max="1" step="0.05">
   <div class="btns">
     <button data-view="front">Front</button><button data-view="back">Back</button>
@@ -286,7 +363,7 @@ __VIEWER_CORE__
     }
     const mf = document.createElement("button"); mf.className = "primary";
     mf.textContent = "All parts, one color each (.3mf)";
-    mf.title = "One file for Bambu Studio, OrcaSlicer, PrusaSlicer or Cura: bone, cartilage, calcium and any metal as separate parts, lined up, so each gets its own filament. " +
+    mf.title = "One file for Bambu Studio, OrcaSlicer, PrusaSlicer or Cura: every part listed above, separate and lined up, so each can have its own filament. " +
       "Made from this viewer's copy of the model, which is slightly simplified; the ribprint app's own export has full detail.";
     mf.onclick = async () => {
       const was = mf.textContent; mf.disabled = true; mf.textContent = "Making the 3MF…";
@@ -297,8 +374,8 @@ __VIEWER_CORE__
       if (after !== was) setTimeout(() => { mf.textContent = was; }, 6000);
     };
     dl.prepend(mf);
-    const cart = parts.find(p => p.name === "cartilage"), alpha = document.getElementById("alpha");
-    if (cart) { alpha.value = cart.alpha; alpha.oninput = () => { cart.alpha = parseFloat(alpha.value); viewer.draw(); }; }
+    const soft = parts.filter(p => p.name === "cartilage" || p.name === "discs"), alpha = document.getElementById("alpha");
+    if (soft.length) { alpha.value = soft[0].alpha; alpha.oninput = () => { for (const p of soft) p.alpha = parseFloat(alpha.value); viewer.draw(); }; }
     else { alpha.previousElementSibling.remove(); alpha.remove(); }
     document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => viewer.setView(b.dataset.view));
     msg.remove();

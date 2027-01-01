@@ -3,7 +3,9 @@ tissues (reporting progress, and stopping when asked), paint, delete a piece,
 undo, keep a height band, preview and export.
 Run:  python tests/test_app.py"""
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,7 +56,7 @@ def check_slice_map_and_specks(s, parts):
     # the mapping agrees with the preview's own cartilage surface
     raw = gzip.decompress(base64.b64decode(parts["cartilage"]["data"]))
     box = np.array(struct.unpack("<II6f", raw[:32])[2:]).reshape(2, 3)
-    soft = (lab0 == 2) | (lab0 == 3)          # the preview's cartilage part holds the discs too
+    soft = lab0 == 2
     soft[:lo] = False
     soft[hi:] = False
     mm = drawn_at(soft)
@@ -90,11 +92,13 @@ def test_app_flow():
         # the search finds with nothing watching
         m = seg.segment(s.scan.hu, s.scan.spacing, s.settings)
         plain = np.zeros_like(lab)
-        for k, n in ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium")):
+        for k, n in ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium"), (7, "canal")):
+            assert not plain[m[n]].any(), n          # no two tissues share a voxel
             plain[m[n]] = k
         assert (plain == lab).all(), int((plain != lab).sum())
         del m, plain
-        assert (lab == 1).any() and (lab == 2).any() and (lab == 3).any() and (lab == 4).any()
+        assert all((lab == k).any() for k in (1, 2, 3, 4, 7)), np.unique(lab)
+        assert s.info()["extra"]["canal"]["words"].startswith("Filled in the spinal canal"), s.info()["extra"]["canal"]
         extra = s.info()["extra"]
         assert extra["warnings"] == [] and set(extra["left_out"]) == {"shoulders_ml", "dye_ml", "contrast_ml"}
         assert extra["left_out"]["contrast_ml"] == 0
@@ -170,7 +174,7 @@ def test_app_flow():
         assert s.range_by_hand
         got = {}
         s.preview(lambda parts: got.update(parts={p["name"]: p for p in parts})); wait(s)
-        assert set(got["parts"]) == {"bone", "spine", "cartilage", "calcium"}, set(got["parts"])
+        assert set(got["parts"]) == {"bone", "spine", "cartilage", "discs", "spinal_canal", "calcium"}, set(got["parts"])
         # every triangle of the 3D preview knows which bone it belongs to, so a click can delete it
         import base64, gzip
         names = s.preview_info["names"]
@@ -179,7 +183,7 @@ def test_app_flow():
             assert (ids > 0).mean() > 0.99, name
             kinds = {names[i] for i in set(ids.tolist()) if i}
             assert kinds <= ({"bone", "spine", "vertebra"} if name in ("bone", "spine")
-                             else {"cartilage", "disc"} if name == "cartilage" else {"calcium"}), (name, kinds)
+                             else {"disc"} if name == "discs" else {name.replace("_", " ")}), (name, kinds)
             if name == "spine":         # the spine part is the vertebrae, as the click split has them
                 assert (np.isin(ids, [i for i, n in enumerate(names) if n == "vertebra"])).mean() > 0.9
         some_rib = next(i for i, n in enumerate(names) if n == "bone")
@@ -192,8 +196,8 @@ def test_app_flow():
         # each export goes into a new folder of its own, named from the title and time
         out = s.job["result"]["folder"]
         assert os.path.dirname(out) == where and os.path.basename(out).startswith("Test 20"), out
-        for f in ("bone.stl", "spine.stl", "cartilage.stl", "calcium.stl", "all_parts.stl", "viewer.html",
-                  "report.json"):
+        for f in ("bone.stl", "spine.stl", "cartilage.stl", "discs.stl", "spinal_canal.stl", "calcium.stl", "all_parts.stl",
+                  "viewer.html", "report.json"):
             assert os.path.getsize(os.path.join(out, f)) > 0, f
         for f in os.listdir(out):
             data = open(os.path.join(out, f), "rb").read()
@@ -208,7 +212,7 @@ def test_app_flow():
         for bad in ("DOE", "JANE", "FAKE12345", "Fake Hospital", tmp, "scan"):
             assert bad not in log.replace("opened a scan", "").replace("Scan:", ""), bad
         assert json.load(open(os.path.join(out, "report.json")))["edit_history"][0]["action"] == "opened a scan"
-        # the 3MF holds the four parts, named, and no patient details (its insides are zipped)
+        # the 3MF holds the six parts, named, and no patient details (its insides are zipped)
         import trimesh
         import zipfile
         from test_threemf import read_3mf
@@ -217,7 +221,7 @@ def test_app_flow():
             inside = b"".join(z.read(n) for n in z.namelist())
         assert b"DOE^JANE" not in inside and b"FAKE12345" not in inside and b"Fake Hospital" not in inside
         got = read_3mf(f3)
-        assert set(got["parts"]) == {"Bone", "Spine", "Cartilage and discs", "Calcium buildup"}
+        assert set(got["parts"]) == {"Bone", "Spine", "Cartilage", "Spinal discs", "Spinal canal (filled in)", "Calcium buildup"}
         bone = got["parts"]["Bone"]
         before = trimesh.Trimesh(bone["v"], bone["f"]).volume
         # a rib deleted by clicking is left out of the 3MF as well
@@ -802,7 +806,7 @@ def test_stop_frees_the_app_at_once():
                                     for line in s.job["log"])), s.job["log"]
                 lab = s.labels()
                 assert s.settings.cart_lo_hu == 100 and s.scan is before["scan"]
-                for k, n in ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium"), (5, "metal")):
+                for k, n in ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium"), (5, "metal"), (7, "canal")):
                     assert np.array_equal(lab == k, want[n]), (step, n)
                 assert np.array_equal(s.fixes, want["fixes"]) and app.preview_parts is None
                 # the same starting point for the next kind of step
@@ -1320,6 +1324,15 @@ def test_gaps_and_marrow_are_told_the_same_everywhere():
         if n != "viewer.html":
             assert "followed on the scan, and the marrow space inside them is colored in by the program" in t, n
         assert "Seen on the scan, so in both" not in t and "the scan shows them, so" not in t, n
+    # the filled-in spinal canal is never taken for the cord: the same words wherever it can be chosen or seen
+    # (viewer.html and report.json: test_spinal_canal_is_its_own_part)
+    not_the_cord = viewer.CANAL_NOTE[viewer.CANAL_NOTE.index("A CT can't tell"):]
+    assert "isn't the shape of the cord" in not_the_cord and "can't show a bulging disc" in not_the_cord
+    for n in ("README.md", "ribprint/web/app.html"):
+        assert not_the_cord in text[n], n
+    # what a search said about it stays under "Last search" (page_stop.js, which checks the words, has no real page)
+    last_search = text["ribprint/web/app.html"].split('<div id="searchAdvice"')[1].split('id="gapWhy"')[0]
+    assert '<p id="canalFacts" hidden>' in last_search
 
 
 def test_page_enlarge():
@@ -1395,6 +1408,7 @@ def test_slab_masks_match_whole_volume():
     auto[16:19, 30:60, 90:190] = 2
     auto[:, 220, 5:310] = 3
     auto[17, 12, 35] = 4
+    auto[5:30, 90:101, 41:77] = 7                      # the spinal canal, against the bone
     edits = np.full_like(auto, NO_EDIT)
     edits[16:20, 50, 50] = 0
     edits[33, 90, 101] = 5
@@ -1404,9 +1418,14 @@ def test_slab_masks_match_whole_volume():
         lab = merged if factor == 1 else _halve(merged)
         masks = _material_masks(auto, edits, factor)
         assert np.array_equal(masks["bone"], lab == 1)
-        assert np.array_equal(masks["cartilage"], (lab == 2) | (lab == 3))
+        assert np.array_equal(masks["cartilage"], lab == 2) and np.array_equal(masks["discs"], lab == 3)
         assert np.array_equal(masks["calcium"], lab == 4)
         assert np.array_equal(masks["metal"], lab == 5)
+        assert masks["canal"].any() and np.array_equal(masks["canal"], lab == 7)
+        # filling the canal in changes no tissue
+        without = _material_masks(np.where(auto == 7, 0, auto).astype(np.uint8), edits, factor)
+        assert not without["canal"].any()
+        assert all(np.array_equal(masks[k], without[k]) for k in masks if k != "canal")
         sub = masks["bone"][:, ::2, 1::2]
         assert np.array_equal(_padded_float(sub), np.pad(sub.astype(np.float32), 1))
 
@@ -1819,6 +1838,259 @@ def test_metal_is_its_own_part():
     big[:, 9, 9] = 5
     h = _halve(big)
     assert (h == 5).any(axis=(1, 2)).all()
+
+
+def spine_with_canal():
+    """Labels of a made-up spine with ribs. Its canal runs all the way up, filled in (7), with a disc (3) in
+    front of it and a nerve opening beside it that stays open. Voxels of 2.5 x 2 x 2 mm."""
+    lab = np.zeros((40, 70, 60), np.uint8)
+    lab[2:38, 26:52, 20:40] = 1
+    lab[2:38, 38:46, 26:34] = 7
+    lab[18:21, 26:38, 20:40] = 3
+    lab[18:21, 40:44, 34:40] = 0
+    for z in (5, 13, 24, 32):
+        lab[z:z + 3, 40:44, 2:20] = lab[z:z + 3, 40:44, 40:58] = 1
+    return lab, (2.5, 2.0, 2.0)
+
+
+def test_spinal_canal_is_its_own_part():
+    """The spinal canal, filled in (label 7), and the discs are parts of their own, on the cartilage's filament.
+    The canal is flush with the bone and discs round it: no open way up is left for a slicer to build supports
+    in. It changes no other part, says what it can't show, and goes and comes back with a click, by itself."""
+    import trimesh
+    import zipfile
+    from ribprint import mesh as meshlib, scan_io, viewer
+    from ribprint.app.session import NO_EDIT
+    lab, spacing = spine_with_canal()
+    canal = lab == 7
+    s = Session()
+    s.scan = scan_io.Scan(hu=np.zeros(lab.shape, np.float32), spacing=spacing, origin=(0, 0, 0))
+    s.auto = lab.copy()
+    s.edits = np.full(lab.shape, NO_EDIT, np.uint8)
+    s.z_range, s.settings = (0, 40), seg.Settings()
+    s.extra = {"canal": {"found": True, "ml": 23.0, "from_mm": 5.0, "to_mm": 95.0, "words": "for the page",
+                         "missing": [{"from_mm": 95.0, "to_mm": 100.0, "text": "not seen"}]}}
+    # the surfaces: not one point of another part moves for the canal, and where it touches the spine or a disc
+    # they are the same points
+    masks, _ = s._masks()
+    raw, without = meshlib.tissue_meshes(masks, spacing), meshlib.tissue_meshes({**masks, "canal": None}, spacing)
+    assert {k for k, m in raw.items() if m is not None} == {"bone", "spine", "discs", "spinal_canal"}
+    assert "spinal_canal" not in without and all(
+        (raw[k].vertices == without[k].vertices).all() and (raw[k].faces == without[k].faces).all() for k in ("bone", "spine", "discs"))
+    points = {k: set(map(tuple, m.vertices.tolist())) for k, m in raw.items() if m is not None}
+    mm = raw["spinal_canal"].vertices
+    side = (mm[:, 2] > 8) & (mm[:, 2] < 90) & ((mm[:, 0] < 64) | (abs(mm[:, 2] - 47.5) > 8))    # not at the ends or the opening
+    assert side.sum() > 900 and all(tuple(v) in points["spine"] | points["discs"] for v in mm[side].tolist())
+    assert raw["spinal_canal"].is_watertight and abs(raw["spinal_canal"].volume / 1000 - canal.sum() * 0.01) < 2
+    # with no back wall (as after surgery) it runs straight on over the gap: not drawn in, no bulge
+    lab2 = lab.copy()
+    lab2[8:30, 46:, 26:34][lab2[8:30, 46:, 26:34] == 1] = 0
+    wide = meshlib.tissue_meshes({**masks, "bone": lab2 == 1}, spacing)["spinal_canal"]
+    back = wide.vertices[(abs(wide.vertices[:, 0] - 59) < 4) & (abs(wide.vertices[:, 2] - 47.5) < 20)][:, 1].max()
+    assert wide.is_watertight and abs(back - 91) < 0.5, back
+    assert abs(wide.volume / raw["spinal_canal"].volume - 1) < 0.03, (wide.volume, raw["spinal_canal"].volume)
+
+    got = []
+    s.preview(got.append)
+    wait(s)
+    parts = {p["name"]: p for p in got[0]}
+    assert set(parts) == {"bone", "spine", "discs", "spinal_canal"} and "ids" in parts["spinal_canal"], set(parts)
+    assert parts["spinal_canal"]["slot"] == parts["discs"]["slot"] == viewer.SLOTS["cartilage"] == 2
+    assert len({viewer.PART_STYLE[k][1] for k in ("bone", "cartilage", "discs", "spinal_canal", "calcium", "metal")}) == 6
+
+    def saved(tmp):
+        s.export(tmp, "canal test")
+        wait(s)
+        out = s.job["result"]["folder"]
+        # up the middle of the canal, in the print's own millimeters: solid, or an open way up?
+        one = trimesh.load(os.path.join(out, "all_parts.stl"))
+        solid = [meshlib._inside(np.array([0.0, 6.0, z]), one.triangles) for z in range(4, 90, 5)]
+        return out, json.load(open(os.path.join(out, "report.json"))), solid
+    with tempfile.TemporaryDirectory() as tmp:
+        out, rep, solid = saved(tmp)
+        assert all(solid) and rep["single_colour"]["pieces"] == 1, solid
+        assert rep["print_3mf"]["parts"] == list(rep["parts"]) == ["bone", "spine", "discs", "spinal_canal"]
+        assert {"spinal_canal.stl", "discs.stl"} <= set(os.listdir(out))
+        assert all(rep["parts"][k]["watertight"] for k in ("discs", "spinal_canal"))
+        assert rep["canal_note"] == viewer.CANAL_NOTE and "isn't the shape of the cord" in viewer.CANAL_NOTE
+        page = open(os.path.join(out, "viewer.html"), encoding="utf-8").read()
+        assert viewer.CANAL_NOTE in page and "discs and the spinal canal translucent yellow" in page
+        # the report tells what was found from what is in these files. Where they leave the canal open is said in both:
+        # not of a height that isn't in them, no more once it is painted in by hand, and also where it was erased.
+        # A loose bit of it isn't printed, isn't counted, and is said
+        assert rep["canal"]["search"]["missing"] and "words" not in rep["canal"]["search"]
+
+        def holds(ml, a, b, *left_open, note=""):
+            out, rep, _ = saved(tmp)
+            here, page = rep["canal"]["in_these_files"], open(os.path.join(out, "viewer.html"), encoding="utf-8").read()
+            assert here == {"ml": ml, "from_mm": a, "to_mm": b, "left_open": [{"from_mm": x, "to_mm": y} for x, y in left_open]}, here
+            said = " and ".join(f"{math.floor(x)}-{math.ceil(y)}" for x, y in left_open)
+            assert (f"The spinal canal is left open at {said} mm from the bottom of the scan, so" in page) if said else "left open at" not in page
+            assert ("Very small loose pieces" in page) == bool(note) and note in page
+        holds(23.04, 5.0, 95.0, (95.0, 100.0))
+        s.z_range = (10, 30)
+        holds(12.8, 25.0, 75.0)
+        s.z_range = (0, 40)
+        assert s.paint("z", 38, [[30, 42]], 6, 7, depth=3)
+        painted = np.count_nonzero(s.labels() == 7) * 0.01
+        holds(round(painted, 2), 5.0, 100.0)
+        assert s.undo()
+        s.edits[20:23][lab[20:23] == 7] = 0
+        holds(round(23.04 - 3 * 0.64, 2), 5.0, 95.0, (50.0, 57.5), (95.0, 100.0))
+        s.edits[:] = NO_EDIT
+        s.edits[0:2, 60:62, 10:12] = 7
+        holds(23.04, 5.0, 95.0, (95.0, 100.0), note="1 of spinal canal (the largest 0.08 ml)")
+        s.edits[:] = NO_EDIT
+        s._pieces_changed()
+        with zipfile.ZipFile(os.path.join(out, "print_model.3mf")) as z:
+            cfg = z.read("Metadata/model_settings.config").decode()
+        assert re.search(r'value="Spinal canal \(filled in\)"/>\s*<metadata key="extruder" value="2"', cfg), cfg
+        # a click takes the canal and nothing else, after asking; Undo brings it back
+        r = s.delete_blob("z", 10, 30, 42)
+        assert r.get("needs_confirm") and r["label"] == "spinal canal", r
+        r = s.delete_blob("z", 10, 30, 42, force=True)
+        assert r["deleted"] == canal.sum() and (s.labels() == np.where(canal, 0, lab)).all(), r
+        out, rep2, solid = saved(tmp)
+        assert not any(solid) and "canal_note" not in rep2 and "spinal_canal" not in rep2["parts"], solid
+        assert rep2["canal"]["in_these_files"] == {"ml": 0.0, "left_open": [{"from_mm": 5.0, "to_mm": 100.0}]}, rep2["canal"]
+        page = open(os.path.join(out, "viewer.html"), encoding="utf-8").read()
+        assert rep2["canal"]["search"]["ml"] == 23.0 and viewer.CANAL_NOTE not in page and "left open at 5-100 mm" in page
+        for k in ("bone", "spine", "discs"):       # the same parts with the canal and without
+            a, b = rep["parts"][k], rep2["parts"][k]
+            assert {x: a[x] for x in a if x != "file_kb"} == {x: b[x] for x in b if x != "file_kb"}, (k, a, b)
+    assert s.undo() and (s.labels() == lab).all()
+    assert s.paint("z", 19, [[37, 42]], 2, 7) and s.labels()[19, 42, 37] == 7
+    assert s.history[-1]["action"] == "painted spinal canal" and s.undo()
+    # as found, the fixes in the bone round the canal are hidden: they aren't deleted with it
+    s.auto_fixed, s.fixes = lab, np.zeros(lab.shape, np.uint8)
+    s.fixes[4:36, 34:38, 24:36] = seg.FIX_FILLED
+    s.fixes[lab != 1] = 0
+    s.auto = s._model_labels()
+    s._pieces_changed()
+    assert s.model == "found" and (s.labels() == 1).sum() < (lab == 1).sum()
+    assert s.delete_blob("z", 10, 30, 42, force=True)["deleted"] == canal.sum()
+    s.set_model("fixed")
+    assert (s.labels() == np.where(canal, 0, lab)).all()
+    # the quick preview halves big scans: every tissue stays as it is, with no slit round the canal
+    for shift in ((0, 0, 0), (1, 1, 1), (0, 1, 0), (1, 0, 1)):
+        odd = np.roll(lab, shift, (0, 1, 2))
+        h, h0 = _halve(odd), _halve(np.where(odd == 7, 0, odd).astype(np.uint8))
+        assert (h[h != 7] == h0[h != 7]).all() and not h0[h == 7].any() and (h == 7).any()
+        assert all((ndi.binary_fill_holes(row > 0) == (row > 0)).all() for row in h[2:8]), shift
+
+
+def test_canal_never_covers_or_loses_anything():
+    """What the canal goes round keeps its place, however small; a thin strip of it, left by an edit or by a bone
+    deleted beside it, isn't smoothed away; and a loose bit is in both prints, or in neither and said."""
+    from ribprint import mesh as meshlib
+    none = np.zeros((60, 40, 40), bool)
+
+    def made(canal, **others):
+        masks = {**dict.fromkeys(("bone", "cartilage", "discs", "calcium", "metal"), none), **others, "canal": canal}
+        return meshlib.print_meshes(masks, (1.0, 1.0, 1.0))
+    canal = none.copy()
+    canal[5:55, 10:22, 10:22] = True
+    for kind in ("calcium", "metal", "bone", "cartilage"):        # 0.064 ml, in the middle of it
+        spot = none.copy()
+        spot[30:34, 14:18, 14:18] = True
+        parts, one = made(canal & ~spot, **{kind: spot})
+        own = parts["spinal_canal"]
+        shift = own.bounds.mean(0) - (15.5, 15.5, 29.5)             # voxels to the print's millimeters
+        assert not meshlib._inside(np.array([15.5, 15.5, 31.5]) + shift, own.triangles), kind
+        assert meshlib._inside(np.array([12.0, 12.0, 31.5]) + shift, own.triangles) and own.is_watertight, kind
+        assert meshlib.shell_counts(own) == (1, 1) and meshlib.shell_counts(one) == (1, 0), kind
+    for wide in (2, 3, 4):
+        strip = none.copy()
+        strip[5:55, 10:10 + wide, 10:10 + wide] = True
+        beside = none.copy()
+        beside[3:57, 10:10 + wide, 4:10] = True
+        for name, others in (("free", {}), ("on one bone", {"bone": beside})):
+            parts, _ = made(strip, **others)
+            assert parts["spinal_canal"].volume > 0.8 * strip.sum(), (wide, name, parts["spinal_canal"].volume)
+    bone = none.copy()
+    bone[28:36, 28:36, 34:38] = True
+
+    def cube(at, size):
+        m = none.copy()
+        m[tuple(slice(k, k + size) for k in at)] = True
+        return m
+
+    def same_in_both(canal, pieces, hollows, one_pieces, said="", **others):
+        parts, one = made(canal, bone=bone, **others)
+        own = parts.get("spinal_canal")
+        assert (meshlib.shell_counts(own) if own is not None else (0, 0)) == (pieces, hollows), meshlib.shell_counts(own)
+        assert meshlib.shell_counts(one) == (one_pieces, hollows) and one.is_watertight, meshlib.shell_counts(one)
+        assert (said in meshlib.left_out_note(parts)) if said else "canal" not in meshlib.left_out_note(parts), said
+        assert own is None or own.is_watertight and own.volume > 0
+    # loose: a crumb with all it touches, or not. One that touches the bone stays
+    same_in_both(canal | cube((30, 30, 25), 4), 1, 0, 2, "1 of spinal canal (the largest 0.06 ml)")
+    same_in_both(canal | cube((30, 30, 25), 5), 2, 0, 3)
+    same_in_both(canal | cube((30, 30, 32), 2), 2, 0, 2)
+    same_in_both(canal | cube((30, 30, 25), 3) & ~cube((31, 31, 26), 1), 1, 0, 2, "1 of spinal canal")      # its hollow goes with it
+    same_in_both(canal | cube((58, 2, 2), 2) | cube((2, 36, 2), 3), 1, 0, 2, "2 of spinal canal (the largest 0.03 ml)")
+    same_in_both(cube((30, 30, 25), 3), 0, 0, 2, "1 of spinal canal", cartilage=cube((50, 5, 30), 6))     # nothing else of it
+    # a sealed gap in it: a very small one is filled in, a bigger one stays, in both alike
+    same_in_both(canal & ~cube((30, 14, 14), 3), 1, 0, 2)
+    same_in_both(canal & ~cube((30, 13, 13), 6), 1, 1, 2)
+    same_in_both(canal & ~cube((30, 14, 21), 1), 1, 0, 2)                          # open to the side: it stays open
+    # a sealed slit between it and the bone on its side: no other part takes part in filling it
+    wall = none.copy()
+    wall[3:57, 8:24, 22:26] = True
+    (slit, one), (whole, _) = made(canal & ~cube((30, 14, 20), 2), cartilage=wall), made(canal, cartilage=wall)
+    assert meshlib.shell_counts(one) == (1, 0) and all((slit[k].vertices == whole[k].vertices).all() for k in ("cartilage", "spinal_canal"))
+
+
+def test_canal_is_in_both_models_and_never_over_tissue():
+    """One search, two models: the filled-in canal is in both, as it was found, and where the search named
+    a voxel twice the tissue wins. The page gets plain words for it, or none when it wasn't looked for."""
+    from ribprint import scan_io, viewer
+    from ribprint.app.session import NO_EDIT
+    lab, spacing = spine_with_canal()
+    canal, none = lab == 7, np.zeros(lab.shape, bool)
+    fixes = np.where((lab == 1) & (np.indices(lab.shape)[1] == 37), seg.FIX_FILLED, 0).astype(np.uint8)
+    also = canal.copy()
+    also[10, 37, 26:34] = also[19, 37, 26:34] = True             # on bone, and on the disc
+    m = {"bone": lab == 1, "cartilage": none, "discs": lab == 3, "calcium": none, "metal": none, "canal": also, "fixes": fixes,
+         "canal_info": {"found": True, "ml": 22.8, "from_mm": 5.0, "to_mm": 95.0, "open_share": 0.1, "note": "",
+                        "missing": [{"from_mm": 95.0, "to_mm": 100.0, "text": "Not seen from 95 to 100 mm."}]},
+         "metal_info": {}, "repairs": {"bone": []}, "loose_cartilage": [], "left_out": {}, "warnings": [], "chest_range": (0, 40)}
+    s = Session()
+    s.scan = scan_io.Scan(hu=np.zeros(lab.shape, np.float32), spacing=spacing, origin=(0, 0, 0))
+    s.edits, s.z_range = np.full(lab.shape, NO_EDIT, np.uint8), (0, 40)
+    real, seg.segment = seg.segment, lambda *a, **k: m
+    try:
+        s.find_tissues({})
+        wait(s)
+        assert s.model == "found" and ((s.labels() == 7) == canal).all() and (s.labels() == 1).sum() < (lab == 1).sum()
+        assert s.set_model("fixed")["changed"] and (s.labels() == lab).all()
+        said = s.info()["extra"]["canal"]
+        assert said["found"] and said["words"] == (
+            "Filled in the spinal canal, 5-95 mm from the bottom of the scan (23 ml), as a part of its own. The spinal canal is left "
+            "open at 95-100 mm from the bottom of the scan, where ribprint couldn't follow its walls, so your slicer can still "
+            "build supports in it."), said
+        # bone that a fix had put in the canal and the search took out again is no silent repair, and says where to look
+        undone = ("as a part of its own. An automatic fix had filled 8.9 ml of it with bone by mistake, at 31-52 mm, and that was undone. "
+                  "If a vertebra is broken there, compare with the slices: bone pushed into the canal can look the same. The spinal")
+        assert undone in viewer.canal_words({**m["canal_info"], "taken_from_bone_ml": 8.94, "taken_from_bone_mm": [31.5, 51.2]})
+        assert viewer.canal_words({**m["canal_info"], "taken_from_bone_ml": 0.04}) == said["words"]      # a few voxels
+        # with nothing filled in: what the page says after the search, and what viewer.html says (it is often passed on by itself)
+        left = "The spinal canal is left open at 5-98 mm from the bottom of the scan{}, so your slicer can still build supports in it."
+        for info, words, in_viewer in (
+                ({"found": False, "looked": False}, "", ""), (None, "", ""),
+                ({"found": False, "missing": []}, "No spinal canal was found, so none is filled in. If this model has a spine, your "
+                 "slicer can still build supports inside it.", ""),
+                ({"found": False, "failed": True, "missing": []}, viewer.CANAL_FAILED, viewer.CANAL_FAILED),
+                ({"found": False, "from_mm": None, "to_mm": None, "missing": [{"from_mm": 5.0, "to_mm": 97.5, "text": ""}]},
+                 "No spinal canal was filled in. " + left.format(", where ribprint couldn't follow its walls"), left.format(""))):
+            m.update(canal=none, canal_info=info)
+            s.find_tissues({})
+            wait(s)
+            assert not (s.labels() == 7).any() and s.info()["extra"]["canal"]["words"] == words, info
+            assert viewer.canal_left_open(viewer.canal_report(info, none, spacing)) == in_viewer, info
+        assert "at 0-13, 40-41 and 77-100 mm from" in viewer.canal_open_at(
+            [{"from_mm": a, "to_mm": b} for a, b in ((0.0, 12.4), (40.0, 41.0), (77.5, 100.0))])
+    finally:
+        seg.segment = real
 
 
 def test_skin_metal_shows_and_prints_only_if_chosen():
@@ -3097,6 +3369,9 @@ if __name__ == "__main__":
     test_gaps_and_marrow_are_told_the_same_everywhere()
     test_stop_while_reading_files()
     test_metal_is_its_own_part()
+    test_spinal_canal_is_its_own_part()
+    test_canal_never_covers_or_loses_anything()
+    test_canal_is_in_both_models_and_never_over_tissue()
     test_skin_metal_shows_and_prints_only_if_chosen()
     test_possible_skin_markers_show_and_print_only_if_chosen()
     test_every_scan_starts_as_found()

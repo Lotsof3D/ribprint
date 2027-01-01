@@ -4,13 +4,16 @@ Output files (all in millimeters, lined up with each other for multi-color print
   bone.stl        ribs, breastbone and any other bone (shoulder blades, collar bones and arms
                   left out)                                                            -> ivory
   spine.stl       the spine: vertebrae with their arches and processes                -> ivory
-  cartilage.stl   costal cartilage AND spinal discs, printed in the same material     -> translucent yellow
+  cartilage.stl   costal cartilage                                                     -> translucent yellow
+  discs.stl       spinal discs                                                         -> translucent yellow
+  spinal_canal.stl  the space the spinal cord runs through, filled in (not the cord's shape),
+                  so no supports go up it                                              -> translucent yellow
   calcium.stl     calcium buildup found inside cartilage or discs                      -> red
   metal.stl       metal implants: screws, plates, rods, wires, clips (if any)          -> gray
   all_parts.stl   everything together, for a one-color print
   print_model.3mf all of the above in one file, as separate named, colored parts lined up in
                   place: open it in Bambu Studio / OrcaSlicer / PrusaSlicer / Cura and give each
-                  part its own filament
+                  part its own filament (it suggests four, so a printer that holds four can do it)
   stand.3mf, stand_arm.stl, stand_base.stl
                   a display stand made to measure for the print, only when asked for (see stand.py)
   viewer.html     one-file 3D viewer to share: turn, zoom, hide parts, download the 3MF or STLs
@@ -26,7 +29,7 @@ from dataclasses import asdict
 import numpy as np
 from scipy import ndimage as ndi
 
-from . import mesh as meshlib, scan_io, segment as seg
+from . import mesh as meshlib, scan_io, segment as seg, threemf, viewer
 
 
 def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing) -> float:
@@ -34,8 +37,8 @@ def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing) -> float:
     return seg.estimate_noise(hu, body, spacing)
 
 
-OUTPUT_FILES = tuple(n + ".stl" for n in ("bone", "spine", "cartilage", "calcium", "metal", "skin_metal",
-                                          "skin_markers", "all_parts", "stand_arm", "stand_base")) + (
+OUTPUT_FILES = tuple(n + ".stl" for n in ("bone", "spine", "cartilage", "discs", "spinal_canal", "calcium", "metal",
+                                          "skin_metal", "skin_markers", "all_parts", "stand_arm", "stand_base")) + (
     "print_model.3mf", "stand.3mf", "viewer.html", "report.json")
 
 
@@ -134,11 +137,11 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
     n_calc = int(ndi.label(masks["calcium"])[1])
     calc_ml = float(masks["calcium"].sum() * np.prod(spacing) / 1000)
     metal_info = masks.pop("metal_info", {})
-    soft = masks.pop("cartilage") | masks.pop("discs")
-    placed, single = meshlib.print_meshes(
-        {"bone": masks.pop("bone"), "cartilage": soft, "calcium": masks.pop("calcium"), "metal": masks.pop("metal")},
-        spacing, scale, smooth_iters, progress=log)
-    del soft
+    canal_info = masks.pop("canal_info", None) or {"found": False}
+    tissue = {name: masks.pop(name, None) for name in ("bone", "cartilage", "discs", "canal", "calcium", "metal")}
+    placed, single = meshlib.print_meshes(tissue, spacing, scale, smooth_iters, progress=log)
+    canal_report = viewer.canal_report(canal_info, tissue["canal"], spacing)      # (the canal as printed)
+    del tissue
     filled = None
     if fill_hollows:
         single, filled = meshlib.fill_one_color(placed, single)
@@ -153,6 +156,9 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         # thin to show as a gap, drawn from its dark line), and places on the spine worth a look
         "vertebra_joints": masks.get("spine_joints", []),
         "spine_notes": [n["text"] for n in masks.get("spine_notes", [])],
+        # the space the spinal cord runs through, filled in, and stretches of it left open
+        "canal": canal_report,
+        **({"canal_note": viewer.CANAL_NOTE} if "spinal_canal" in placed else {}),
         "calcium_spots_found": n_calc, "calcium_ml": round(calc_ml, 2),
         # metal found (screws, plates, wires...), and metal left out: at the skin (ECG leads),
         # metal-bright contrast dye in the blood, in left-out shoulders and arms
@@ -176,9 +182,11 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
         "slices_kept": list(z_range) if z_range else [0, n],
         "settings": asdict(settings), "parts": {},
     }
-    log(f"Spinal discs found: {n_discs} (saved with the cartilage, same material)")
+    log(f"Spinal discs found: {n_discs}" + ("  -> discs.stl" if "discs" in placed else ""))
     if masks.get("spine_joints"):
         log(f"Joints between vertebrae found: {len(masks['spine_joints'])} (the spine is saved as spine.stl)")
+    if viewer.canal_words(canal_info):
+        log(viewer.canal_words(canal_info) + ("  -> spinal_canal.stl" if "spinal_canal" in placed else ""))
     log(f"Cartilage left out at {len(report['cartilage_cuts'])} dark spot(s), {len(report['cartilage_dark_not_cut'])} left as "
         "found. " + seg.CUT_NOTE)
     log(f"Calcium spots found: {n_calc} ({calc_ml:.2f} ml)" + ("  -> calcium.stl" if n_calc else ""))
@@ -188,16 +196,17 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
     if filled is not None:      # asked for, and said in the report: what was filled, and in which file
         report["hollows_filled"] = filled
         log(filled["note"])
-    from . import threemf
     if threemf.usable(placed):
         report["print_3mf"] = {"file": "print_model.3mf",
                                "parts": threemf.save_3mf(placed, os.path.join(out_dir, "print_model.3mf"),
                                                          viewer_title, note=report["repair_note"])}
         log("Saved print_model.3mf with " + ", ".join(placed))
     if make_viewer and placed:
-        from . import viewer
         # viewer.html is often passed on by itself, so it carries every warning too
-        note = " ".join([*report["warnings"], viewer.colors_note(n_discs, n_calc, "metal" in placed)])
+        note = " ".join([*report["warnings"], viewer.colors_note(n_discs, n_calc, "metal" in placed,
+                                                                 "spinal_canal" in placed)])
+        if viewer.canal_left_open(canal_report):
+            note += " " + viewer.canal_left_open(canal_report)
         if report["spine_notes"]:
             note += " On the spine, worth a look: " + " ".join(report["spine_notes"])
         note += meshlib.filled_viewer_note(filled)

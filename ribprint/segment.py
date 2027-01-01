@@ -698,6 +698,7 @@ class Settings:
     # --- possible skin markers that aren't metal (vitamin E or D capsules, plastic markers): small
     #     lumps sitting on the skin, never part of the model, kept apart ("skin_markers") to show
     find_markers: bool = False
+    find_canal: bool = True           # fill the space inside the spinal canal as a separate soft part
 
 
 PASSAGE_MM = 5.0      # dark soft tissue this wide that comes in from outside (the spinal canal, a nerve opening) is
@@ -5013,8 +5014,46 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
     log(f"As found: {as_found['inferred_ml']:.0f} ml of marrow space inside seen bone is colored in (inferred from the "
         f"bone round it, not seen itself). {as_found['left_out_ml']:.0f} ml of other filled bone is left out; it meets open "
         f"tissue at {as_found['openings']} place(s)")
-    # No cut is silent: each is listed, and so is each place left as it was because the scan doesn't settle it
     lo, hi, _ = kept.indices(len(cart))
+    if s.find_canal:
+        from .canal import find_canal
+
+        step(0.99, "Finding the spinal canal")
+        try:
+            canal, canal_info = find_canal(hu[kept], bone[kept], discs[kept], cart[kept] | calc[kept] | metal[kept],
+                                          spacing, log=log, guessed=guessed(fixes[kept]))
+        except MemoryError:
+            raise
+        except Exception as error:      # the canal is an extra: whatever goes wrong here must not cost the whole search
+            log(f"Looking for the spinal canal went wrong: {type(error).__name__}: {error}")
+            canal = np.zeros_like(bone[kept])
+            canal_info = {"found": False, "failed": True, "ml": 0.0, "from_mm": None, "to_mm": None, "missing": [],
+                          "open_share": 0.0, "note": "Looking for the spinal canal went wrong, so it is left open."}
+        # A fix that took a stretch of the canal for marrow was wrong there: it is no bone. (as_found's count of openings
+        # stays as it was: a few of them may have been on that filling.)
+        plug = canal & bone[kept]
+        if plug.any():
+            bone[kept] &= ~plug
+            fixes[kept][plug] = 0
+            canal_info["taken_from_bone_ml"] = taken = round(float(plug.sum() * vox_ml), 2)
+            there = lo + np.flatnonzero(plug.any((1, 2)))
+            canal_info["taken_from_bone_mm"] = [float(there[0] * spacing[0]), float((there[-1] + 1) * spacing[0])]
+            as_found["left_out_ml"] = round(max(as_found["left_out_ml"] - taken, 0.0), 2)
+            log(f"Took {taken:.1f} ml of filled bone back out of the spinal canal, where the filling had taken it for marrow")
+        del plug
+        if lo or hi != len(cart):
+            full = np.zeros_like(bone)
+            full[kept] = canal
+            canal = full
+            for span in [canal_info, *canal_info["missing"]]:
+                check()
+                if span["from_mm"] is not None:
+                    span["from_mm"] += float(lo * spacing[0])
+                    span["to_mm"] += float(lo * spacing[0])
+        show(bone=bone, cartilage=cart, discs=discs, calcium=calc, metal=metal, canal=canal)
+    else:
+        canal, canal_info = np.zeros_like(bone), {"found": False, "looked": False}
+    # No cut is silent: each is listed, and so is each place left as it was because the scan doesn't settle it
     cut_vox, unsure_vox = (v[(v[:, 0] >= lo) & (v[:, 0] < hi)] for v in (cut_vox, unsure_vox))
     at = tuple(cut_vox.T)
     cut_vox = cut_vox[~(bone[at] | cart[at] | discs[at] | calc[at] | metal[at])]
@@ -5024,6 +5063,7 @@ def segment(hu: np.ndarray, spacing, s: Settings | None = None,
         log(f"Cartilage left out at {len(repairs['cartilage_cut'])} dark spot(s); {len(not_cut)} more left as found, because "
             "the scan doesn't settle them")
     return {"bone": bone, "cartilage": cart, "discs": discs, "calcium": calc, "metal": metal, "metal_info": metal_info,
+            "canal": canal, "canal_info": canal_info,
             # where the scan looks dark in the cartilage: cut there, or left as found. (N, 3) z/y/x voxels, and the places left
             "cut_voxels": cut_vox, "unsure_voxels": unsure_vox, "cartilage_dark_not_cut": not_cut,
             # metal at the skin or outside the body (skin markers, ECG leads): (N, 3) z/y/x voxels

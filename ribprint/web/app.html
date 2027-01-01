@@ -45,6 +45,7 @@
       <div id="searchAdvice" hidden>
         <strong>Last search</strong>
         <div id="searchFacts"></div>
+        <p id="canalFacts" hidden></p>
         <p id="searchTip"></p>
         <p id="gapWhy"></p>
       </div>
@@ -64,7 +65,10 @@
         <input type="range" id="s_calc" name="calc_hu" min="150" max="450" step="10" value="200" data-unit="HU" aria-describedby="help_calc">
         <span id="help_calc">Raise to keep only brighter spots.</span>
       </div>
-      <label class="ck"><input type="checkbox" name="find_discs" checked> Spinal discs (printed with cartilage)</label>
+      <label class="ck" title="A part of their own, discs.stl, on the same filament as the cartilage unless you pick another in your slicer"><input type="checkbox" name="find_discs" checked> Spinal discs</label>
+      <label class="ck" title="A part of its own, spinal_canal.stl, on the same filament as the cartilage unless you pick another in your slicer"><input type="checkbox" name="find_canal" checked aria-describedby="canalWords"> Spinal canal, filled in</label>
+      <p class="hint" id="canalWords">The space the spinal cord and nerves run through, filled in as one solid part so your slicer doesn't build supports inside it.
+        A CT can't tell the cord from the fluid and fat around it, so this isn't the shape of the cord. It can't show a bulging disc, or a pressed cord or nerve.</p>
       <label class="ck"><input type="checkbox" id="c_calc" name="find_calcium" checked> Possible calcium buildup</label>
       <label class="ck" title="Screws, plates, rods, wires and clips, as their own part. Plastic implants (such as PEEK) look like soft tissue on CT and can't be found."><input type="checkbox" name="find_metal" checked> Metal implants</label>
       <label class="ck" title="Left out unless checked, so the model is the rib cage, spine and breastbone"><input type="checkbox" name="keep_shoulders"> Shoulder blades, collar bones and arms</label>
@@ -96,6 +100,7 @@
         <button data-label="3"><i style="background:#F2994A"></i>Disc</button>
         <button data-label="4"><i style="background:#E03131"></i>Calcium</button>
         <button data-label="5"><i style="background:#EC4899"></i>Metal</button>
+        <button data-label="7"><i style="background:#9BE7C0"></i>Canal</button>
       </div>
       <label class="sl">Brush size <b id="v_brush">4</b> mm
         <input type="range" id="s_brush" min="1" max="15" step="0.5" value="4"></label>
@@ -211,7 +216,7 @@
     <div class="view" data-axis="x"><div class="vt" title="Double-click to enlarge, or to go back to four views">Side <span></span><div class="vbtn"></div></div><canvas></canvas></div>
     <div class="view" data-axis="z"><div class="vt" title="Double-click to enlarge, or to go back to four views">Top-down <span></span><div class="vbtn"></div></div><canvas></canvas></div>
     <div class="view" id="v3d"><div class="vt">3D <span id="t3d">the 3D model appears here once a scan is open</span>
-      <span class="vbtn"><button id="btnCut3d" class="cut" title="Then click a bone in the 3D model to delete just that bone">Click to delete</button><button id="btnMetal" hidden title="Show or hide the metal (screws, plates, wires) in the 3D model. Only changes what you see: the print files keep it.">Metal</button><button id="btnSkin" hidden title="Show or hide what was found on the skin: metal (purple: skin markers, ECG leads or pads) and possible skin markers that aren't metal (teal: like a vitamin capsule or a plastic marker; check each on the slices). Only changes what you see. Printed only if you check “Print the markers and metal on the skin” before exporting.">Skin markers</button><button id="btnFull" title="Show the 3D model full screen">Full screen</button><button data-v="front">Front</button><button data-v="back">Back</button><button data-v="left">Left</button><button data-v="right">Right</button></span></div>
+      <span class="vbtn"><button id="btnCut3d" class="cut" title="Then click a bone in the 3D model to delete just that bone">Click to delete</button><button id="btnSpine" hidden title="Show or hide the bone of the spine in the 3D model, to see the filled-in spinal canal and the discs in it. Only changes what you see: the print files keep the bone.">Spine</button><button id="btnMetal" hidden title="Show or hide the metal (screws, plates, wires) in the 3D model. Only changes what you see: the print files keep it.">Metal</button><button id="btnSkin" hidden title="Show or hide what was found on the skin: metal (purple: skin markers, ECG leads or pads) and possible skin markers that aren't metal (teal: like a vitamin capsule or a plastic marker; check each on the slices). Only changes what you see. Printed only if you check “Print the markers and metal on the skin” before exporting.">Skin markers</button><button id="btnFull" title="Show the 3D model full screen">Full screen</button><button data-v="front">Front</button><button data-v="back">Back</button><button data-v="left">Left</button><button data-v="right">Right</button></span></div>
       <canvas id="c3d"></canvas><span id="orientation"></span></div>
     <div id="work" hidden>
       <div class="card" role="status" aria-live="polite">
@@ -230,7 +235,7 @@
 
 <footer>
   <div id="legend"><i style="background:#4FA3FF"></i>bone <i style="background:#F2C94C"></i>cartilage
-    <i style="background:#F2994A"></i>disc <i style="background:#E03131"></i>possible calcium <i style="background:#EC4899"></i>metal
+    <i style="background:#F2994A"></i>disc <i style="background:#E03131"></i>possible calcium <i style="background:#EC4899"></i>metal <i style="background:#9BE7C0"></i>spinal canal
     <span id="otherKey" hidden><i style="background:#965A28"></i>other (kind not known)</span>
     <label><input type="checkbox" id="c_overlay" checked> show colors</label>
     <label title="Color what the automatic fixes add: filled insides of bones, sealed rib ends, bone joined across a gap, and more. The model as found leaves these out. Thin bone walls (followed on the scan) and the marrow space inside found bone (colored in by the program) get a color too: they are in both models. Only changes what the slices show, never the model."><input type="checkbox" id="c_fixes" disabled> show automatic fixes</label>

@@ -12,7 +12,7 @@ of the bone falls apart into ribs, the breastbone and any other loose bones.
 When the joints between the vertebrae are known (spine.find_joints), the spine
 is split again into its vertebrae, each with its own arch and processes.
 
-Cartilage, discs and calcium are split into their connected pieces.
+Cartilage, discs, calcium, metal and the spinal canal are split into their connected pieces.
 """
 from __future__ import annotations
 
@@ -291,7 +291,7 @@ def _merge_crumbs(ids: np.ndarray, n: int, vox_ml: float):
 
 
 def split_all(lab: np.ndarray, spacing, progress=None, chest=None, hand=None, joints=None) -> Pieces | None:
-    """Pieces for a label volume (1 bone, 2 cartilage, 3 disc, 4 calcium, 5 metal).
+    """Pieces for a label volume (1 bone, 2 cartilage, 3 disc, 4 calcium, 5 metal, 7 spinal canal).
     chest: (first, last+1) slice of the rib cage, if known.
     joints: where one vertebra meets the next (segment's "spine_joints"), if known:
     the spine is then split into its vertebrae, so a click takes one vertebra.
@@ -329,7 +329,7 @@ def split_all(lab: np.ndarray, spacing, progress=None, chest=None, hand=None, jo
                 names += ["vertebra"] * k
                 n += k
             del sp_mask, vb
-    soft = ((2, "cartilage"), (3, "disc"), (4, "calcium"), (5, "metal"))
+    soft = ((2, "cartilage"), (3, "disc"), (4, "calcium"), (5, "metal"), (7, "spinal canal"))
     groups = [(found, soft)]
     if hand is not None:            # painted bone is cut into its connected pieces too
         groups.append((np.where(hand, sub, 0), ((1, "bone"),) + soft))

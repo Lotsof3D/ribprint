@@ -55,7 +55,7 @@ function newPage(code) {
     sliders: () => ({ auto: srv.kept === 2 && srv.sealed === 3, bone_joins_open: 2 - srv.kept,
       kinds: { sealed: { words: "sealed rib ends", total: 3, kept: srv.sealed, length_mm: [2, 3, 4], ml: [.1, .1, .1] },
         bridged: { words: "bone joined across gaps", total: 2, kept: srv.kept, length_mm: [4, 6], ml: [.1, .2] } } }),
-    shown: () => srv.model ? { parts: [{ name: "bone" }], current: srv.current(), model: srv.pick, gen: 1, names: ["", "bone"], ml: [0, 1], ...(srv.current() ? { size_mm: [10, 10, 10] } : {}) } : { parts: [], current: false },
+    shown: () => srv.model ? { parts: srv.parts || [{ name: "bone" }], current: srv.current(), model: srv.pick, gen: 1, names: ["", "bone"], ml: [0, 1], ...(srv.current() ? { size_mm: [10, 10, 10] } : {}) } : { parts: [], current: false },
     range(b) { srv.range = [b.lo, b.hi]; srv.version++; return { z_range: srv.range }; },
     fix_keep(b) { srv.kept = b.keep.bridged ?? 2; srv.sealed = b.keep.sealed ?? 3; srv.version++; return { fix_sliders: answer.sliders(), model: srv.pick }; },
     model(b) { const changed = b.model !== srv.pick; srv.pick = b.model; if (changed) srv.model = null; return { changed, model: srv.pick, kept: false }; },
@@ -88,7 +88,9 @@ function newPage(code) {
 
   const viewer = { parts: [], hidden: new Set(), draw() {}, highlight() {}, setHidden() {},
     pick: () => ({ id: 1, xyz: [0, 0, 0] }),
-    async setParts(parts) { await sleep(srv.delay.draw || 1); this.parts = parts; } };
+    // like the real one: what was hidden stays hidden when the same model is built again
+    async setParts(parts, keep) { await sleep(srv.delay.draw || 1); const old = this.parts;
+      this.parts = parts.map(q => ({ ...q, visible: (keep && old.find(o => o.name === q.name) || { visible: true }).visible })); } };
   const document = { querySelector: $, querySelectorAll: q => q === "#fixRows input" ? inputsIn($("#fixRows")) : q === "input[name=model]" ? models : [],
     createElement: t => new El(t), createTextNode: t => t, addEventListener() {}, body: new El(), documentElement: new El(), activeElement: new El(), hidden: false };
   const window = { addEventListener() {}, devicePixelRatio: 1 };
@@ -358,6 +360,27 @@ const tests = {
     assert.match(log(), /couldn't be brought up to date/); assert.doesNotMatch(log() + p.$("#searchFacts").textContent, /at \d dark/);
     p.srv.fail = ""; await change(1, () => p.height(11)); await p.until(() => /at 1 dark/.test(p.$("#searchFacts").textContent) && /at 1 dark/.test(log()), "counted again");
     assert.doesNotMatch(await said({ cartilage_dark_not_cut: [{}] }), /left out cartilage|in white/);
+  },
+  async "L: the filled-in spinal canal is said, and the spine's bone can be hidden to see it, never lost"(p) {
+    const button = () => [p.$("#btnSpine").hidden, p.$("#btnSpine").names.has("on")], spine = () => p.js("viewer3d.parts.find(q => q.name === 'spine').visible");
+    const words = "Filled in the spinal canal, 5-30 mm from the bottom of the scan (12 ml), as a part of its own.";
+    assert.equal(p.$("#btnSpine").hidden, true, "no canal, no button");
+    p.srv.dark = { canal: { found: true, words } }; p.srv.parts = ["bone", "spine", "spinal_canal"].map(name => ({ name }));
+    p.click("#btnFind"); await p.step("find"); await p.step("preview"); await p.idle();
+    assert(p.$("#log").textContent.includes(words)); assert.deepEqual(button(), [false, true]); assert.equal(spine(), true);
+    // the line at the bottom is cut off and soon says something else: under Last search it stays
+    const kept = () => [p.$("#searchAdvice").hidden, p.$("#canalFacts").hidden, p.$("#canalFacts").textContent];
+    assert.deepEqual(kept(), [false, false, words]);
+    p.click("#btnSpine"); assert.deepEqual(button(), [false, false]); assert.equal(spine(), false);
+    p.click("#btnPreview"); await p.step("preview"); await p.idle();
+    assert.deepEqual(button(), [false, false], "still hidden, and the button says so"); assert.equal(spine(), false);
+    // the canal deleted: no button any more, so the spine is back in view
+    p.srv.parts = ["bone", "spine"].map(name => ({ name })); p.click("#btnPreview"); await p.step("preview"); await p.idle();
+    assert.equal(p.$("#btnSpine").hidden, true); assert.equal(spine(), true);
+    assert.doesNotMatch(p.$("#log").textContent, /spinal canal/); assert.deepEqual(kept(), [false, false, words]);
+    // not looked for: nothing is said about it
+    p.srv.dark = { canal: { found: false, looked: false, words: "" } }; p.click("#btnFind"); await p.step("find"); await p.step("preview"); await p.idle();
+    assert.doesNotMatch(p.$("#log").textContent, /spinal canal/); assert.deepEqual(kept(), [false, true, ""]);
   },
   async "K: the print is shrunk to fit the printer by itself, only when chosen and never above life size"(p) {
     const scale = () => +p.$("#s_scale").value, says = () => p.$("#modelSize").textContent;       // the model is 10 mm each way

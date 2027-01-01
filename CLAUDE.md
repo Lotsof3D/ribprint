@@ -35,7 +35,8 @@ syndrome, looking at a model of their own body.
 3. **Builds.** Windows, macOS and Linux builds must all pass on every push to main.
 
 ## Commands
-- Converter and segmentation tests: `python tests/test_phantom.py` and `python tests/test_ribtrace.py`
+- Converter and segmentation tests: `python tests/test_phantom.py`, `python tests/test_ribtrace.py` and
+  `python tests/test_canal.py`
 - 3MF and browser-export tests (use Node.js when available): `python tests/test_threemf.py`
 - Display stand tests: `python tests/test_stand.py`
 - Desktop engine tests (and the page's code after a Stop, with Node.js): `python tests/test_app.py`
@@ -130,6 +131,25 @@ syndrome, looking at a model of their own body.
   is seen (`find_joints`); never invent one to make the spacing look regular. Where no
   disc shows, vertebrae stay joined and `_check_spacing` notes it. The spine is its own
   mesh part ("spine", same filament as bone), split at mesh time from the bone mask.
+- **Spinal canal (`canal.py`, label 7, part `spinal_canal`):** the space inside the spine's bone, filled in so that a
+  slicer builds no supports up it. It is never the cord: a CT can't tell the cord from the fluid and fat round it, and
+  every place it is chosen or seen says so in the same words (`viewer.CANAL_NOTE`, held by a test). Filling a wrong
+  space (a hollow vertebra, a nerve opening) is worse than leaving a stretch open: where the walls don't settle it, it
+  stays open and is named (`canal_info["missing"]`). It is in both models, and is fitted in once the other surfaces
+  are finished (`mesh._fit_in`), so that not one point of them moves: smoothed along with them it drew the nerve
+  openings in by millimeters. It takes no voxel of another tissue, but for bone that only a fix had put there: now and
+  then one (`seal_rib_ends` most of all, in scans of the neck) takes the canal for marrow and fills it up. So
+  `find_canal` looks twice, first without what `guessed` names, and what fills up the canal found then (`_plugs`) is no
+  bone any more; `viewer.canal_words` says how much it was, and where. What only narrows it stays bone: a broken
+  vertebra that bulges into the canal looks the same where its marrow is soft and its back wall faint. Where the two
+  touch, or it closes nine tenths of the canal, they can't be told apart, so the app asks to compare with the slices.
+  Two rules were tried and left out. Judging a plug level by level, by the wall in front of it, kept more of such a
+  vertebra, but left a plate across the canal of a real scan and lost 46 mm below it. And lungs beside the spine as the
+  sign that its lowest stretch is a hunched back, not a sacrum: gas in the bowel can look the same, and then a hollow
+  sacrum is filled. The rules were worked out on 91 labelled public scans and graded on 24 others. Grade a change on
+  scans it wasn't tuned on, and look at the weak ones in pictures.
+- **Every kind of tissue is a part of its own** (`viewer.PART_STYLE`), so each can have its own filament. The files
+  suggest only four (`viewer.SLOTS`), for a printer that holds four.
 - **Mesh joins (`mesh.py`):** touching parts (bone, cartilage and discs) go through
   `joined_meshes`/`smooth_together` (shared vertices, windowed-sinc smoothing), so
   multi-color 3MF parts meet flush without shrinking. A loose piece the smoothing would
@@ -171,14 +191,18 @@ syndrome, looking at a model of their own body.
   to touch the bone of the top pair of ribs and nothing else but the spine behind it, whether the print is made from the
   parts or the one-color file: `_held` lays the two surfaces on each other first (each is centered by its own outline, so
   a speck of metal in front of the chest puts them a centimeter apart). The top rib is found with its cartilage (`_first_rib`),
-  and only then asked for enough bone: otherwise the next pair passes for the top one. The last check (`_rests`) lets each
+  and only then asked for enough bone: otherwise the next pair passes for the top one. Discs and the filled spinal canal
+  are spine, and carry as little as cartilage (`SOFT_PARTS`). The last check (`_rests`) lets each
   of the two prints down on the finished stand by itself, without friction, put on straight and a little turned, and looks
   at whole triangles, not only at their corners. From the fit it takes only which ribs are the top ones: a print that
   slides, tips, never comes to rest, can be pushed off to a side or touches another rib gets no stand, and the reason is
   said (`NoStand`). Don't loosen it to get a stand for some model. The place for the post is looked for from the top of the
   model down, which a neck that leans forward or a voice box can end too early. When no ribs were found from there, it is
   begun lower (`_under_a_neck`), but not when they were found and can't be held: lower down come the next ones. The first
-  public scans this was judged on show hardly any neck, so that was missed at first. The pair met first from below is taken
+  public scans this was judged on show hardly any neck, so that was missed at first. They were also models from a test
+  search that leaves out everything but the skeleton. Of the app's own models of the same 21 scans only 4 get a stand: in most
+  of the others large vessels full of dye or the thyroid gland lie in front of the spine (17 to 19 get one with everything but
+  the skeleton taken out). Judge it on the app's own models. The pair met first from below is taken
   for the top one, and nothing proves it: under a bent upper back some tries reach a lower pair. On the public scans each
   of those was refused, for too little bone or room, and every stand made holds the top pair that is whole. None of these
   told the top pair from the next one safely: bone right above the held rib, a separate rib higher up, its height, how far
