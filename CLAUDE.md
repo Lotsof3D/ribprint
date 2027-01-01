@@ -37,6 +37,7 @@ syndrome, looking at a model of their own body.
 ## Commands
 - Converter and segmentation tests: `python tests/test_phantom.py` and `python tests/test_ribtrace.py`
 - 3MF and browser-export tests (use Node.js when available): `python tests/test_threemf.py`
+- Display stand tests: `python tests/test_stand.py`
 - Desktop engine tests (and the page's code after a Stop, with Node.js): `python tests/test_app.py`
 - NVIDIA graphics card option, with a stand-in for the card and the compiled kernels run
   instruction by instruction: `python tests/test_acceleration.py`
@@ -164,6 +165,33 @@ syndrome, looking at a model of their own body.
   the surfaces, after the search's own recorded fixes, are what the scan showed. Filling
   them is only ever a choice (off by default), only in the one-color file, and only by
   removing walls proven to be sealed inside solid, so the outside never changes.
+- **Display stand (`stand.py`):** only made when asked for, and saved last, when all of the model's own files are complete
+  and nothing takes them away again (`pipeline._whole_or_nothing`): a Ctrl+C or a full disk while the stand is made must
+  not cost the model. The model's files don't change by a byte (`test_model_files_are_the_same_with_a_stand`). It is made
+  to touch the bone of the top pair of ribs and nothing else but the spine behind it, whether the print is made from the
+  parts or the one-color file: `_held` lays the two surfaces on each other first (each is centered by its own outline, so
+  a speck of metal in front of the chest puts them a centimeter apart). The top rib is found with its cartilage (`_first_rib`),
+  and only then asked for enough bone: otherwise the next pair passes for the top one. The last check (`_rests`) lets each
+  of the two prints down on the finished stand by itself, without friction, put on straight and a little turned, and looks
+  at whole triangles, not only at their corners. From the fit it takes only which ribs are the top ones: a print that
+  slides, tips, never comes to rest, can be pushed off to a side or touches another rib gets no stand, and the reason is
+  said (`NoStand`). Don't loosen it to get a stand for some model. The place for the post is looked for from the top of the
+  model down, which a neck that leans forward or a voice box can end too early. When no ribs were found from there, it is
+  begun lower (`_under_a_neck`), but not when they were found and can't be held: lower down come the next ones. The first
+  public scans this was judged on show hardly any neck, so that was missed at first. The pair met first from below is taken
+  for the top one, and nothing proves it: under a bent upper back some tries reach a lower pair. On the public scans each
+  of those was refused, for too little bone or room, and every stand made holds the top pair that is whole. None of these
+  told the top pair from the next one safely: bone right above the held rib, a separate rib higher up, its height, how far
+  out it goes, and which ribs an earlier try found. The check doesn't try a print set down with one side low: a rib can
+  then come to lie on the raised middle, and a small child's print at life size can slip off on one side (the README says
+  how a print sits right). A loose piece doesn't hang on the stand: it is no rib and no spine, only in the way. The words
+  on the base are only what was typed, never from the scan, and stay out of the report and the log (`NoStand.typed`). The
+  shapes are distance fields. The print is let down on the field, but the files hold a surface cut
+  from it, so that is cut finely wherever an edge runs aslant (`farthest_off` in the test: once it was 1.3 mm off). The
+  arm must lie flat on the bed (an edge rounded with a field that holds the face's own distance once left its back 0.4 mm
+  in the air), and nothing in the field may lean out by more than 45 degrees (`sticks_out`; the surface cut from it has
+  specks that are a little steeper). Judge a change on many rib cages, small children, models with shoulders and
+  scans that go up into the neck included: the first ribs lie at another place in each.
 - **Window icon (`app/__main__.py`):** `window_icon()` stays Linux-only. Passing a
   `.png` icon to pywebview on Windows kills the app with no error.
 

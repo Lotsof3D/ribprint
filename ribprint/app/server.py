@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .. import links, tlog
+from ..stand import NoStand
 from . import update_check
 from .session import Busy, Session
 
@@ -391,7 +392,8 @@ def make_handler(app: App):
                 if p == "/api/export":
                     S.export(data["folder"], data.get("title") or "3D model from CT scan", data.get("scale", 1.0),
                              fill_hollows=data.get("fill_hollows") is True,
-                             skin_metal=data.get("skin_metal") is True)
+                             skin_metal=data.get("skin_metal") is True,
+                             stand=str(data.get("stand_words") or "") if data.get("stand") is True else None)
                     return self._json({"ok": True})
                 if p == "/api/quit":
                     self._json({"ok": True})
@@ -421,6 +423,9 @@ def make_handler(app: App):
             except Busy as e:
                 tlog.logger.info(f"Request {p} refused while busy: {e}")
                 return self._json({"error": str(e), "busy": True}, 409)
+            except NoStand as e:       # the words for the base: what was typed is shown, never logged
+                tlog.logger.info(f"Request {p} refused: {e}")
+                return self._json({"error": f"No display stand can be made: {e.for_screen()}."}, 400)
             except KeyError as e:
                 tlog.logger.warning(f"Request {p} missing {e}")
                 return self._json({"error": f"missing {e}"}, 400)

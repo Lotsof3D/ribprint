@@ -167,3 +167,52 @@ def save_3mf(meshes: dict, path: str, title: str = "3D model from CT scan",
             f.write(b" </build>\n</model>\n")
         z.writestr("Metadata/model_settings.config", model_settings(title, names))
     return names
+
+
+def save_objects_3mf(objects: list, path: str, title: str, app: str = "ribprint") -> None:
+    """Separate objects side by side on the bed in one 3MF, unlike save_3mf, whose parts make one model.
+    objects: [(name, (x, y) where its middle goes on the bed, [(part name, mesh, color, filament number), ...]), ...],
+    each resting on z = 0. The same hints for slicers as save_3mf."""
+    colors = list(dict.fromkeys((color, slot) for _, _, parts in objects for _, _, color, slot in parts))
+    config, build, wholes = ['<?xml version="1.0" encoding="UTF-8"?>', "<config>"], [], []
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("_rels/.rels", RELS)
+        entry = zipfile.ZipInfo("3D/3dmodel.model", time.localtime()[:6])
+        entry.compress_type = zipfile.ZIP_DEFLATED
+        with z.open(entry, "w", force_zip64=True) as f:
+            f.write(('<?xml version="1.0" encoding="UTF-8"?>\n'
+                     f'<model unit="millimeter" xml:lang="en-US" xmlns="{CORE_NS}" xmlns:cura="{CURA_NS}">\n'
+                     f' <metadata name="Title">{_esc(title)}</metadata>\n'
+                     f' <metadata name="Application">{_esc(app)}</metadata>\n'
+                     ' <resources>\n  <basematerials id="1">\n'
+                     + "".join(f'   <base name="Filament {slot}" displaycolor="{color}FF"/>\n' for color, slot in colors)
+                     + "  </basematerials>\n").encode())
+            number = 2
+            for name, (x, y), parts in objects:
+                first = number
+                for label, mesh, color, slot in parts:
+                    f.write((f'  <object id="{number}" type="model" name={quoteattr(label)} pid="1" '
+                             f'pindex="{colors.index((color, slot))}">\n   <metadatagroup>\n'
+                             f'    <metadata name="cura:extruder_nr" preserve="1">{slot - 1}</metadata>\n'
+                             '    <metadata name="cura:drop_to_buildplate" preserve="1">False</metadata>\n'
+                             "   </metadatagroup>\n").encode())
+                    _write_mesh(f, mesh)
+                    f.write(b"  </object>\n")
+                    number += 1
+                wholes.append(f'  <object id="{number}" type="model" name={quoteattr(name)}>\n   <components>\n'
+                              + "".join(f'    <component objectid="{i}"/>\n' for i in range(first, number))
+                              + "   </components>\n  </object>\n")
+                lo = np.min([m.bounds[0] for _, m, _, _ in parts], axis=0)
+                hi = np.max([m.bounds[1] for _, m, _, _ in parts], axis=0)
+                build.append(f'  <item objectid="{number}" transform="1 0 0 0 1 0 0 0 1 {_num(x - (lo[0] + hi[0]) / 2)} '
+                             f'{_num(y - (lo[1] + hi[1]) / 2)} {_num(-round(float(lo[2]), 4))}"/>\n')
+                config += [f'  <object id="{number}">', f'    <metadata key="name" value={quoteattr(name)}/>',
+                           '    <metadata key="extruder" value="1"/>']
+                for i, (label, _, _, slot) in enumerate(parts, first):
+                    config += [f'    <part id="{i}" subtype="normal_part">', f'      <metadata key="name" value={quoteattr(label)}/>',
+                               f'      <metadata key="extruder" value="{slot}"/>', "    </part>"]
+                config.append("  </object>")
+                number += 1
+            f.write(("".join(wholes) + " </resources>\n <build>\n" + "".join(build) + " </build>\n</model>\n").encode())
+        z.writestr("Metadata/model_settings.config", "\n".join([*config, "</config>", ""]))

@@ -34,7 +34,7 @@ import numpy as np
 
 from .. import mesh as meshlib
 from .. import accelerate
-from .. import pieces as pieceslib, scan_io, segment as seg, stopping, threemf, tlog, viewer
+from .. import pieces as pieceslib, scan_io, segment as seg, stand as standlib, stopping, threemf, tlog, viewer
 from ..stopping import Stopped, ndi
 
 NAMES = {0: "nothing", 1: "bone", 2: "cartilage", 3: "disc", 4: "calcium", 5: "metal"}
@@ -1360,13 +1360,18 @@ class Session:
         ids = lab[tuple((v - corner).T)]
         return v, np.isin(ids, np.unique(ids[near]))
 
-    def export(self, where, title="3D model from CT scan", scale=1.0, fill_hollows=False, skin_metal=False):
+    def export(self, where, title="3D model from CT scan", scale=1.0, fill_hollows=False, skin_metal=False, stand=None):
         """Save the print files into a new folder of their own inside `where`, named
         after the title and the date and time, so exports never mix or overwrite.
         fill_hollows (off unless chosen by hand) takes the sealed hollows out of the
         one-color file only: see mesh.fill_one_color. skin_metal (off unless chosen by
         hand) adds the metal at the skin (skin markers, ECG leads) as a part of its own.
+        stand (None unless chosen by hand) also saves a display stand made to measure for
+        this print, with these words on its base: see stand.py. The model's files are the
+        same with or without it.
         If saving fails, the new folder is taken away again: see discard_unfinished."""
+        if stand is not None:
+            standlib.check_words(stand)       # said now, not after minutes of work
         unfinished = []           # this export's own new folder, until everything is in it
 
         def work():
@@ -1485,6 +1490,9 @@ class Session:
             with open(os.path.join(out_dir, "report.json"), "w") as f:
                 json.dump(report, f, indent=2, default=float)
             unfinished.clear()       # all of it is saved
+            if stand is not None:    # last, so that nothing about it can cost anyone their model
+                self.progress(0.93, "Making the display stand")
+                standlib.save(placed, single, float(scale), stand, out_dir, report, self.log)
             self.last_report = report
             self.last_export_dir, self.last_export_of = out_dir, export_of
             tlog.logger.info("Print files: " + json.dumps(
@@ -1498,6 +1506,7 @@ class Session:
                 current = self.model_version == version
             self._own()["result"] = {"folder": out_dir, "files": sorted(os.listdir(out_dir)), "model": self.model,
                                   "hollows_filled": report.get("hollows_filled"), "turned_down": down,
+                                  "stand": report.get("stand"),
                                   "skin_metal": any(n in placed for n in SKIN_PARTS), "current": current,
                                   # which print the size is of: with no metal at the skin in the
                                   # height kept, it is the same with or without it

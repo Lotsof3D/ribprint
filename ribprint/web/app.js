@@ -309,6 +309,7 @@ async function showAsBefore(s) {
   dropRebuild();       // Stop means stop: the model is shown as out of date instead of being built again by itself
   if (s.task === "opening the scan") {
     $("#printSkin").checked = beforeStep.printSkin;
+    ({ on: $("#makeStand").checked, words: $("#standWords").value, typed: standTyped } = beforeStep.stand); showStand();
     // the page names the scan it shows. With none open, the one stopped can be picked again
     if (s.has_scan) nameScan(openScan); else $("#series").selectedIndex = -1;
   }
@@ -368,7 +369,7 @@ function showCompute(s) {
   $("#workMemory").textContent = items.join(" · ");
 }
 let wakePoll = null;
-let beforeStep = { exportDone: false, printSkin: false };     // what start() puts away, for a Stop to bring back
+let beforeStep = { exportDone: false, printSkin: false, stand: {} };     // what start() puts away, for a Stop to bring back
 async function waitForJob() {
   if (polling) return;
   polling = true; setBusy(true);
@@ -422,9 +423,11 @@ async function waitForJob() {
 async function start(path, body) {
   // a new scan, search or export: the last export's buttons go until a new export is saved in full
   fixNote = "";             // told already, and no part of this step
-  beforeStep = { exportDone: !$("#exportDone").hidden, printSkin: $("#printSkin").checked };
+  beforeStep = { exportDone: !$("#exportDone").hidden, printSkin: $("#printSkin").checked,
+    stand: { on: $("#makeStand").checked, words: $("#standWords").value, typed: standTyped } };
   if (path === "open" || path === "find" || path === "export") $("#exportDone").hidden = true;
   if (path === "open") $("#printSkin").checked = false;   // printing the markers is chosen anew for each scan
+  if (path === "open") { $("#makeStand").checked = standTyped = false; showStand(); }     // a stand is chosen anew too, and its words start as the title again
   showWork({ task: TASK_OF[path] || path, progress: [null, "Starting…"], elapsed: 0, can_stop: false });
   setBusy(true);
   await sendChanges();        // the step is of the model as the sliders have it
@@ -501,7 +504,9 @@ async function afterJob(s) {
         : res.size_covers === "with_skin_metal" ? { skinMm: mm, preview: false } : { mm, preview: false };
     }
     // with the warnings about the scan, which the box may still be showing
-    if (res.print_warnings && res.print_warnings.length) showNotice([...res.print_warnings, ...((st.info && st.info.extra || {}).warnings || [])]);
+    const told = [...(res.stand && !res.stand.made ? [res.stand.note] : []), ...(res.print_warnings || [])];
+    // (a box still open can be about the export before this one)
+    if (told.length || !$("#notice").hidden) showNotice([...told, ...((st.info && st.info.extra || {}).warnings || [])]);
     setLog((res.model === "found" ? "Saved the model as found, before the automatic fixes. "
              : res.turned_down && res.turned_down.length
              ? "Saved the model with the automatic fixes, some of them turned down (" + res.turned_down.join(", ") + "). "
@@ -528,6 +533,7 @@ function showExportDone(res) {
     ? ": print_model.3mf for your slicer, plus report.json, the STLs and viewer.html."
     : " (the STLs and viewer.html).");
   if (res.hollows_filled) $("#exportDoneText").textContent += " " + res.hollows_filled.note;
+  if (res.stand) $("#exportDoneText").textContent += " " + res.stand.note;
   $("#printService").hidden = !(has3mf && printService.available);
   $("#exportDone").hidden = false;
 }
@@ -1358,9 +1364,19 @@ $("#btnSkin").onclick = () => {
   $("#btnSkin").classList.toggle("on", show); viewer3d.draw();
   $("#btnSkin").setAttribute("aria-pressed", String(show));
 };
+// The words on the display stand start as the title and follow it until others are typed
+let standTyped = false;
+function showStand() {
+  $("#standWordsRow").hidden = !$("#makeStand").checked;
+  if (!standTyped) $("#standWords").value = $("#title").value.slice(0, 60);
+}
+$("#makeStand").addEventListener("change", showStand);
+$("#title").addEventListener("input", showStand);
+$("#standWords").addEventListener("input", () => { standTyped = true; });
 $("#btnExport").onclick = async () => {
   const folder = await chooseFolder("Choose where to save the print files (each export gets a new folder inside it)");
   if (folder) start("export", { folder, fill_hollows: $("#fillHollows").checked, skin_metal: hasSkinMetal() && $("#printSkin").checked,
+                                stand: $("#makeStand").checked, stand_words: $("#standWords").value,
                                 title: $("#title").value, scale: +$("#s_scale").value / 100 });
 };
 $("#btnAnon").onclick = async () => {

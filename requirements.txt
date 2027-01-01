@@ -1,6 +1,7 @@
 numpy>=1.26
 scipy>=1.11
 scikit-image>=0.22
+pillow>=10.1               # the letters on the display stand (scikit-image brings it along)
 SimpleITK>=2.3
 pydicom>=2.4
 trimesh>=4.0

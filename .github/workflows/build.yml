@@ -60,6 +60,9 @@ jobs:
       - name: 3MF print file tests
         if: matrix.part == 'app'
         run: python tests/test_threemf.py
+      - name: Display stand tests
+        if: matrix.part == 'app'
+        run: python tests/test_stand.py
       - name: Desktop app tests
         if: matrix.part == 'app'
         run: python tests/test_app.py

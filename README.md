@@ -89,6 +89,7 @@ Run it on a scan (a DICOM folder, or one `.nrrd`, `.nii.gz` or `.mha` file) and 
 | `all_parts.stl` | everything merged into one closed surface, for a one-color print | |
 | `viewer.html` | one-file 3D viewer to share: turn, zoom, hide parts, download the 3MF or STLs (slightly simplified copies; the files above have full detail) | |
 | `report.json` | what was found and fixed, and places worth checking by hand | |
+| `stand.3mf`, `stand_arm.stl`, `stand_base.stl` | a display stand made to measure for this print, only if you ask for it: see [A stand to show it on](#a-stand-to-show-it-on) | any |
 
 All parts are life size, in millimeters, and lined up with each other, so a
 multi-color print lines up in the slicer. Bones you deleted in the app are left out
@@ -146,6 +147,43 @@ or print the bone and the cartilage separately from the STLs.
 
 Checked in Bambu Studio 2.9, OrcaSlicer 2.5, PrusaSlicer 2.7 and UltiMaker Cura 5.14
 (with all five parts in December 2026).
+
+### A stand to show it on
+
+Check **Also make a display stand for this print** (step 4) before you export, and type the
+words you want on the front of its base, or leave them empty. The stand is a T: an arm that
+goes up inside the rib cage from below, and a square base it plugs into. It is made to hold
+the print by its **top pair of ribs only**, one on each side. The post stands just in front of
+the spine, which can lean on it.
+
+- It fits this one model at the **Print size** you export it with, so set the size first. If
+  you resize the print in your slicer, resize the stand by the same percentage. Already
+  printed the model? Export it again the same way and at the same size, and print only the stand.
+- `stand.3mf` holds the arm lying on its back, the way it prints without supports, and the
+  base. The words stand out from the base and are a part of their own on filament 2, so they
+  can have another color. Many words on a small print make the base wider, so that they can
+  be read. The arm is about as long as the model is tall: on a small bed, lay it corner to
+  corner, or cut it in your slicer and glue it.
+- Push the arm into the base (it only goes in one way round), then lower the print over it
+  with its front to the words. If it catches on the way down, hold it a little farther back or
+  to one side. It sits right when both top ribs lie on the arm, beside its raised middle (look
+  from above), and the spine is close to the post. If it hangs crooked, a rib can be lying on
+  top of the middle: lift the print and move it over a little. Check that it sits firmly before
+  you let go: put on crooked, a small child's model can slip off on one side, because its arm
+  is small.
+- The words are only what you type. They start as the title, and nothing from the scan goes
+  into them. They are not in `report.json` or the log, but anyone who sees the stand can read them.
+- Not every model can have one. ribprint first lets the print down onto the finished stand on
+  the computer, without any friction. If it would slide, tip or rest on any rib but the two it
+  was made for, no stand is made, and the message after the export says why. That happens when
+  the scan or the heights you kept cut off the top ribs, for example, or when there is too
+  little clear space in front of the spine: an upper back can lean far forward there, a voice
+  box can hang down to the top ribs, or large blood vessels full of dye can still be in the
+  model. With the head in the model there is mostly none either: keep less at the top (step 3),
+  and print that model. With the top ribs cut off it can also hold the next ones that are
+  whole. The model's own files are saved as usual, exactly the same with or without a stand.
+- Loose crumbs in the model don't stay with the print, so the stand doesn't go round them.
+  Take them off the print before you lower it.
 
 ### No 3D printer?
 
@@ -396,7 +434,7 @@ above). There is nothing to install first. Then:
    depth × height in mm). Open **Check it fits my printer** and type your printer's
    build space: it says whether the model fits as it stands, and if it doesn't,
    **Shrink every part together to …%** sets the print size so it does, keeping the
-   parts lined up. Check **Shrink the print to fit by itself** and it is set each time the
+   parts lined up. A [display stand](#a-stand-to-show-it-on) can be made with the print, at the same size. Check **Shrink the print to fit by itself** and it is set each time the
    3D preview is updated, never above life size. Your printer's size and that choice are remembered.
 
 **Dark mode**: the app starts light or dark to match your computer. Press **Dark mode**
@@ -457,6 +495,8 @@ Useful options:
 - `--scale 0.5`: print at half size
 - `--fill-hollows`: save `all_parts.stl` with its sealed hollows filled in solid (its
   outside stays the same; the 3MF and the separate parts keep the hollows)
+- `--stand "..."`: also save a display stand for the print at this `--scale`, with these words
+  on its base (or `--stand` by itself, after the two folders, for none)
 - `--title "..."`: title shown in the viewer
 - `--anonymize-to FOLDER`: write a copy of the scan with patient details removed, then stop
 
@@ -474,6 +514,8 @@ used anywhere.
 | A 4 mm MIP chest CT with dye in the blood | The dye-filled heart is left out and the spine kept, but some belly organs come out as bone. The app warns about MIP series. |
 | A CT angiogram (dye in the blood, checking for a clot), with a side-view copy | The heart, the lung artery and the aorta (about 750 ml of dye-filled blood) are left out; ribs, cartilage and spine kept. |
 | 27 public research scans (1.5 mm) with rib cartilage already marked in them | Compared with those marks, the model finds 64% of the cartilage on average (59% before), with 30 ml of false cartilage (97 ml before). It varies a lot from scan to scan: 38% to 88% found (measured before the check for dark spots was added). Dye in the bowel or in small blood vessels can still show as bone. |
+| 38 public research scans (1.5 mm) with the ribs already marked in them, for the [display stand](#a-stand-to-show-it-on) only (made and tried on the computer, none of them printed) | 21 show the first ribs whole. At 50, 55 and 60% size 20 of those get a stand, and at life size 18, and going by the marks each stand touches the first pair and no other rib. In the other 17 the top of the scan cuts into the first ribs or leaves them out: at 55% one of them gets a stand, held by the next pair that is whole, and 16 get none. Whenever there is none, the app says why. |
+| 22 more public research scans that show the neck too, for the display stand (tried the same way) | Far fewer get one: 3 at 50% size, 4 at 55 and 60%, and 5 at life size, each held by the first pair and no other rib. In most of the others the upper back leans far forward, large blood vessels full of dye are in front of the spine, or there is no room between the top ribs for the middle of the arm. |
 
 The best scan to use is a plain chest or chest-and-belly CT in the soft-tissue
 ("standard" or "body") series, with slices of 1.25 mm or thinner. Slices of 2 mm work
@@ -649,6 +691,11 @@ themselves, and each part is given back the small volume the smoothing took.
   the soft tissue that holds ribs together from muscle, so the model doesn't show it. The
   lowest front ribs often end free in the model. A gap in the model is not a sign of an
   injury by itself.
+- The display stand is fitted and tried on the computer only, for a print that comes out in
+  its exact shape. Real prints sag and shrink a little, so try the fit with care. The whole
+  print hangs on the first ribs, and those can be thin on a small print. The ribs met first from
+  below, beside the spine, are taken for the top pair. For every stand made on the public scans
+  above they were the top pair that is whole, but check it on yours: look from above.
 - MRI is not supported yet.
 - Not a medical device. For understanding and education, not diagnosis.
 
@@ -658,6 +705,7 @@ themselves, and each part is given back the small volume the smoothing took.
 python tests/test_phantom.py
 python tests/test_ribtrace.py
 python tests/test_threemf.py
+python tests/test_stand.py
 python tests/test_app.py
 python tests/test_acceleration.py
 ```
@@ -676,6 +724,9 @@ cartilage, and a cartilage only 5 mm thick. `shoulders=True` adds shoulder blade
 and collar bones (joined to the breastbone, to each other and by a thin link to a
 rib) and contrast dye in a cartilage-bright bowel wall, all of which must be left out
 without losing any rib. No real patient data is in this repository.
+
+`test_stand.py` makes display stands for a made-up rib cage and measures which ribs they
+touch, that the model's own files don't change, and what happens when no stand can hold it.
 
 `test_acceleration.py` checks the NVIDIA graphics card option on any computer, with
 a stand-in for the card: batches, short launches that follow the card's speed, low

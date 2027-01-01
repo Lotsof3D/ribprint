@@ -178,6 +178,14 @@
       <p class="hint">Off unless you check it. Sealed hollows are closed pockets inside the model, mostly marrow space, that can't be seen
         from outside; a resin printer can trap liquid resin in them. Checked, the one-color file (all_parts.stl) is saved with them
         filled in solid. Its outside stays exactly the same. The 3MF and the separate parts keep the hollows, and report.json says what was filled.</p>
+      <label class="ck"><input type="checkbox" id="makeStand" aria-describedby="standHint"> Also make a display stand for this print</label>
+      <p class="hint" id="standHint">A T-shaped stand made to measure for this model at the print size set above. It goes up inside the rib cage and
+        is made to hold it by the top pair of ribs only, one on each side. It is saved as stand.3mf and STLs: an arm, and the base it plugs into. If no
+        stand can hold this model, the export says why. The model's own files stay exactly the same.</p>
+      <div id="standWordsRow" hidden>
+        <label class="sl">Words on the front of the stand's base
+          <input id="standWords" maxlength="60" placeholder="none"></label>
+      </div>
       <p class="hint warnline" id="exportHint" hidden></p>
       <button id="btnExport" class="primary wide" disabled>Export print files…</button>
       <div id="exportDone" hidden role="status">

@@ -3,7 +3,7 @@ import argparse
 
 import json
 
-from . import pipeline, scan_io, segment, tlog
+from . import pipeline, scan_io, segment, stand, tlog
 
 
 def main():
@@ -39,6 +39,9 @@ def main():
     p.add_argument("--fill-hollows", action="store_true",
                    help="save the one-color file (all_parts.stl) with its sealed hollows filled in solid; "
                         "its outside stays the same, and the 3MF and the separate parts keep the hollows")
+    p.add_argument("--stand", nargs="?", const="", metavar="WORDS",
+                   help="also save a display stand made to measure for the print at this --scale (stand.3mf), with these "
+                        "words on the front of its base")
     p.add_argument("--title", default="3D model from CT scan", help="title shown in viewer.html")
     p.add_argument("--no-viewer", action="store_true", help="don't make viewer.html")
     a = p.parse_args()
@@ -48,8 +51,9 @@ def main():
     if a.anonymize_to:
         tlog.private(a.anonymize_to, "folder")
     tlog.setup(track_run=False)
-    tlog.logger.info("Command line: " + json.dumps({k: v for k, v in vars(a).items()
-                                                    if k not in ("scan", "out", "anonymize_to", "title")}))
+    tlog.logger.info("Command line: " + json.dumps({**{k: v for k, v in vars(a).items()
+                                                       if k not in ("scan", "out", "anonymize_to", "title")},
+                                                    "stand": a.stand is not None}))      # never the words on it
 
     if a.list:
         for s in scan_io.list_series(a.scan):
@@ -77,6 +81,11 @@ def main():
         pipeline.check_output_folder(a.out)
     except FileExistsError as e:
         p.error(str(e))
+    if a.stand is not None:
+        try:
+            stand.check_words(a.stand)
+        except stand.NoStand as e:
+            p.error("no display stand can be made: " + e.for_screen())
     s = segment.Settings(bone_hu=a.bone_hu, cart_lo_hu=a.cart_lo, cart_hi_hu=a.cart_hi,
                          find_discs=not a.no_discs, find_calcium=not a.no_calcium, find_metal=not a.no_metal,
                          calc_hu=a.calcium_hu, calc_peak_hu=a.calcium_hu + 100,
@@ -89,7 +98,7 @@ def main():
         pipeline.convert(a.scan, a.out, region=a.region, z_range_mm=a.z_range, settings=s,
                          seeds_vox=a.seed, scale=a.scale, smooth_iters=a.smooth,
                          make_viewer=not a.no_viewer, viewer_title=a.title, log=log,
-                         fill_hollows=a.fill_hollows)
+                         fill_hollows=a.fill_hollows, stand=a.stand)
 
 
 if __name__ == "__main__":
