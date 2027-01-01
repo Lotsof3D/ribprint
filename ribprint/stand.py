@@ -483,7 +483,7 @@ def _arm(f, x, y, z):
 def _base(f, x, y, z):
     """The base: a square plate with a pocket for the post. z from the table."""
     s, t = f.side_mm / 2, f.thick
-    dx, dy, r = np.abs(x) - s + 0.1 * f.side_mm, np.abs(y - f.balance) - s + 0.1 * f.side_mm, 0.1 * f.side_mm
+    dx, dy, r = np.abs(x) - s + 0.1 * f.side_mm, np.abs(y - f.base_y) - s + 0.1 * f.side_mm, 0.1 * f.side_mm
     plate = np.minimum(np.maximum(dx, dy), 0) + np.hypot(np.maximum(dx, 0), np.maximum(dy, 0)) - r
     plate = _bevel(_round(plate, z - t, 0.12 * t), -z, 0.05 * t)
     pocket = np.maximum(_post(f, x, y, SLACK_MM), t - f.pocket - z)
@@ -526,8 +526,8 @@ def _base_lines(f):
     s, r = f.side_mm / 2, 0.1 * f.side_mm + 0.7
     fine, w = 0.45, f.size
     x = _lines(-s - 0.33, s + 0.41, [(-s - 0.5, -s + r), (-0.5 * w - 0.7, -0.33 * w), (0.33 * w, 0.5 * w + 0.7), (s - r, s + 0.5)], fine)
-    y = _lines(f.balance - s - 0.37, f.balance + s + 0.43, sorted([(f.balance - s - 0.5, f.balance - s + r), (-f.depth - 0.7, -f.depth + 0.2 * w),
-               (-0.07 * w, 0.7), (f.balance + s - r, f.balance + s + 0.5)]), fine)
+    y = _lines(f.base_y - s - 0.37, f.base_y + s + 0.43, sorted([(f.base_y - s - 0.5, f.base_y - s + r), (-f.depth - 0.7, -f.depth + 0.2 * w),
+               (-0.07 * w, 0.7), (f.base_y + s - r, f.base_y + s + 0.5)]), fine)
     z = _lines(-0.39, f.thick + 0.47, [(-0.5, 0.07 * f.thick), (f.thick - f.pocket - 0.5, f.thick - f.pocket + 0.5), (0.86 * f.thick, f.thick + 0.5)], fine)
     return x, y, z
 
@@ -627,7 +627,7 @@ def _lettering(words, wide, high):
 def _words(f, words):
     """The words, standing out from the front edge of the base. They reach a little into it."""
     away, across, up = _lettering(words, 0.8 * f.side_mm - 2.0, 0.66 * f.thick)
-    front, out, into = f.balance - f.side_mm / 2, 0.8, 0.5
+    front, out, into = f.base_y - f.side_mm / 2, 0.8, 0.5
     away, up = away[::-1], up[::-1] + 0.5 * f.thick                 # rows from the bottom up
     y = np.array([-out - 0.31, -out + 0.29, into - 0.31, into + 0.29])
     return _solid(lambda *p: np.maximum(away.T[:, None, :], np.maximum(-out - p[1], p[1] - into)),
@@ -913,8 +913,11 @@ def _fit(held, size, cut, thick, side, top=None):
     # up to here heights were counted from the balance point. From here on, from the table.
     f.thick, f.pocket = thick, thick - max(3.0, 0.17 * thick)
     f.height = f.thick + max(8.0, 0.08 * (highest - lowest)) - lowest         # of the balance point
-    f.balance = -pose.y                                                       # how far it is behind the post's back face
     f.side_mm = max(0.78 * f.height, 4.0 * size, side)
+    # The middle of the base. The balance point is about at the front of the spine. Right under it, the base had the chest hanging
+    # out over the words, which looked as if they were on the back. So it goes forward from there, until the post is a little
+    # behind its middle, but never so far that less than a quarter of it is left behind the balance point.
+    f.base_y = max(-pose.y - 0.25 * f.side_mm, -0.5 * f.depth - 0.12 * f.side_mm)
     f.shelf = [(a + f.height, b, c) for a, b, c in f.shelf]
     f.middle = (f.middle[0] + f.height, *f.middle[1:])
     f.under += f.height

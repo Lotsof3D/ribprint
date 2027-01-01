@@ -206,9 +206,10 @@ the spine, which can lean on it.
   can have another color. Many words on a small print make the base wider, so that they can
   be read. The arm is about as long as the model is tall: on a small bed, lay it corner to
   corner, or cut it in your slicer and glue it.
-- Push the arm into the base (it only goes in one way round), then lower the print over it
-  with its front to the words. If it catches on the way down, hold it a little farther back or
-  to one side. It sits right when both top ribs lie on the arm, beside its raised middle (look
+- Push the arm into the base with its rounded edges toward the words (it only goes in that way
+  round). The words are on the side where more of the base sticks out. Then lower the print over
+  it, with the chest toward the words too. If it catches on the way down, hold it a little
+  farther back or to one side. It sits right when both top ribs lie on the arm, beside its raised middle (look
   from above), and the spine is close to the post. If it hangs crooked, a rib can be lying on
   top of the middle: lift the print and move it over a little. Check that it sits firmly before
   you let go: put on crooked, a small child's model can slip off on one side, because its arm
