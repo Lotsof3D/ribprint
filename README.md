@@ -80,16 +80,18 @@ Run it on a scan (a DICOM folder, or one `.nrrd`, `.nii.gz` or `.mha` file) and 
 
 | File | What's in it | Suggested print color |
 |---|---|---|
-| `print_model.3mf` | **everything in one file, as separate parts** (bone, spine, cartilage and discs, calcium, and metal if any), lined up in place and already named and colored, so your slicer can give each part its own filament. The easiest file for a color print. | one filament per part |
+| `print_model.3mf` | **everything in one file, as separate parts** (bone, spine, cartilage, discs, spinal canal, calcium, and metal if any), lined up in place and already named and colored, so your slicer can give each part its own filament. The easiest file for a color print. | one filament per part |
 | `bone.stl` | ribs, breastbone and any other bone | ivory PLA |
 | `spine.stl` | the spine: the vertebrae with their arches and processes | ivory PLA |
-| `cartilage.stl` | costal cartilage **and** spinal discs (same material) | translucent yellow PLA |
+| `cartilage.stl` | costal cartilage (the cartilage at the front ends of the ribs) | translucent yellow PLA |
+| `discs.stl` | spinal discs | translucent yellow PLA |
+| `spinal_canal.stl` | the space the spinal cord and nerves run through, filled in as one solid part. It isn't the shape of the cord (see [The spinal canal is filled in](#the-spinal-canal-is-filled-in)) | translucent yellow PLA, or ivory like the bone |
 | `calcium.stl` | possible calcium buildup: spots inside cartilage or discs as bright as calcium | red PLA |
 | `metal.stl` | metal implants, only when the scan has any: screws, plates, rods, wires, clips | gray or silver PLA |
 | `all_parts.stl` | everything merged into one closed surface, for a one-color print | |
 | `viewer.html` | one-file 3D viewer to share: turn, zoom, hide parts, download the 3MF or STLs (slightly simplified copies; the files above have full detail) | |
 | `report.json` | what was found and fixed, and places worth checking by hand | |
-| `stand.3mf`, `stand_arm.stl`, `stand_base.stl` | a display stand made to measure for this print, only if you ask for it: see [A stand to show it on](#a-stand-to-show-it-on) | any |
+| `stand.3mf`, `stand_arm.stl`, `stand_base.stl` | a display stand made to measure for this print, if you ask for it and one can be made: see [A stand to show it on](#a-stand-to-show-it-on) | any |
 
 All parts are life size, in millimeters, and lined up with each other, so a
 multi-color print lines up in the slicer. Bones you deleted in the app are left out
@@ -113,21 +115,50 @@ viewer.html say what was filled.
 
 ### Printing in color with the 3MF
 
-Open `print_model.3mf` in your slicer. It comes in as **one model made of four parts**:
-**Bone**, **Spine**, **Cartilage and discs** and **Calcium buildup**, already in the right
-place, plus a fifth, **Metal**, when the scan has metal implants in it. The spine is its
-own part so you can hide it, print it alone or give it another color; it meets the ribs
-flush, so together they print just as one bone part would.
-The file suggests a filament for each part: 1 = bone and spine (ivory), 2 = cartilage and discs
-(translucent yellow), 3 = calcium (red), 4 = metal (gray). OrcaSlicer, PrusaSlicer and Cura use these.
-Bambu Studio starts every part on filament 1, so there you pick them yourself (below).
+Open `print_model.3mf` in your slicer. It comes in as **one model made of separate parts**,
+already in the right place: **Bone**, **Spine**, **Cartilage**, **Spinal discs**,
+**Spinal canal (filled in)**, **Calcium buildup**, and **Metal** when the scan has metal
+implants in it. Only what was found is there. Each part can be hidden, printed alone or
+given its own color. They meet flush, so together they print just as one part would.
+The file suggests four filaments, so a printer that holds four can print it as it is: 1 = bone
+and spine (ivory), 2 = cartilage, discs and spinal canal (translucent yellow), 3 = calcium (red),
+4 = metal (gray). OrcaSlicer, PrusaSlicer and Cura use these.
+Bambu Studio starts every part on filament 1, so there you pick them yourself.
+
+**With more filaments, everything can be different.** No two kinds of tissue share a part, so
+give each one its own filament in the slicer (see
+[Setting the colors in your slicer](#setting-the-colors-in-your-slicer)).
+
+#### Recommended colors
+
+These are only recommendations: any colors work. My own prints use Bambu Lab's ivory PLA for the
+bone, translucent yellow PLA for the cartilage and discs, and red for the calcium.
+
+| Part | With 4 filaments (as the file suggests) | With one for every part | Why |
+|---|---|---|---|
+| Bone (ribs and breastbone) | 1: ivory | ivory, matte | looks like real bone, and matte hides the layer lines |
+| Spine | 1: ivory | light tan, matte | still looks like bone, but you can tell it from the ribs |
+| Cartilage | 2: translucent yellow | translucent yellow | looks soft, and stands out from the bone |
+| Spinal discs | 2: translucent yellow | translucent orange | soft like the cartilage, but easy to tell apart |
+| Spinal canal (filled in) | 2: translucent yellow | mint green, not translucent | only shows through small openings, so it needs a bright, solid color |
+| Calcium buildup | 3: red | red or dark blue, not translucent | small spots have to stand out. Dark blue stands out more from yellow and ivory, is easier to see if you are color-blind, and doesn't look like blood |
+| Metal | 4: gray | silver or gray | looks like metal |
+
+- **Use the same kind of plastic for all of them**, such as all PLA. PLA and PETG don't stick to
+  each other, so a print that mixes them can come apart.
+- **No metal or no calcium in your scan?** Then filament 4 or 3 is free for the spinal canal or
+  the discs.
+- **To change colors less often**, give the spinal canal the bone's filament. It is mostly hidden
+  inside the spine, and on layers with no cartilage or disc there is then no color to change.
+
+#### Setting the colors in your slicer
 
 - **Bambu Studio**: open the file (double-click it, drag it in, or File > Import). The
   named parts arrive on filament 1, because Bambu Studio ignores filament choices
   saved by other programs. Click **Objects** (next to *Global*, above the settings), open
-  the model with its small arrow, then click the filament number next to **Bone**,
-  **Spine**, **Cartilage and discs**, **Calcium buildup** and, if it's there, **Metal**,
-  and pick your ivory (bone and spine), yellow, red and gray.
+  the model with its small arrow, then click the filament number next to each part and
+  pick its color: ivory for **Bone** and **Spine**, yellow for **Cartilage**, **Spinal discs**
+  and **Spinal canal (filled in)**, red for **Calcium buildup** and gray for **Metal**.
 - **OrcaSlicer**: open the file (File > Import, or drag it in). Orca adds filaments 1, 2,
   3 (and 4 when there is metal) for you and the parts already use them: set filament 1 to
   ivory, 2 to translucent yellow, 3 to red and 4 to gray. To change a part, click
@@ -146,7 +177,8 @@ A printer with a single nozzle and no color changer can still print it in one co
 or print the bone and the cartilage separately from the STLs.
 
 Checked in Bambu Studio 2.9, OrcaSlicer 2.5, PrusaSlicer 2.7 and UltiMaker Cura 5.14
-(with all five parts in December 2026).
+in December 2026, when the discs were still one part with the cartilage and the spinal canal
+was left empty. The two new parts are written the same way, but haven't been opened in these yet.
 
 ### A stand to show it on
 
@@ -173,15 +205,20 @@ the spine, which can lean on it.
   is small.
 - The words are only what you type. They start as the title, and nothing from the scan goes
   into them. They are not in `report.json` or the log, but anyone who sees the stand can read them.
-- Not every model can have one. ribprint first lets the print down onto the finished stand on
+- Many models can't have one: most of the public scans it was [tried on](#what-it-has-been-tested-on)
+  got none. ribprint first lets the print down onto the finished stand on
   the computer, without any friction. If it would slide, tip or rest on any rib but the two it
   was made for, no stand is made, and the message after the export says why. That happens when
   the scan or the heights you kept cut off the top ribs, for example, or when there is too
-  little clear space in front of the spine: an upper back can lean far forward there, a voice
-  box can hang down to the top ribs, or large blood vessels full of dye can still be in the
-  model. With the head in the model there is mostly none either: keep less at the top (step 3),
-  and print that model. With the top ribs cut off it can also hold the next ones that are
-  whole. The model's own files are saved as usual, exactly the same with or without a stand.
+  little clear space in front of the spine: an upper back can lean far forward there, or a voice
+  box can hang down to the top ribs. With the head in the model there is mostly none either:
+  keep less at the top (step 3), and print that model. With the top ribs cut off it can also
+  hold the next ones that are whole. The model's own files are saved as usual, exactly the same
+  with or without a stand.
+- What is in the way is often not skeleton at all, but something the search left in the model:
+  large blood vessels full of dye, or the thyroid gland in front of the windpipe, which is bright
+  by itself. Look for it in front of the spine, take it out with *Erase* or *Delete piece* (step 2),
+  and export again. Take out only what the slices show to be neither bone nor cartilage.
 - Loose crumbs in the model don't stay with the print, so the stand doesn't go round them.
   Take them off the print before you lower it.
 
@@ -207,7 +244,8 @@ guess (see [See what the fixes did](#see-what-the-fixes-did)). The rest of this 
 about both models.
 
 - **Holes from scan noise** in vertebrae and ribs: the soft inside of bones is
-  filled, pinholes are sealed, and real openings (like the spinal canal) are kept.
+  filled, pinholes are sealed, and real openings are kept (the spinal canal is filled in as a
+  part of its own, not as bone: see [The spinal canal is filled in](#the-spinal-canal-is-filled-in)).
 - **Thin bone walls**: the breastbone and the front ends of the ribs often have a
   wall only a pixel thick around dark, fatty marrow. Faint wall that joins clear
   bone is kept, and the marrow inside is filled, so they print solid instead of
@@ -219,7 +257,8 @@ about both models.
   touch and are smoothed as one surface, so a rib runs straight into its cartilage
   with no rounded ends or groove, and the parts fit together exactly in a
   multi-color print, with no gap or overlap. The smoothing removes the voxel
-  steps without shrinking anything.
+  steps without shrinking anything. The spinal canal is fitted in last, flush with the bone
+  and discs around it, and doesn't move them.
 - **Contrast dye in the blood**: on scans where dye was injected (for example a CT
   angiogram for a blood clot), the heart and big blood vessels are as bright as bone.
   ribprint tells them apart by their insides and leaves them out, so the model isn't
@@ -232,6 +271,31 @@ about both models.
   numbers are removed everywhere in each file, and files that can't be cleaned safely
   (the CD's DICOMDIR index, screenshots and dose reports that can show the name in the
   picture itself) are left out. It tells you how many it left out.
+
+### The spinal canal is filled in
+
+Left empty, the spinal canal is a shaft up the middle of the spine. A slicer builds a thin,
+winding support inside it, all the way up, where you can't reach to take it out. So ribprint
+fills the canal in, as a part of its own, in both models and in every file. The openings at the
+sides, where the nerves leave the spine, stay open.
+
+**It is the space, not the cord.** A CT can't tell the cord from the fluid and fat around it,
+so this isn't the shape of the cord. It can't show a bulging disc, or a pressed cord or nerve.
+The nerves outside the canal aren't in the model.
+
+After a search, **Last search** in step 1 says from where to where the canal was filled in, and
+names any stretch that was left open because ribprint couldn't follow its walls there. Where a scan
+ends in the middle of a strongly hunched back, the lowest few centimeters can be filled only in part.
+To leave it out, uncheck **Spinal canal, filled in** in step 1 before you press **Find bone and
+cartilage**, or take it out afterwards with *Delete piece* (Ctrl+Z brings it back). Every other
+part is the same with it and without it, with one exception. Now and then an automatic fix fills
+a stretch of the canal with bone by mistake, mostly in scans of the neck. Where ribprint finds the
+canal, it undoes that, and **Last search** says how much it was, and where. If a vertebra is broken
+there, compare with the slices: bone pushed into the canal can look the same to ribprint. With the box
+unchecked ribprint doesn't look for the canal, so bone put there by mistake stays in the model with the
+automatic fixes.
+To see it in the 3D view, press **Spine** above the model: that hides the bone of the spine and
+changes only what you see.
 
 ### See what the fixes did
 
@@ -371,11 +435,12 @@ above). There is nothing to install first. Then:
 2. **Find bone and cartilage** again only if you want other settings: the sliders
    set how bright bone, cartilage and calcium must be. The shoulder blades, collar
    bones and arm bones are left out, so the model is the rib cage, spine and
-   breastbone; check **Shoulder blades, collar bones and arms** to keep them. A yellow
+   breastbone; check **Shoulder blades, collar bones and arms** to keep them. Uncheck **Spinal
+   canal, filled in** to leave that part out. A yellow
    box warns about scans the rules don't suit (a grainy, sharpened "lung" series, or
    a MIP series).
 3. **Touch up** on the front, side and top-down slices: *Paint* or *Erase* bone,
-   cartilage, disc or calcium, or *Delete piece* to remove one bone. Ctrl+Z undoes.
+   cartilage, disc, calcium, metal or spinal canal, or *Delete piece* to remove one bone. Ctrl+Z undoes.
    Hand edits survive re-running step 2. Press **Enlarge** above a slice view (or
    double-click its title bar) to make it as big as all four views together for finer
    painting. While enlarged, scroll to change slice, use **Front**, **Side** and
@@ -410,7 +475,7 @@ above). There is nothing to install first. Then:
    otherwise one joined lump on CT, since each rib touches its vertebra). Two
    vertebrae with no disc seen between them (fused, or a disc too thin for the scan
    to show) go as one piece. Cartilage,
-   discs and calcium go one joined piece at a time. Anything you painted in is its
+   discs, calcium and the spinal canal go one joined piece at a time. Anything you painted in is its
    own piece, so deleting it never takes the found cartilage or bone it touches.
    Ctrl+Z brings it back. Delete modes switch off when you change page, so a click
    meant to look around never deletes anything.
@@ -422,7 +487,7 @@ above). There is nothing to install first. Then:
    starts as just the chest; drag the sliders to take in more.
 5. **Update 3D preview** to see your touch-ups in 3D (after a speck
    clean-up it updates by itself), then **Export print files**
-   (`print_model.3mf` with the four colored parts, the STLs and viewer.html). Each
+   (`print_model.3mf` with every part named and colored, the STLs and viewer.html). Each
    export goes into a new folder of its own inside the folder you pick, named after the
    title and the date and time (for example `3D model from CT scan 2026-12-13 19-30`),
    so several exports never mix or overwrite each other. Or save a copy of the scan without patient details to send to someone.
@@ -492,6 +557,7 @@ Useful options:
 - `--no-cartilage-noise-compensation` turns off the extra smoothing on grainy scans.
 - `--calcium-hu 200`: calcium sensitivity. Lower finds fainter calcium but may mark plain cartilage
 - `--no-discs`, `--no-calcium`, `--no-metal`, `--no-viewer`
+- `--no-canal`: don't look for the spinal canal, and don't fill it in
 - `--scale 0.5`: print at half size
 - `--fill-hollows`: save `all_parts.stl` with its sealed hollows filled in solid (its
   outside stays the same; the 3MF and the separate parts keep the hollows)
@@ -513,9 +579,10 @@ used anywhere.
 | A 1 mm chest CT with a sharpened "lung" filter and no dye | Grainy: false cartilage in the side and belly wall muscle. The app warns; clean up with *Remove loose cartilage specks*, *Click to delete* or *Erase*. |
 | A 4 mm MIP chest CT with dye in the blood | The dye-filled heart is left out and the spine kept, but some belly organs come out as bone. The app warns about MIP series. |
 | A CT angiogram (dye in the blood, checking for a clot), with a side-view copy | The heart, the lung artery and the aorta (about 750 ml of dye-filled blood) are left out; ribs, cartilage and spine kept. |
+| 24 public research scans (1.5 mm) with the spinal cord already marked in them, drawn at random. The rules were worked out on other scans | The spinal canal is found in 23 of them. On average 97.3% of the marked cord lies in the filled canal (87% in the worst scan), and no wrong space was filled. Every stretch left open was named; most of them are low in the sacrum. In the scan where no canal is found, dye in the canal is as bright as bone and shows as bone. |
 | 27 public research scans (1.5 mm) with rib cartilage already marked in them | Compared with those marks, the model finds 64% of the cartilage on average (59% before), with 30 ml of false cartilage (97 ml before). It varies a lot from scan to scan: 38% to 88% found (measured before the check for dark spots was added). Dye in the bowel or in small blood vessels can still show as bone. |
-| 38 public research scans (1.5 mm) with the ribs already marked in them, for the [display stand](#a-stand-to-show-it-on) only (made and tried on the computer, none of them printed) | 21 show the first ribs whole. At 50, 55 and 60% size 20 of those get a stand, and at life size 18, and going by the marks each stand touches the first pair and no other rib. In the other 17 the top of the scan cuts into the first ribs or leaves them out: at 55% one of them gets a stand, held by the next pair that is whole, and 16 get none. Whenever there is none, the app says why. |
-| 22 more public research scans that show the neck too, for the display stand (tried the same way) | Far fewer get one: 3 at 50% size, 4 at 55 and 60%, and 5 at life size, each held by the first pair and no other rib. In most of the others the upper back leans far forward, large blood vessels full of dye are in front of the spine, or there is no room between the top ribs for the middle of the arm. |
+| 38 public research scans (1.5 mm) with the ribs already marked in them, for the [display stand](#a-stand-to-show-it-on) only (made and tried on the computer, none of them printed) | 21 show the first ribs whole, or nearly. Only 4 of those get a stand, the same ones at 50, 55 and 60% size and at life size, and going by the marks each stand touches the first pair and no other rib. In most of the others, large blood vessels full of dye or the thyroid gland are still in the model in front of the spine. With everything but the skeleton taken out of the same models, 19 of the 21 get one at 50 and 55%, 18 at 60% and 17 at life size. In the other 17 the top of the scan cuts into the first ribs or leaves them out: one of those gets a stand, held by the next pair that is whole. Whenever there is none, the app says why. |
+| 22 more public research scans that show the neck too, for the display stand (tried the same way) | Only 4 get one, and not at every size (4 at 50%, 3 at 55%, 2 at 60%, 4 at life size), each held by the first pair and no other rib. In most of the others the upper back leans far forward, large blood vessels full of dye are in front of the spine, or there is no room between the top ribs for the middle of the arm. |
 
 The best scan to use is a plain chest or chest-and-belly CT in the soft-tissue
 ("standard" or "body") series, with slices of 1.25 mm or thinner. Slices of 2 mm work
@@ -568,6 +635,23 @@ a stretch of spine much longer than the vertebrae nearby with no disc seen, and 
 disc lines unusually close together. A model can't show whether a disc is healthy,
 worn or injured, or whether vertebrae are fused: compare with the slices and ask a
 doctor. Thin dark lines are only looked for on slices 2 mm thick or thinner.
+
+**Spinal canal** (`ribprint/canal.py`): ribprint follows the empty space between the
+vertebral bodies in front and the arches behind, slice by slice, along a spine that may be
+bent or lie at an angle, and measures from the middle of it to the bone all around. Where
+a wall is missing, at the openings for the nerves or between two arches, it carries the
+wall on from the levels above and below, so the filling doesn't run out through the
+opening. Seen from above, a hollow vertebra, a nerve hole in the sacrum, the skull and a
+leg bone look like a canal too. So a stretch only counts as canal where there is a
+vertebra around it: a broad body in front and an arch behind. Where the walls don't settle
+it, that stretch is left open and named. The filling only takes empty space, never the
+place of bone, cartilage, disc, calcium or metal. The one exception is bone that isn't seen on
+the scan, but was put in the canal by one of ribprint's own automatic fixes. So ribprint looks
+twice: first at the bone the scan shows, and then at all of it but what fills up the canal found
+in the first look. That was a mistake of the fix, and it is taken out again. Bone that only makes
+the canal narrower stays: it can be a broken vertebra that bulges into it. Where such a vertebra
+touches a filling like that, or closes the canal almost completely, the two can't be told apart.
+
 On whole-body scans it finds the lungs and only looks for cartilage from a little
 below them to just above them, so arm and thigh bone marrow isn't mistaken for it.
 All the front cartilage is usually one joined piece (often 100 to 200 ml), so only
@@ -654,6 +738,10 @@ themselves, and each part is given back the small volume the smoothing took.
 - A disc squashed thinner than about 2 mm can be missed even on a thin-slice scan:
   the two vertebrae then stay joined in the model, and the report names that stretch
   of spine so you can check the slices there.
+- The spinal canal part is the filled-in space, not the spinal cord. A CT can't tell the cord from
+  the fluid and fat around it, so this isn't the shape of the cord. It can't show a bulging disc,
+  or a pressed cord or nerve. Where ribprint can't follow the canal's walls, it leaves the canal open and
+  says so: supports can then still go up that stretch.
 - A passage through bone less than 10 mm wide that runs through every slice kept looks
   just like the inside of a bone cut off at both ends, so it can be colored in, in the
   model as found too. Keep more of the height, so that its openings show.
@@ -703,6 +791,7 @@ themselves, and each part is given back the small volume the smoothing took.
 
 ```
 python tests/test_phantom.py
+python tests/test_canal.py
 python tests/test_ribtrace.py
 python tests/test_threemf.py
 python tests/test_stand.py

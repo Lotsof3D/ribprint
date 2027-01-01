@@ -1,7 +1,8 @@
 """Everything the desktop app does to one open scan: load, find tissues, show
 slices, hand edits (paint, erase, delete a blob, undo), 3D preview and export.
 
-Labels: 0 nothing, 1 bone, 2 cartilage, 3 spinal disc, 4 calcium, 5 metal.
+Labels: 0 nothing, 1 bone, 2 cartilage, 3 spinal disc, 4 calcium, 5 metal, 7 spinal canal, filled in
+(6 is only for show, see FAINT_SHOWN).
 Hand edits live in their own layer (255 = no edit), so re-running the automatic
 step with new settings keeps everything painted by hand.
 
@@ -37,10 +38,11 @@ from .. import accelerate
 from .. import pieces as pieceslib, scan_io, segment as seg, stand as standlib, stopping, threemf, tlog, viewer
 from ..stopping import Stopped, ndi
 
-NAMES = {0: "nothing", 1: "bone", 2: "cartilage", 3: "disc", 4: "calcium", 5: "metal"}
+CANAL = 7        # the space inside the spine's bone, filled in so no supports go up it: never where there is tissue
+NAMES = {0: "nothing", 1: "bone", 2: "cartilage", 3: "disc", 4: "calcium", 5: "metal", CANAL: "spinal canal"}
 VIEW_NAMES = {"z": "top-down", "y": "front", "x": "side"}
 NO_EDIT = 255
-THREEMF_NAME = "print_model.3mf"   # one file, bone / cartilage / calcium / metal as separate colored parts
+THREEMF_NAME = "print_model.3mf"   # one file, each kind of tissue (viewer.PART_STYLE) as a separate colored part
 # the two models one search gives (see set_model)
 MODELS = {"fixed": "with the automatic fixes", "found": "as found, before the automatic fixes"}
 # the kinds of automatic step, as named in seg.FIX_NAMES. Those in SLIDERS are guesses and can each be
@@ -73,7 +75,7 @@ UNDO_LIMIT = 40
 HISTORY_LIMIT = 2000
 # asking "delete all of it?" first for pieces bigger than this (ml)
 BIG_PIECE_ML = {"spine": 0.0, "vertebra": 60.0, "bone": 60.0, "cartilage": 40.0, "disc": 40.0, "calcium": 40.0,
-                "metal": 40.0}
+                "metal": 40.0, "spinal canal": 10.0}
 # How long a step usually takes, in seconds per million voxels (fast computer, slow
 # computer). Timed on real scans: the bone search runs at about 2.5 s per million
 # voxels on a 4-core computer (a 512 x 512 scan of 455 slices took about 4.5 minutes)
@@ -477,7 +479,8 @@ class Session:
             # search goes on. Weak references, so a mask the search has finished with
             # is freed at once instead of being kept for the view.
             found = {k: weakref.ref(masks[n]) for k, n in
-                     ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium"), (5, "metal")) if n in masks}
+                     ((1, "bone"), (2, "cartilage"), (3, "discs"), (4, "calcium"), (5, "metal"), (CANAL, "canal"))
+                     if n in masks}
             with self.lock:
                 job = self._own()
                 self.live = found
@@ -521,6 +524,8 @@ class Session:
         for k, name in enumerate(("bone", "cartilage", "discs", "calcium", "metal"), 1):
             stopping.check()
             lab[m[name]] = k
+        if m.get("canal") is not None:      # in both models, and only where nothing was found
+            lab[m["canal"] & (lab == 0)] = CANAL
         fixes = m["fixes"]
         pieces = seg.fix_pieces(fixes, scan.spacing)     # for the fix sliders
         stopping.check()
@@ -545,6 +550,9 @@ class Session:
             # where one vertebra meets the next, and places on the spine worth a look
             "spine_joints": m.get("spine_joints", []),
             "spine_notes": [n["text"] for n in m.get("spine_notes", [])],
+            # the space the spinal cord runs through, filled in, and stretches of it left open
+            "canal": {**(m.get("canal_info") or {"found": False, "looked": False}),
+                      "words": viewer.canal_words(m.get("canal_info"))},
             # how much each automatic fix added (ml), whichever model is chosen
             "fixes_ml": seg.fixes_ml(fixes, scan.spacing), "as_found": m.get("as_found", {}),
             "bone_bridge_over_cartilage_voxels": int(np.count_nonzero(
@@ -975,8 +983,8 @@ class Session:
             raise Busy("The step you stopped is still finishing up. Try again in a moment.")
 
     def ensure_pieces(self):
-        """The model split into separate bones (spine, each rib, breastbone...) and
-        the connected pieces of cartilage, discs and calcium. Tissue painted in by
+        """The model split into separate bones (spine, each rib, breastbone...) and the
+        connected pieces of cartilage, discs, calcium and the spinal canal. Tissue painted in by
         hand makes pieces of its own, so deleting a painted bit never takes the
         found tissue it touches, and a stroke across a gap never ties two found
         pieces together for a delete. Worked out once and kept until the tissue
@@ -1031,7 +1039,7 @@ class Session:
         to a deleted piece (its filled inside, a sealed end, a join from it) is hidden, not
         gone: delete it with the piece, or switching models or turning the fix back up
         brings it back as loose bits. Those are the hidden fix voxels, not edited by hand,
-        touching the piece."""
+        touching the piece. (Not for the spinal canal: the fixes round it are the vertebrae's.)"""
         if self.fixes is None or idx.size == 0 or (self.model != "found" and not self.fix_keep):
             return idx
         shape = self.scan.hu.shape
@@ -1081,7 +1089,8 @@ class Session:
             idx = idx[self._effective(idx) != 0]
             if idx.size == 0:
                 return {"deleted": 0, "message": "That piece is already deleted"}
-            idx = self._with_hidden_fixes(idx)
+            if name != NAMES[CANAL]:
+                idx = self._with_hidden_fixes(idx)
             flat = self.edits.reshape(-1)
             before = self._effective(idx)
             self.undo_stack.append((idx, flat[idx].copy(), {"piece": pid}))
@@ -1094,7 +1103,8 @@ class Session:
                 {"version": self.model_version, "pieces": hides + [pid]}
             del self.undo_stack[:-UNDO_LIMIT]
             flat[idx] = 0
-            self.note({"spine": "deleted the spine", "vertebra": "deleted a vertebra"}.get(name, f"deleted a piece of {name}"),
+            self.note({"spine": "deleted the spine", "vertebra": "deleted a vertebra",
+                       "spinal canal": "deleted a piece of the spinal canal"}.get(name, f"deleted a piece of {name}"),
                       by=via, voxels=int(idx.size), change=self._change(idx, before))
         return {"deleted": int(idx.size), "ml": round(ml, 2), "label": name, "piece": pid,
                 "gen": self.pieces_gen}
@@ -1176,7 +1186,7 @@ class Session:
             self.progress(0.9, "Simplifying the model for the screen")
             face_ids = self._face_pieces(raw, placed, pc, kept)
             parts, _ = viewer.parts_payload(placed, {"bone": 110_000, "spine": 60_000, "cartilage": 60_000,
-                                                     "calcium": None, "metal": None},
+                                                     "discs": 30_000, "spinal_canal": 30_000, "calcium": None, "metal": None},
                                             face_ids=face_ids)
             info = {"gen": gen, "names": pc.names if pc else [],
                     "ml": [round(float(v), 2) for v in pc.ml] if pc else [], "model": self.model,
@@ -1270,14 +1280,15 @@ class Session:
         f = 2 if cut.size > 25_000_000 else 1          # the quick preview halves big scans (see _masks)
         sp = np.array(self.scan.spacing, float) * f
         shift = placed[some].vertices[0] - raw[some].vertices[0]
-        allowed = {"bone": (1,), "spine": (1,), "cartilage": (2, 3), "calcium": (4,), "metal": (5,)}
+        allowed = {"bone": (1,), "spine": (1,), "cartilage": (2,), "discs": (3,), "calcium": (4,), "metal": (5,),
+                   "spinal_canal": (CANAL,)}
 
         def ids(name, mesh):
             c = np.asarray(mesh.triangles_center) - shift            # mm, x/y/z
             v = c[:, ::-1] / sp                                     # voxels of the preview, z/y/x
             full = v * f + (0.5 if f == 2 else 0.0)
             full[:, 0] += lo
-            return pc.lookup(full, lab, allowed.get(name, (1, 2, 3, 4, 5)), reach=2 + f)
+            return pc.lookup(full, lab, allowed.get(name, tuple(k for k in NAMES if k)), reach=2 + f)
         return ids
 
     def _screen_map(self, raw, placed, z_range):
@@ -1413,6 +1424,7 @@ class Session:
             # all the surfaces first: if this fails, no empty export folder is left behind
             placed, single = meshlib.print_meshes(masks, spacing, scale=float(scale),
                                                   progress=lambda t: self.progress(0.5, t), **(extra or {}))
+            canal = viewer.canal_report(self.extra.get("canal"), masks["canal"], spacing, kept[0])    # (as printed)
             del masks
             filled = None
             if fill_hollows:
@@ -1441,7 +1453,7 @@ class Session:
                          if self.model != "found" and self.fixes is not None else {}),
                       "slices_kept": list(kept), "settings": asdict(self.settings),
                       "hand_edited_voxels": int((self.edits != NO_EDIT).sum()),
-                      **self.extra, **self._dark_report(kept), "edit_history": list(self.history), "parts": {}}
+                      **self.extra, "canal": canal, **self._dark_report(kept), "edit_history": list(self.history), "parts": {}}
             meshlib.save_stls(placed, single, out_dir, report, self.log)
             if filled is not None:
                 # chosen by hand for this export, and said in the report: what was filled, and that
@@ -1456,7 +1468,11 @@ class Session:
                 self.log(f"Saved {THREEMF_NAME} ({', '.join(report['print_3mf']['parts'])} as separate parts "
                          "for your slicer)")
             note = viewer.colors_note(self.extra.get('discs', 0), self.extra.get('calcium_spots', 0),
-                                       "metal" in placed)
+                                       "metal" in placed, "spinal_canal" in placed)
+            if "spinal_canal" in placed:
+                report["canal_note"] = viewer.CANAL_NOTE
+            if viewer.canal_left_open(canal):
+                note += " " + viewer.canal_left_open(canal)
             if "metal" in placed:
                 report["metal_note"] = seg.METAL_NOTE
             if "skin_metal" in placed:
@@ -1700,9 +1716,10 @@ def _brush_indices(shape, spacing, axis, i, points, radius_mm, depth):
 
 
 def _material_masks(auto, edits, factor):
-    """Merge edits in small slabs, retaining only the four output masks."""
+    """Merge edits in small slabs, retaining only the output masks, one for each kind of tissue."""
     shape = tuple(n // factor for n in auto.shape)
-    masks = {key: np.empty(shape, bool) for key in ("bone", "cartilage", "calcium", "metal")}
+    kinds = {"bone": 1, "cartilage": 2, "discs": 3, "canal": CANAL, "calcium": 4, "metal": 5}
+    masks = {key: np.empty(shape, bool) for key in kinds}
     # Keep roughly four million input voxels per slab. The opening in _halve
     # reads two neighbours on each side (erosion then dilation). Include those
     # slices, aligned to voxel pairs, and discard their output at each seam.
@@ -1716,12 +1733,8 @@ def _material_masks(auto, edits, factor):
         if factor == 2:
             lab = _halve(lab)[start - left:stop - left]
         dst = slice(start, stop)
-        np.equal(lab, 1, out=masks["bone"][dst])
-        cart = masks["cartilage"][dst]
-        np.equal(lab, 2, out=cart)
-        cart |= lab == 3
-        np.equal(lab, 4, out=masks["calcium"][dst])
-        np.equal(lab, 5, out=masks["metal"][dst])
+        for key, k in kinds.items():
+            np.equal(lab, k, out=masks[key][dst])
         del lab
     return masks
 
@@ -1741,7 +1754,8 @@ def _halve(lab):
     Parts too thin to fill half a coarse voxel (walls, thin cartilage, small
     calcium, wires and screws) would vanish that way, so for those any one fine voxel
     still counts, and there the thinner, rarer tissue wins (metal > calcium > disc >
-    cartilage > bone)."""
+    cartilage > bone). The spinal canal only takes what is left empty then, so it never
+    changes a tissue. Against its walls, tissue and canal count together: no slit between them."""
     z, y, x = (d - d % 2 for d in lab.shape)
     lab = lab[:z, :y, :x]
     counts = [sum((v == L).view(np.uint8) for v in _eighths(lab)) for L in (1, 2, 3)]
@@ -1772,4 +1786,8 @@ def _halve(lab):
         out[any_of(m) & (out < L)] = L
     out[any_of(lab == 4)] = 4
     out[any_of(lab == 5)] = 5
+    canal = lab == CANAL
+    if canal.any():
+        filled = sum((v != 0).view(np.uint8) for v in _eighths(lab))
+        out[any_of(canal) & (filled >= 4) & (out == 0)] = CANAL
     return out

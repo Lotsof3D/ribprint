@@ -85,12 +85,12 @@ def test_files_and_privacy():
         assert "PatientName" in scan.phi_found
         out = os.path.join(tmp, "out")
         rep = pipeline.convert(src, out, region="whole", log=lambda *a: None)
-        for name in ("bone", "spine", "cartilage", "calcium"):
+        for name in ("bone", "spine", "cartilage", "discs", "calcium"):
             assert rep["parts"][name]["watertight"], name
         assert rep["calcium_spots_found"] >= 4
         assert rep["spinal_discs_found"] >= 9
         assert rep["warnings"] == [] and "shoulders_ml" in rep["left_out"]
-        assert rep["print_3mf"]["parts"] == ["bone", "spine", "cartilage", "calcium"]
+        assert rep["print_3mf"]["parts"] == ["bone", "spine", "cartilage", "discs", "calcium"]
         assert os.path.exists(os.path.join(out, "spine.stl")) and isinstance(rep["vertebra_joints"], list)
         # the one-color file is one closed outside surface, the size the report says
         assert rep["single_colour"]["watertight"]
@@ -2202,8 +2202,7 @@ def test_vertebrae_and_thin_discs(verbose=False):
         for n in held[:-1]:                 # the joint above vertebra n is joint n - 1
             assert seen[true[n - 1][0]] != "found", (i, held, seen)
     # the spine is its own part, and the ribs part plus the spine part print as the bone did
-    parts = meshlib.tissue_meshes({"bone": m["bone"], "cartilage": m["cartilage"] | m["discs"],
-                                   "calcium": m["calcium"]}, sp, smooth=0)
+    parts = meshlib.tissue_meshes({k: m[k] for k in ("bone", "cartilage", "discs", "calcium")}, sp, smooth=0)
     assert "spine" in parts and parts["spine"] is not None
     one = meshlib.joined_meshes({"bone": m["bone"]}, sp, 0)["bone"]
     both = sum(abs(parts[k].volume) for k in ("bone", "spine") if parts.get(k) is not None)

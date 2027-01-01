@@ -45,7 +45,7 @@ from skimage.measure import marching_cubes
 from . import threemf, tlog
 
 SPINE_PARTS = ("spine", "discs", "spinal_canal")
-SOFT_PARTS = ("cartilage", "calcium")
+SOFT_PARTS = ("cartilage", "calcium", "discs", "spinal_canal")      # these never carry the print, wherever they are
 FIT_MM = 0.3              # room between a shelf and its rib, and between the post and the spine
 CLEAR_MM = 1.5            # everything the arms aren't meant to touch stays this far away (a print at 55% of life size)
 POST_MM = 18.0            # the post's width and depth on such a print. Both grow with the print.
@@ -227,7 +227,8 @@ def _first_rib(low, hard, soft, start, reach, jump, rim):
 
 
 def _kinds(names):
-    """Which of the parts are bone (its number), soft, and spine (lists of numbers)."""
+    """Which of the parts are bone (its number), soft, and spine (lists of numbers). Discs are both: they belong to the
+    spine, and carry nothing."""
     return names.index("bone"), *([k for k, n in enumerate(names) if n in some] for some in (SOFT_PARTS, SPINE_PARTS))
 
 
@@ -343,8 +344,8 @@ def _arms(points, names, pose, size, scale, cut):
         rib = rib & ~gristle
         # what must stay clear of the arm. The spine, where the rib joins it, only has to be off the shelf, and so does
         # cartilage that the rib goes on into, by a little more. Where it hangs lower than that, the arm ends before it.
-        other = np.where(rib, np.inf, lo + np.where(np.isin(wh, spine), clear - FIT_MM, 0.0)
-                         + np.where(gristle, clear - FIT_MM - SOFT_MM * grow, 0.0))
+        other = np.where(rib, np.inf, lo + np.where(gristle, clear - FIT_MM - SOFT_MM * grow,
+                                                    np.where(np.isin(wh, spine), clear - FIT_MM, 0.0)))
         views.append((lo, rib, ndi.minimum_filter(other, footprint=disc, mode="nearest")))
     # how deep the arms can be: as deep as the post, or less where a lower rib comes too close farther in front
     best = None
@@ -705,8 +706,8 @@ def _rests(f, points, joined, soft, balances, grow):
     """Raises NoStand unless the print, let down onto the stand straight or a little turned, comes to rest where it was
     fitted, on nothing but the top rib on each side and the post, and can't be pushed off to a side. joined: which points are
     on the piece that hangs on the stand. What is loose only has to be out of the way, and holds nothing. soft: which are
-    cartilage. Returns, for a print put on straight, how far it moves (mm), turns and tips forward or back (degrees), and
-    whether it leans on the post low down."""
+    cartilage, or else carry nothing. Returns, for a print put on straight, how far it moves (mm), turns and tips forward or
+    back (degrees), and whether it leans on the post low down."""
     k, u, views = f.map
     end = SimpleNamespace(moved=0.0, turned=0.0, tipped=0.0, leans=True)
     close = _arm(f, *points.T) < 6.0 * grow

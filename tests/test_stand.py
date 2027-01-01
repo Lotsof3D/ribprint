@@ -31,6 +31,7 @@ from ribprint.app import server as srv  # noqa: E402
 from ribprint.app.session import NO_EDIT, Session  # noqa: E402
 
 LABELS, SPACING, RIB = C.build()
+PARTS = (("bone", 1), ("cartilage", 2), ("discs", 3), ("canal", 7), ("calcium", 4), ("metal", 5))
 
 
 def places(shape):
@@ -44,8 +45,7 @@ Z, Y, X = places(LABELS.shape)
 
 def prints(labels, scale, body=1.0):
     """The parts and the one-color model an export makes of these labels. body: the body's size, 1 for the grown-up they show."""
-    masks = {n: labels == k for n, k in (("bone", 1), ("cartilage", 2), ("calcium", 4), ("metal", 5))}
-    return mesh.print_meshes(masks, tuple(s * body for s in SPACING), scale)
+    return mesh.print_meshes({n: labels == k for n, k in PARTS}, tuple(s * body for s in SPACING), scale)
 
 
 def only(keep):
@@ -261,8 +261,10 @@ def test_it_rests_on_the_whole_surface():
     """An edge of the stand can go in between the corners of the print's triangles, which are large when the slices are thick
     or the print is. Where the print comes to rest, no part of a triangle is deeper in the stand than the check allows."""
     labels, spacing, _ = C.build(3.0)
+    of, _ = ndi.label(labels, np.ones((3, 3, 3)))                                    # the lowest vertebrae are loose: nothing holds them
+    labels = np.where(of == np.argmax(np.bincount(of[labels > 0])), labels, 0)
     for scale in (0.55, 1.0):
-        placed, single = mesh.print_meshes({n: labels == k for n, k in (("bone", 1), ("cartilage", 2), ("calcium", 4))}, spacing, scale)
+        placed, single = mesh.print_meshes({n: labels == k for n, k in PARTS}, spacing, scale)
         settle, came = stand._settle, []
 
         def watched(f, points, balance, *a):
@@ -386,7 +388,8 @@ def test_a_model_that_goes_up_into_the_neck():
 def test_a_stand_that_would_miss_is_never_made():
     """The last check stands alone: arms that reach the next rib, that sit too low on one side, or so high that the print
     wouldn't go on, are refused there, whatever went wrong before it. So are a rib that only one of the two ways to print
-    the model has, cartilage that would carry the print, and a sum that couldn't be worked out."""
+    the model has, cartilage that would carry the print, and a sum that couldn't be worked out. A disc or the filled spinal
+    canal carries it no more than cartilage does."""
     placed, single = prints(LABELS, 0.55)
     fitted = stand._arms
 
@@ -412,19 +415,21 @@ def test_a_stand_that_would_miss_is_never_made():
 
     # first ribs that go on into cartilage over the arms: bone carries the print. With too little of it, the next ribs aren't
     # taken for the top ones, and nothing is looked for lower down
-    def gristle_from(x):
-        return prints(np.where(np.isin(RIB, (1, 101)) & (np.abs(X) > x), 2, LABELS), 0.55)
+    def gristle_from(x, label):
+        return prints(np.where(np.isin(RIB, (1, 101)) & (np.abs(X) > x), label, LABELS), 0.55)
     lower, stand._under_a_neck = stand._under_a_neck, None
     try:
-        for x in (49, 43):
-            assert "too little bone to hold under the top ribs" in str(refusal(lambda: stand.make(*gristle_from(x), 0.55)))
+        for x, label in ((49, 2), (43, 2), (49, 3), (49, 7)):
+            assert "too little bone to hold under the top ribs" in str(refusal(lambda: stand.make(*gristle_from(x, label), 0.55))), (x, label)
     finally:
         stand._under_a_neck = lower
-    gristle = gristle_from(60)
-    r, checked = stand.make(*gristle, 0.55), stand._rests
-    v = np.asarray(gristle[0]["cartilage"].vertices)
-    over = v[(np.abs(v[:, 0]) > 60 * 0.55) & (v[:, 2] > v[:, 2].max() - 25)] @ r.turn.T + r.shift
-    assert 0.6 < away(r.parts["arm"], over).min() < 4.0
+    for part, label in (("cartilage", 2), ("discs", 3), ("spinal_canal", 7)):
+        gristle = gristle_from(60, label)
+        r = stand.make(*gristle, 0.55)
+        v = np.asarray(gristle[0][part].vertices)
+        over = v[(np.abs(v[:, 0]) > 60 * 0.55) & (v[:, 2] > v[:, 2].max() - 25)] @ r.turn.T + r.shift
+        assert 0.6 < away(r.parts["arm"], over).min() < 4.0, part
+    checked = stand._rests
     try:
         stand._rests = lambda f, points, joined, soft, *a: checked(f, points, joined, np.ones_like(soft), *a)
         assert "something other than its top pair of ribs" in str(refusal(lambda: stand.make(placed, single, 0.55)))
@@ -456,7 +461,7 @@ def test_a_stand_that_would_miss_is_never_made():
 def test_model_files_are_the_same_with_a_stand():
     """Asked for in the app, a stand is saved beside the model, whose own files don't change by a byte. What was
     typed for the base is in the stand's shape only: no file, report or log holds it."""
-    typed = "Zelda Quuxley ribs"
+    typed = "Griselda Quuxley ribs"         # long words: among the letters of the viewer's packed parts a short one can turn up by chance
     s = session(LABELS)
     with tempfile.TemporaryDirectory() as tmp:
         tlog.setup(folder=os.path.join(tmp, "log"))
@@ -481,7 +486,7 @@ def test_model_files_are_the_same_with_a_stand():
         assert told.pop("stand") == info
         assert told.keys() == json.loads((plain_dir / "report.json").read_text(encoding="utf-8")).keys()
         for text in [content(f) for f in with_dir.iterdir()] + [tlog.report_text("").encode(), "".join(s.job["log"]).encode()]:
-            assert b"Zelda" not in text and b"Quuxley" not in text
+            assert b"Griselda" not in text and b"Quuxley" not in text
 
         # the page asks for it with a real "checked" only, and words that can't be made are said at once, before any work
         app = srv.App()

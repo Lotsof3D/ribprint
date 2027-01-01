@@ -22,6 +22,7 @@ async function api(path, body) {
 // ---------- state ----------
 const COLORS = { 1: [79, 163, 255], 2: [242, 201, 76], 3: [242, 153, 74], 4: [224, 49, 49], 5: [236, 72, 153],
   6: [0, 232, 255], // faint cartilage on the original slice, for review only
+  7: [155, 231, 192], // the spinal canal, filled in
   // what the automatic steps added, when "show automatic fixes" is checked (10 + the step's code, seg.FIX_*):
   // filled insides of bones, bone joined across a gap, marrow space inside found bone, sealed rib ends,
   // thin bone walls, fitted discs, spine marrow. 13 and 15 are in both models: walls (15) are followed on the
@@ -475,8 +476,9 @@ async function afterJob(s) {
       ((x.spine_notes || []).length ? " On the spine, worth a look: " + x.spine_notes.join(" ") : "");
     setModelPick();
     const metalText = metal.pieces ? `, ${metal.pieces} metal piece(s) (pink on the slices, gray in 3D)` : "";
+    const canalText = x.canal && x.canal.words ? " " + x.canal.words : "";
     st.summary = `Found ${x.discs ?? 0} spinal discs, ${x.calcium_spots ?? 0} possible calcium spot(s)${metalText}.` + gaps + skinText + markerText +
-      spineNote + (gone.length ? ` Left out ${gone.join(" and ")}.` : "") + (x.chest_only ? " Kept the chest height." : "");
+      spineNote + canalText + (gone.length ? ` Left out ${gone.join(" and ")}.` : "") + (x.chest_only ? " Kept the chest height." : "");
     setLog(st.summary + " Check the slices and touch up anything that's off.");
     showNotice(x.warnings || []);
   } else if (s.task === "building the 3D preview") {
@@ -511,7 +513,8 @@ async function afterJob(s) {
              : res.turned_down && res.turned_down.length
              ? "Saved the model with the automatic fixes, some of them turned down (" + res.turned_down.join(", ") + "). "
              : "Saved the model with the automatic fixes. ") +
-           "Saved print_model.3mf (ribs, spine, cartilage, calcium and any metal as separate colored parts for your slicer), " +
+           "Saved print_model.3mf (ribs, spine, cartilage, discs, spinal canal, calcium and metal, those there are, each a separate part " +
+           "that can have its own filament in your slicer), " +
            "the STL files and viewer.html in a new folder of their own: " + (s.result ? s.result.folder : "inside the chosen folder") + ".");
     showExportDone(res);
   }
@@ -652,6 +655,7 @@ function showSearchAdvice() {
     ` · ${open} short cartilage gap(s) left open · ` + (x.dark_unknown ? "number of dark spots in the cartilage unknown · " :
     `cartilage left out at ${(x.cartilage_cuts || []).length} dark spot(s), ${(x.cartilage_dark_not_cut || []).length} more left as found · `) + (asFound() && joins ? "in the model with the fixes, " : "") +
     `${joins - off} bone gap(s) joined` + (off ? ` and ${off} left open with the slider in step 4` : "");
+  $("#canalFacts").textContent = x.canal?.words || ""; $("#canalFacts").hidden = !x.canal?.words;
   let tip;
   if (search.grainy) {
     tip = search.noise_compensated
@@ -946,19 +950,20 @@ if (typeof ResizeObserver !== "undefined") new ResizeObserver(redrawAll).observe
 // ---------- deleting separate bones (click a slice or the 3D model with "Delete piece") ----------
 function pieceName(name, ml) {
   const what = { spine: "the spine", vertebra: "this vertebra", bone: "this bone", cartilage: "this piece of cartilage", disc: "this disc",
-    calcium: "this calcium spot", metal: "this metal piece" }[name] || "this piece";
+    calcium: "this calcium spot", metal: "this metal piece", "spinal canal": "the filled-in spinal canal" }[name] || "this piece";
   return `${what} (${ml < 1 ? ml.toFixed(2) : ml.toFixed(0)} ml)`;
 }
 function bigQuestion(r) {
   return r.label === "spine" ? `Delete the whole spine (${r.ml} ml)?`
     : r.label === "vertebra" ? `Delete this whole vertebra (${r.ml} ml)?`
+    : r.label === "spinal canal" ? `Delete this piece of the filled-in spinal canal (${r.ml} ml)? Your slicer may then build supports inside the empty canal.`
     : `That ${r.label === "bone" ? "bone" : r.label} piece is big (${r.ml} ml). Delete all of it?`;
 }
 const CHANGING = "Your last slider change is still being made. Try again in a moment.";
 function afterDelete(r) {
   if (!r.deleted) { setLog(r.message || "Nothing there."); return; }
   const what = r.label === "spine" ? "the spine" : r.label === "vertebra" ? "a vertebra"
-    : r.label === "bone" ? "a bone" : `a piece of ${r.label}`;
+    : r.label === "bone" ? "a bone" : r.label === "spinal canal" ? "a piece of the spinal canal" : `a piece of ${r.label}`;
   setLog(`Deleted ${what} (${r.ml} ml). Press Undo (Ctrl+Z) to bring it back.`);
   dropSize();      // the print is smaller now: the next preview or export says by how much
   // the 3D model hides it straight away when it was built from the same split
@@ -988,6 +993,11 @@ async function show3d(r, keepCamera, gen) {
   const metal = viewer3d.parts.find(p => p.name === "metal");
   $("#btnMetal").hidden = !metal;
   $("#btnMetal").classList.toggle("on", !!(metal && metal.visible));
+  const spine = viewer3d.parts.find(p => p.name === "spine"), canal = viewer3d.parts.some(p => p.name === "spinal_canal");
+  $("#btnSpine").hidden = !spine || !canal;
+  if (spine && !canal && !spine.visible) { spine.visible = true; viewer3d.draw(); }     // no button left to bring it back with
+  $("#btnSpine").classList.toggle("on", !!(spine && spine.visible));
+  $("#btnSpine").setAttribute("aria-pressed", String(!!(spine && spine.visible)));
   const skin = viewer3d.parts.filter(p => SKIN_NAMES.includes(p.name)), skinOn = skin.some(p => p.visible);
   $("#btnSkin").hidden = !skin.length;
   $("#btnSkin").classList.toggle("on", skinOn);
@@ -1354,6 +1364,14 @@ $("#btnMetal").onclick = () => {
   if (!metal) return;
   metal.visible = !metal.visible;
   $("#btnMetal").classList.toggle("on", metal.visible); viewer3d.draw();
+};
+// show or hide the spine's bone, with the filled-in canal inside it: for looking only, the print files keep it
+$("#btnSpine").onclick = () => {
+  const spine = viewer3d ? viewer3d.parts.find(p => p.name === "spine") : null;
+  if (!spine) return;
+  spine.visible = !spine.visible;
+  $("#btnSpine").classList.toggle("on", spine.visible); viewer3d.draw();
+  $("#btnSpine").setAttribute("aria-pressed", String(spine.visible));
 };
 // show or hide the metal on the skin: for looking only, printed only if chosen at export
 $("#btnSkin").onclick = () => {

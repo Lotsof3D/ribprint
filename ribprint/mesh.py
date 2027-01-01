@@ -10,7 +10,7 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from skimage import measure
 
-from .stopping import check
+from .stopping import check, ndi
 
 
 def _padded_float(mask):
@@ -59,7 +59,7 @@ def face_outward(mesh: trimesh.Trimesh) -> None:
     trimesh.repair.fix_inversion(mesh, multibody=False)
 
 
-# ---------- touching parts (bone, cartilage and discs) ----------
+# ---------- touching parts (bone, cartilage, discs and the spinal canal) ----------
 
 def _surface_in_voxels(mask: np.ndarray, min_piece_vox: float = 0.0):
     """Marching cubes on a 0/1 mask, cut down to the mask's box to save memory.
@@ -93,6 +93,68 @@ def _surface_in_voxels(mask: np.ndarray, min_piece_vox: float = 0.0):
     return np.asarray(mesh.vertices, float), np.asarray(mesh.faces, np.int64), dropped
 
 
+def _edge_keys(v, shape) -> np.ndarray:
+    """A number for the voxel edge each vertex from _surface_in_voxels sits on: the same one in
+    every part with a vertex there."""
+    size = [2 * s + 6 for s in shape]
+    k = np.rint((v + 1.0) * 2).astype(np.int64)        # halfway points become whole numbers
+    return (k[:, 0] * size[1] + k[:, 1]) * size[2] + k[:, 2]
+
+
+def _fit_in(space, keys, places, bands=(), n_iter: int = 0, still=(), min_piece_vox: float = 0.0):
+    """The surface of a space filled in between parts that are finished (see joined_meshes), so
+    that none of them has to move. keys (sorted) and places: the voxel edges those parts have a
+    vertex on, and where it ended up. The space's vertex on the same edge goes to the same place,
+    so the two are flush. Its other vertices lie across openings in the parts: only they are
+    smoothed, to run from one side of the opening to the other. Next to a mask in still they stay on
+    the voxels (calcium and metal are made on their own).
+    bands: the passbands to smooth with, the first for all of it, the next in turn for a piece that
+    lost or gained more than MAX_PIECE_CHANGE of its volume (a thin strip left by an edit, say). One
+    that none of them suits isn't smoothed. Without any, nothing is.
+    min_piece_vox: see _surface_in_voxels. At 0 every wall stays, however small: an inner one goes
+    round something else, like a calcium spot.
+    Returns the vertices, the faces, the volumes of the pieces left out and the vertices' keys."""
+    v, f, dropped = _surface_in_voxels(space, min_piece_vox)
+    mine = _edge_keys(v, space.shape)
+    hold = np.zeros(len(v), bool)
+    if len(keys):
+        at = np.minimum(np.searchsorted(keys, mine), len(keys) - 1)
+        hold = keys[at] == mine
+    top = np.array(space.shape) - 1
+    for mask in still:
+        for side in (np.floor, np.ceil):          # the two voxels of the edge: one is of the space, so the other of the mask
+            hold[~hold] = mask[tuple(np.clip(side(v[~hold]), 0, top).astype(np.int64).T)]
+    if len(keys):
+        met = keys[at] == mine
+        v[met] = places[at[met]]
+    if hold.all() or not len(bands):
+        return v, f, dropped, mine
+    n = len(v)
+    e = np.sort(f[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    e = np.unique(e[:, 0] * np.int64(n) + e[:, 1])
+    check()
+    a, b = e // n, e % n
+    count, sep = connected_components(sparse.coo_matrix((np.ones(len(a), np.int8), (a, b)), shape=(n, n)), directed=False)
+
+    def sizes(at):
+        return np.bincount(sep[f[:, 0]], minlength=count, weights=np.einsum(
+            "ij,ij->i", at[f[:, 0]], np.cross(at[f[:, 1]], at[f[:, 2]]))) / 6.0
+    start = v - v.mean(0)
+    before = sizes(start)
+    i, j = np.concatenate([a, b]), np.concatenate([b, a])
+    near = sparse.csr_matrix((1.0 / np.bincount(i, minlength=n)[i], (i, j)), shape=(n, n))
+    now, bad = start.copy(), np.ones(count, bool)
+    for band in bands:
+        on = np.flatnonzero(bad[sep])
+        now[on] = _low_pass(start[on], near[on][:, on], hold[on], sinc_weights(n_iter, band))
+        bad = np.abs(sizes(now) - before) > MAX_PIECE_CHANGE * np.abs(before)
+        if not bad.any():
+            break
+    moves = ~hold & ~bad[sep]
+    v[moves] += (now - start)[moves]
+    return v, f, dropped, mine
+
+
 def sinc_weights(n_iter: int, passband: float) -> np.ndarray:
     """Weights of the windowed-sinc smoothing filter (Taubin, Zhang and Golub 1996,
     the one VTK and 3D Slicer use): a Chebyshev series in the mesh Laplacian that
@@ -122,6 +184,22 @@ def sinc_weights(n_iter: int, passband: float) -> np.ndarray:
     return c / c.sum()            # the whole model never drifts or changes scale
 
 
+def _low_pass(start, near, still, weights):
+    """The vertices smoothed with these weights (see sinc_weights). near: takes the average of each
+    one's neighbors. Those in still stay where they are."""
+    def umbrella(y):
+        check()
+        d = near @ y - y
+        d[still] = 0.0
+        return d
+    t_prev, t_cur = start, start + 0.5 * umbrella(start)        # Chebyshev terms T0, T1
+    out = weights[0] * t_prev + weights[1] * t_cur
+    for w in weights[2:]:
+        t_prev, t_cur = t_cur, 2.0 * t_cur - t_prev + umbrella(t_cur)
+        out += w * t_cur
+    return out
+
+
 def _signed_volume(pos, faces) -> float:
     a, b, c = pos[faces[:, 0]], pos[faces[:, 1]], pos[faces[:, 2]]
     return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6.0
@@ -148,11 +226,7 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
     is smoothed more lightly instead, and keeps its shape from before the smoothing only
     if even the lightest smoothing changes it too much.
     Returns the moved vertex arrays (voxel units), one per piece, and some stats."""
-    shape2 = np.array([2 * s + 6 for s in shape], np.int64)
-    keys = []
-    for v, _f in pieces:
-        k = np.rint((v + 1.0) * 2).astype(np.int64)        # halfway points become whole numbers
-        keys.append((k[:, 0] * shape2[1] + k[:, 1]) * shape2[2] + k[:, 2])
+    keys = [_edge_keys(v, shape) for v, _f in pieces]
     uniq, inv = np.unique(np.concatenate(keys), return_inverse=True)
     check()
     n = len(uniq)
@@ -197,19 +271,7 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
     def smoothed(band, start, near, still):
         """The vertices `start`, all of them or those of whole separate pieces, smoothed
         with this passband."""
-        c = sinc_weights(n_iter, band)
-
-        def umbrella(y):
-            check()
-            d = near @ y - y
-            d[still] = 0.0
-            return d
-        t_prev, t_cur = start, start + 0.5 * umbrella(start)        # Chebyshev terms T0, T1
-        out = c[0] * t_prev + c[1] * t_cur
-        for k in range(2, n_iter + 1):
-            t_prev, t_cur = t_cur, 2.0 * t_cur - t_prev + umbrella(t_cur)
-            out += c[k] * t_cur
-        return out
+        return _low_pass(start, near, still, sinc_weights(n_iter, band))
     pos = smoothed(passband, x0, lap, alone) + center
 
     if keep_volume:
@@ -263,12 +325,17 @@ def smooth_together(pieces, shape, n_iter: int = 30, passband: float = 0.01,
 
 
 def joined_meshes(masks: dict, spacing, smooth_iters: int = 15, min_piece_ml: dict | None = None,
-                  origin_mm=(0.0, 0.0, 0.0), passband: float | None = None) -> dict:
+                  origin_mm=(0.0, 0.0, 0.0), passband: float | None = None, fill: tuple | None = None, still=()) -> dict:
     """Surfaces for touching parts, e.g. {"bone": ..., "cartilage": ...}: they share
     the faces where they meet and are smoothed together, so a rib and its cartilage
     (or a vertebra and its disc) meet flush, with no rounded ends, groove, gap or
     overlap, and a two-color print fits together. Output in millimeters,
-    x/y/z = L/P/S; a part with nothing in it comes back as None."""
+    x/y/z = L/P/S; a part with nothing in it comes back as None.
+
+    fill: (name, mask), a space to fill in: the spinal canal. It is fitted into the finished
+    parts, flush too, and doesn't move one point of them (smoothed along with them, it would narrow
+    the nerve openings that end on it). Under a new name it is a part of its own; under the name of
+    one of the masks it closes the space in that part. still: see _fit_in."""
     spacing = tuple(float(s) for s in spacing)
     vox_ml = float(np.prod(spacing)) / 1000.0
     min_piece_ml = {} if min_piece_ml is None else min_piece_ml
@@ -283,7 +350,8 @@ def joined_meshes(masks: dict, spacing, smooth_iters: int = 15, min_piece_ml: di
             names.append(name)
             pieces.append(piece[:2])
             dropped.append(piece[2])
-    if not pieces:
+    space = fill[1] if fill and fill[1] is not None and fill[1].any() else None
+    if not pieces and space is None:
         return out
     # trimesh meshes hold themselves in loops (through their caches), so the big ones made on
     # the way are only freed by the garbage collector: free them now, before smoothing needs room
@@ -291,11 +359,30 @@ def joined_meshes(masks: dict, spacing, smooth_iters: int = 15, min_piece_ml: di
     if passband is None:          # coarser voxels (quick preview, thick slices) need a wider band
         passband = 0.005 if float(np.mean(spacing)) < 1.2 else 0.01
     shape = next(iter(m for m in masks.values() if m is not None)).shape
-    if smooth_iters:
+    if smooth_iters and pieces:
         moved, _stats = smooth_together(pieces, shape, 2 * int(smooth_iters), passband)
     else:
         moved = [vertices for vertices, _ in pieces]
-    for name, v, (_v0, f), small in zip(names, moved, pieces, dropped):
+    surfaces = {name: (v, f, small) for name, v, (_v0, f), small in zip(names, moved, pieces, dropped)}
+    if space is not None:
+        name = fill[0]
+        keys = np.concatenate([np.zeros(0, np.int64), *(_edge_keys(v, shape) for v, _f in pieces)])
+        keys, first = np.unique(keys, return_index=True)
+        places = np.concatenate([np.zeros((0, 3)), *moved])[first]
+        v, f, small, mine = _fit_in(space, keys, places, still=still, n_iter=2 * int(smooth_iters),
+                                    bands=(passband, *(b for b in LIGHTER_PASSBANDS if b > passband)) if smooth_iters else ())
+        if name in surfaces:      # that part's own surface, with the space's where it closes an opening
+            new = ~np.isin(mine, keys)
+            keys, places = np.concatenate([keys, mine[new]]), np.concatenate([places, v[new]])
+            order = np.argsort(keys)
+            v, f, small, _ = _fit_in(masks[name] | space, keys[order], places[order],
+                                     min_piece_vox=min_piece_ml.get(name, 0.1) / vox_ml)
+        surfaces[name] = v, f, small
+        del keys, places, first, mine
+        check()
+        gc.collect()              # as above: the space's own big meshes
+    del pieces, moved
+    for name, (v, f, small) in surfaces.items():
         mm = v * np.array(spacing)
         mm = mm[:, ::-1] + np.array(origin_mm, float)       # (z,y,x) -> (x,y,z)
         check()
@@ -307,17 +394,19 @@ def joined_meshes(masks: dict, spacing, smooth_iters: int = 15, min_piece_ml: di
     return out
 
 
-def left_out_pieces(mesh) -> dict | None:
+def left_out_pieces(mesh, key: str = "left_out_ml") -> dict | None:
     """The loose pieces too small to keep that were dropped from this mesh, at life size."""
-    small = mesh.metadata.get("left_out_ml")
+    small = mesh.metadata.get(key)
     return {"count": len(small), "ml": round(sum(small), 3), "largest_ml": round(max(small), 3)} if small else None
 
 
 def left_out_note(parts: dict) -> str:
     """Plain words on small loose pieces that aren't in the model, or "". parts: {name: mesh}."""
-    names = {"bone": "bone", "spine": "spine", "cartilage": "cartilage or disc"}
-    said = [f"{info['count']} of {names[k]} (the largest {info['largest_ml']:.2f} ml)" for k in names
-            if parts.get(k) is not None and (info := left_out_pieces(parts[k]))]
+    names = {"bone": "bone", "spine": "spine", "cartilage": "cartilage", "discs": "disc"}
+    left = {what: left_out_pieces(parts[k]) for k, what in names.items() if parts.get(k) is not None}
+    # these go along with every part (see tissue_meshes)
+    left["spinal canal"] = next((left_out_pieces(m, "canal_left_out_ml") for m in parts.values() if m is not None), None)
+    said = [f"{info['count']} of {what} (the largest {info['largest_ml']:.2f} ml)" for what, info in left.items() if info]
     if not said:
         return ""
     return ("Very small loose pieces were left out of the separate parts: " + ", ".join(said) + ". Most are specks, "
@@ -340,21 +429,82 @@ def spine_part(bone, spacing, progress=None):
     return spine
 
 
+CANAL_CRUMB_ML = 0.1      # a loose bit of the spinal canal smaller than this isn't printed
+
+
+def canal_to_print(masks, spacing) -> tuple:
+    """The spinal canal as it is printed: settled once, for the 3D preview, the separate part, the one-color
+    print and the report alike. A bit that is smaller than CANAL_CRUMB_ML together with everything it touches is
+    left out, and a sealed gap that small, in it or beside it, is filled in.
+    Returns the mask and the volumes (ml) of the bits left out."""
+    canal = masks.get("canal")
+    if canal is None or not canal.any():
+        return canal, []
+    vox_ml, shape = float(np.prod(spacing)) / 1000.0, canal.shape
+    least = CANAL_CRUMB_ML / vox_ml
+    others = [masks[k] for k in ("bone", "cartilage", "discs", "calcium", "metal") if masks.get(k) is not None]
+
+    def around(box, by):
+        """The box, that many voxels wider where the scan goes on, and the tissue and canal in it."""
+        box = tuple(slice(max(0, s.start - by), min(n, s.stop + by)) for s, n in zip(box, shape))
+        return box, np.logical_or.reduce([canal[box], *(m[box] for m in others)])
+    box, full = around(ndi.find_objects(canal.astype(np.uint8))[0], 1)
+    own = canal[box].copy()
+    ids, _n = ndi.label(own)
+    left_out = []
+    for i, at in enumerate(ndi.find_objects(ids), 1):
+        bit = ids[at] == i
+        size = np.count_nonzero(bit)
+        if size >= least:
+            continue
+        # it and all it touches, near it: does that go on, or is it a crumb?
+        near, whole = around([slice(b.start + s.start, b.start + s.stop) for b, s in zip(box, at)], 2)
+        whole = ndi.label(whole)[0]
+        whole = whole == whole[tuple(int(k[0]) + b.start + s.start - w.start for k, b, s, w in zip(bit.nonzero(), box, at, near))]
+        goes_on = any((w.start > 0 and whole.take(0, ax).any()) or (w.stop < shape[ax] and whole.take(-1, ax).any())
+                      for ax, w in enumerate(near))
+        if not goes_on and np.count_nonzero(whole) < least:
+            own[at][bit] = False
+            left_out.append(round(size * vox_ml, 4))
+    gaps, n = ndi.label(np.pad(~full, 1, constant_values=True))
+    small = np.bincount(gaps.ravel(), minlength=n + 1) < least
+    small[[0, gaps[0, 0, 0]]] = False                 # what is filled, and all that opens to the outside
+    gaps = gaps[1:-1, 1:-1, 1:-1]
+    beside = np.zeros(n + 1, bool)
+    beside[np.unique(gaps[ndi.binary_dilation(own)])] = True
+    own |= (small & beside)[gaps]
+    if (own == canal[box]).all():
+        return canal, []
+    canal = np.zeros_like(canal)
+    canal[box] = own
+    return canal, left_out
+
+
 def tissue_meshes(masks, spacing, smooth=15, progress=None):
     """Keep the same tissue boundaries for preview and both export paths. The spine
     is its own part ("spine"), apart from the ribs and the rest of the bone ("bone"),
     so it can be shown, hidden or printed on its own. The two share the faces where
-    they meet, so together they print exactly as the bone did as one part."""
+    they meet, so together they print exactly as the bone did as one part. The spinal discs
+    are a part too ("discs"), and so is the spinal canal, filled in ("spinal_canal"): no open way
+    up is left for a slicer to grow supports in, and every other part is the same as without it.
+    masks["canal"] is replaced by the canal as it is printed (see canal_to_print), so what is made or
+    said of it afterward is the same."""
+    small = []
+    if smooth:
+        masks["canal"], small = canal_to_print(masks, spacing)
     bone = masks["bone"]
     spine = spine_part(bone, spacing, progress)
     if spine is not None:
         bone = bone & ~spine
-    parts = joined_meshes({"bone": bone, "spine": spine, "cartilage": masks["cartilage"]},
-                          spacing, smooth, min_piece_ml={"bone": 0.1 if smooth else 0, "spine": 0.1 if smooth else 0,
-                                                        "cartilage": 0.03 if smooth else 0})
+    crumbs = {"bone": 0.1, "spine": 0.1, "cartilage": 0.03, "discs": 0.03}
+    parts = joined_meshes({"bone": bone, "spine": spine, "cartilage": masks["cartilage"], "discs": masks.get("discs")},
+                          spacing, smooth, min_piece_ml={name: ml if smooth else 0 for name, ml in crumbs.items()},
+                          fill=("spinal_canal", masks.get("canal")),
+                          still=[masks[k] for k in ("calcium", "metal") if masks.get(k) is not None])
     del bone, spine
-    if parts.get("spine") is None:
-        parts.pop("spine", None)
+    for name in ("spine", "discs", "spinal_canal"):
+        if parts.get(name) is None:
+            parts.pop(name, None)
     if progress:
         progress("Making the calcium surface")
     parts["calcium"] = mask_to_mesh(masks["calcium"], spacing, min(smooth, 5), min_piece_ml=0.0)
@@ -364,6 +514,9 @@ def tissue_meshes(masks, spacing, smooth=15, progress=None):
         if progress:
             progress("Making the metal surface")
         parts["metal"] = mask_to_mesh(masks["metal"], spacing, min(smooth, 5), min_piece_ml=0.0)
+    for part in parts.values() if small else ():      # for left_out_note: on each, as there may be no canal left
+        if part is not None:
+            part.metadata["canal_left_out_ml"] = small
     return parts
 
 
@@ -401,12 +554,13 @@ def print_meshes(masks, spacing, scale=1.0, smooth=15, progress=None, extra=None
         # Concatenating closed meshes doubles every internal wall. Extract the
         # outside of the labeled voxels instead, without filling real gaps.
         union = masks["bone"] | masks["cartilage"] | masks["calcium"]
-        if masks.get("metal") is not None:
-            union |= masks["metal"]
+        for name in ("discs", "metal"):
+            if masks.get(name) is not None:
+                union |= masks[name]
         if extra_union is not None and len(extra_union):
             union[tuple(np.asarray(extra_union).T)] = True
         surface = joined_meshes({"all_parts": union}, spacing, smooth,
-                                min_piece_ml={"all_parts": 0.03 if smooth else 0})
+                                min_piece_ml={"all_parts": 0.03 if smooth else 0}, fill=("all_parts", masks.get("canal")))
         del union
         if extra_apart is not None and len(extra_apart.faces) and surface.get("all_parts") is not None:
             # they touch nothing of the model, so adding their closed surfaces doubles no wall

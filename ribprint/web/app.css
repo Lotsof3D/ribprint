@@ -162,6 +162,7 @@ body.page-view .vbtn button { font-size:12.5px; padding:4px 9px; }
 #about .box { background:var(--card); color:var(--ink); border-radius:10px; padding:16px; width:min(680px, 92vw); max-height:88vh; overflow:auto; }
 #about h2 { margin:0 0 8px; font-size:16px; }
 #about pre { max-height:36vh; overflow:auto; white-space:pre-wrap; font-size:11px; background:var(--field); border:1px solid var(--line); border-radius:6px; padding:8px; }
+.vbtn button#btnSpine.on { background:#7A6B42; color:#fff; border-color:#7A6B42; }
 .vbtn button#btnMetal.on { background:#7D8794; color:#fff; border-color:#7D8794; }
 .vbtn button#btnSkin.on { background:#A855F7; color:#fff; border-color:#A855F7; }
 #updateNote { position:fixed; right:12px; bottom:48px; z-index:9; display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width:min(460px, 92vw);
@@ -188,7 +189,7 @@ button.linkish:hover:not(:disabled) { background:none; color:var(--accent-hover)
 #series { max-width:min(460px, 100%); }
 #searchAdvice { margin:9px 0; padding:8px; font-size:12px; line-height:1.4; background:var(--on); border-radius:7px; }
 #searchFacts { margin-top:2px; font-variant-numeric:tabular-nums; }
-#searchTip, #gapWhy { margin:5px 0 0; }
+#canalFacts, #searchTip, #gapWhy { margin:5px 0 0; }
 .tune { display:grid; grid-template-columns:1fr auto; align-items:center; column-gap:6px; margin:11px 0; }
 .tune label { font-size:12.5px; font-weight:500; }
 .tune b { justify-self:end; font-size:12px; font-variant-numeric:tabular-nums; background:var(--on);

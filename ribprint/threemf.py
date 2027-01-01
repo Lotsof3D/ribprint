@@ -1,9 +1,10 @@
-"""Save the print as one .3mf file: bone, cartilage (with the spinal discs), calcium
-and metal (when the scan has any) as separate, named, colored parts of one model, lined up exactly as in the body.
+"""Save the print as one .3mf file: bone, spine, cartilage, spinal discs, the spinal canal, calcium and
+metal (those the scan has) as separate, named, colored parts of one model, lined up exactly as in the body.
 
 Checked by opening real files in Bambu Studio 2.9, OrcaSlicer 2.5, PrusaSlicer 2.7 and
 UltiMaker Cura 5.14 (December 2026; again with all five parts, bone, spine, cartilage,
-calcium and metal, with every part named and in place):
+calcium and metal, with every part named and in place; the discs and the spinal canal became parts of
+their own later, are written the same way, and haven't been opened in them yet):
   Bambu Studio  one object with named parts, but all on filament 1: it opens any 3MF
                 with Metadata/model_settings.config as a project and drops filament
                 choices made by other programs, so the user picks one per part. (Without
@@ -36,7 +37,7 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 
-# part names, colors and filament numbers (1 bone ivory, 2 cartilage and discs
+# part names, colors and filament numbers (1 bone ivory, 2 cartilage, discs and spinal canal
 # translucent yellow, 3 calcium red, 4 metal gray) are shared with the viewer's own 3MF download
 from .viewer import PART_STYLE, SLOTS
 # where the model's middle goes on the bed (mm): fits Bambu, Prusa and most 220 mm beds
@@ -66,7 +67,7 @@ def style(name: str) -> tuple:
 
 
 def usable(meshes: dict) -> dict:
-    """The parts worth saving, in bone/cartilage/calcium/metal order (empty parts left out)."""
+    """The parts worth saving, in the order of SLOTS (empty parts left out)."""
     order = [k for k in SLOTS if k in meshes] + [k for k in meshes if k not in SLOTS]
     return {k: meshes[k] for k in order
             if meshes[k] is not None and len(meshes[k].faces) > 0}
