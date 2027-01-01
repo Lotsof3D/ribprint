@@ -209,7 +209,9 @@ syndrome, looking at a model of their own body.
   out it goes, and which ribs an earlier try found. The check doesn't try a print set down with one side low: a rib can
   then come to lie on the raised middle, and a small child's print at life size can slip off on one side (the README says
   how a print sits right). A loose piece doesn't hang on the stand: it is no rib and no spine, only in the way. The words
-  on the base are only what was typed, never from the scan, and stay out of the report and the log (`NoStand.typed`). The
+  on the base are only what was typed, never from the scan, and stay out of the report and the log (`NoStand.typed`). They are
+  on the chest side, and the base goes forward from the balance point (`base_y`): with its middle right under it, the chest hung
+  out over the words and they looked as if they were on the back. A quarter of the base must stay behind that point. The
   shapes are distance fields. The print is let down on the field, but the files hold a surface cut
   from it, so that is cut finely wherever an edge runs aslant (`farthest_off` in the test: once it was 1.3 mm off). The
   arm must lie flat on the bed (an edge rounded with a field that holds the face's own distance once left its back 0.4 mm

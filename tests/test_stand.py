@@ -84,16 +84,24 @@ def refusal(fn):
     raise AssertionError("a stand was made")
 
 
-def away(surface, points, count=150_000, straight=False):
+def away(surface, points, count=150_000):
     """How far each point is from a closed surface, minus when inside it: measured on the finished surface (points spread
-    over it closely), not with the module's own formulas. straight: from the flat bit of surface that is nearest."""
+    over it closely), not with the module's own formulas."""
     at, face = trimesh.sample.sample_surface(surface, count, seed=0)
     d, i = cKDTree(at).query(points, k=8)
     out = np.einsum("ijk,ijk->ij", points[:, None] - at[i], surface.face_normals[face[i]])
-    if straight:
-        return out[:, 0]
     faced = np.argmax(np.abs(out) / np.maximum(d, 1e-9), axis=1)          # beside an edge, the side that faces the point tells
     return np.where(out[np.arange(len(out)), faced] < 0, -d[:, 0], d[:, 0])
+
+
+def room(surface, points):
+    """How far each point is from the nearest triangle, minus when behind it: exact, where tenths of a mm count, and slower."""
+    corners, out = surface.triangles, []
+    for p in points:
+        way = p - trimesh.triangles.closest_point(corners, np.broadcast_to(p, (len(corners), 3)))
+        far = np.linalg.norm(way, axis=1)
+        out.append(np.copysign(far.min(), way[far.argmin()] @ surface.face_normals[far.argmin()]))
+    return np.array(out)
 
 
 def distances(r, labels, rib, placed, scale, body=1.0):
@@ -239,11 +247,11 @@ def test_it_holds_the_print_by_its_top_ribs_only():
         foot = foot[(foot[:, 2] > f.foot + 0.2 * f.size) & (foot[:, 2] < f.thick - 1.0)]          # above its rounded lower edge
         pocket, (x, y, z) = base.copy(), base.triangles_center.T
         pocket.update_faces((np.abs(x) < 0.6 * f.size) & (np.abs(y + 0.5 * f.depth) < 0.6 * f.depth) & (z > 1.0))
-        room = away(pocket, foot, straight=True)
-        assert 0.08 < room.min() and abs(np.median(room) - 0.15) < 0.02 and room.max() < 0.22, (room.min(), room.max())
-        # it stands by itself: the print's balance point is well inside the base
+        free = room(pocket, foot)
+        assert 0.08 < free.min() and abs(np.median(free) - 0.15) < 0.02 and free.max() < 0.22, (free.min(), free.max())
+        # it stands by itself: see test_the_words_are_in_front for how far forward the base is
         side, middle = base.extents[0], r.turn @ single.center_mass + r.shift
-        assert np.abs(middle[:2] - base.bounds.mean(0)[:2]).max() < 0.15 * side and side > 0.6 * middle[2]
+        assert abs(middle[0]) < 0.05 * side and side > 0.6 * middle[2]
         # the words are on the front edge, in the base's own height
         assert np.isclose(words.bounds[0, 1], base.bounds[0, 1] - 0.8, atol=0.1), (words.bounds, base.bounds)
         assert words.bounds[0, 2] > 1.0 and words.bounds[1, 2] < base.bounds[1, 2] - 1.0
@@ -255,6 +263,21 @@ def test_it_holds_the_print_by_its_top_ribs_only():
         on_bed = flat.area_faces[(flat.face_normals[:, 2] < -0.95) & (flat.triangles_center[:, 2] < 0.05)].sum() / flat.area
         assert on_bed > 0.2 and prints_without_supports(flat) and prints_without_supports(base), on_bed
         assert np.allclose(flat.extents, r.report["arm_mm"], atol=0.06)
+
+
+def test_the_words_are_in_front():
+    """The words are on the side the chest is on, and that looks like the front: more of the base is in front of the post than
+    behind it. Right under the balance point, the base had the chest hanging out over the words, as if they were on the back.
+    But the print still stands well, a small one too: its balance point is over the middle half of the base."""
+    for labels, scale in ((LABELS, 0.55), (heavier()[0], 0.25)):
+        placed, single = prints(labels, scale)
+        r = stand.make(placed, single, scale, "Front")
+        base, words, post = r.parts["base"].bounds[:, 1], r.parts["words"].bounds[:, 1].mean(), (-r.sizes.depth, 0.0)
+        chest, spine = ((np.asarray(placed[n].vertices) @ r.turn.T + r.shift)[:, 1].mean() for n in ("cartilage", "spine"))
+        assert abs(words - base[0]) < 1.0 and chest < post[0] < post[1] < spine, (words, base, chest, spine)
+        assert post[0] - base[0] > 1.3 * (base[1] - post[1]), (base, post)
+        for m in (single, trimesh.util.concatenate(list(placed.values()))):
+            assert abs((r.turn @ m.center_mass + r.shift)[1] - base.mean()) < 0.27 * np.ptp(base), base
 
 
 def test_it_rests_on_the_whole_surface():
@@ -648,7 +671,7 @@ def test_words():
         side = stand._room_for(words, 14.0)
         assert tall(words, 0.8 * side - 2.0, 0.66 * 14.0)[0] > 0.9 * stand.MIN_LETTER_MM * (0.7 if words.islower() else 1.0), words
     # seen from the front they are the right way round and the right way up: the foot of an L is at the bottom right
-    v = stand._words(SimpleNamespace(side_mm=100.0, thick=18.0, balance=0.0), "L").vertices
+    v = stand._words(SimpleNamespace(side_mm=100.0, thick=18.0, base_y=0.0), "L").vertices
     foot, head = (v[np.abs(v[:, 2] - z) < 0.4, 0] for z in (v[:, 2].min(), v[:, 2].max()))
     assert foot.max() > head.max() + 1.0 and abs(foot.min() - head.min()) < 0.3, (foot.max(), head.max())
 

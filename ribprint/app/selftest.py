@@ -259,7 +259,7 @@ def run(report_path: str | None = None) -> int:
             # the letters on its base and the fit to the ribs use compiled code that must be packed in
             from types import SimpleNamespace
             from ribprint import stand
-            words = stand._words(SimpleNamespace(side_mm=100.0, thick=18.0, balance=0.0), "Self-test")
+            words = stand._words(SimpleNamespace(side_mm=100.0, thick=18.0, base_y=0.0), "Self-test")
             assert words.is_watertight and words.extents[0] > 20, words.extents
             *_, slope = stand._shelves([(np.array([0.0, -10.0]), np.array([5.0, 4.0]))] * 2)
             assert abs(slope - 0.1) < 1e-6, slope
