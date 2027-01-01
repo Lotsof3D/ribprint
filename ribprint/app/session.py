@@ -1533,6 +1533,29 @@ class Session:
                                   "print_warnings": report["print_warnings"]}
         self._run("exporting", work)
 
+    def save_scan(self, out_dir, report=None):
+        tlog.private(out_dir, "folder")
+        task = "saving the scan" if report is None else "saving the private report"
+
+        def work():
+            if self.scan is None:
+                raise ValueError("Open a scan first.")
+            self.progress(None, "Compressing the scan" if report is None else "Saving the report and scan")
+            try:
+                if report is None:
+                    path, note = scan_io.save_nrrd(self.scan, out_dir), ""
+                else:
+                    path, note = scan_io.save_private_report(self.scan, out_dir, tlog.scrub(report))
+            except Exception as e:
+                self.note(task + " failed", reason=tlog.scrub(str(e)))
+                raise
+            self.note(task + " finished")
+            msg = " ".join(filter(None, (f"Saved {os.path.basename(path)}.", note, scan_io.nrrd_notice(self.scan))))
+            self.log(msg)
+            self._own()["result"] = {"folder": out_dir, "message": msg}
+
+        self._run(task, work)
+
     def anonymize(self, out_dir):
         tlog.private(out_dir, "folder")
 

@@ -11,6 +11,14 @@
 html, body { margin:0; height:100%; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size:14px; color:var(--ink); background:var(--bg); }
 body { display:grid; grid-template-rows: auto 1fr auto; grid-template-columns: minmax(0, 1fr); height:100vh; }
 header { display:flex; align-items:center; gap:8px; padding:8px 12px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }
+#menus { display:flex; position:relative; }
+#menus button { border:0; background:transparent; padding:5px 8px; text-align:left; }
+#menus button:hover:not(:disabled), #menus button:focus-visible, #menus button[aria-expanded=true] { background:var(--on); }
+#menus [role=menu] { position:absolute; left:0; top:100%; z-index:7; padding:4px; background:var(--card);
+  border:1px solid var(--line); border-radius:7px; box-shadow:0 4px 14px #0002; width:max-content;
+  max-width:calc(100vw - 24px); max-height:70vh; overflow:auto; }
+#menus [role=menu] button { display:block; width:100%; padding:8px 10px; }
+#privateReport summary { margin-top:12px; cursor:pointer; color:var(--label); }
 .brand { font-size:16px; margin-right:6px; display:inline-flex; align-items:center; gap:7px; color:var(--brand); letter-spacing:.2px; }
 .brand img { display:block; }
 #folderPath { flex:1; min-width:180px; padding:6px 8px; border:1px solid var(--line); border-radius:7px; font:inherit; background:var(--field); color:var(--ink); }
@@ -133,7 +141,7 @@ body.page-view #btnFull, body.page-view #legend label, body.page-view #fixKey, b
 /* the side panel becomes a small card floating over the model, with only what works on the 3D model */
 body.page-view aside { position:absolute; right:12px; top:44px; z-index:3; width:270px; max-height:calc(100% - 56px);
   border:1px solid var(--line); border-radius:10px; box-shadow:0 8px 28px rgba(0,0,0,.45); padding:8px 12px 10px; }
-body.page-view #secFind, body.page-view #secRange, body.page-view .sliceOnly, body.page-view #btnAnon { display:none; }
+body.page-view #secFind, body.page-view #secRange, body.page-view .sliceOnly { display:none; }
 body.page-view #secExport { border-bottom:0; }
 body.page-view .viewOnly { display:block; }
 body.page-view #viewHead { display:flex; gap:6px; padding-bottom:6px; border-bottom:1px solid var(--line); }

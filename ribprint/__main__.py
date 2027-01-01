@@ -12,7 +12,9 @@ def main():
     p.add_argument("scan", help="DICOM folder (e.g. copied off the scan CD) or a .nrrd, .nii.gz or .mha file")
     p.add_argument("out", nargs="?", help="folder for the print files (3MF, STLs, viewer.html)")
     p.add_argument("--list", action="store_true", help="just list the series in the folder")
-    p.add_argument("--anonymize-to", help="write a copy of the scan with patient details removed, then stop")
+    copies = p.add_mutually_exclusive_group()
+    copies.add_argument("--nrrd-to", metavar="FOLDER", help="save the selected CT series as one compressed .nrrd")
+    copies.add_argument("--anonymize-to", help="write a copy of the scan with patient details removed, then stop")
     p.add_argument("--region", choices=["chest", "whole", "lower-ribs"], default="chest",
                    help="chest = the rib cage height with the spine (all of a chest CT, just the chest of a "
                         "whole-body scan); whole = everything scanned; lower-ribs = band around ribs 8-12")
@@ -52,15 +54,26 @@ def main():
         tlog.private(a.out, "folder")
     if a.anonymize_to:
         tlog.private(a.anonymize_to, "folder")
+    if a.nrrd_to:
+        tlog.private(a.nrrd_to, "folder")
     tlog.setup(track_run=False)
     tlog.logger.info("Command line: " + json.dumps({**{k: v for k, v in vars(a).items()
-                                                       if k not in ("scan", "out", "anonymize_to", "title")},
+                                                       if k not in ("scan", "out", "anonymize_to", "nrrd_to", "title")},
                                                     "stand": a.stand is not None}))      # never the words on it
 
     if a.list:
         for s in scan_io.list_series(a.scan):
             mark = "  (recommended, " + s["recommendation"] + ")" if s.get("recommendation") else ""
             print(f"{s['slices']:4d} slices  {s['modality']:3s} {s['slice_mm']:.1f} mm  {s['description']}{mark}")
+        return
+    if a.nrrd_to:
+        try:
+            with tlog.step("saving the scan"):
+                scan = scan_io.load_scan(a.scan)
+                f = scan_io.save_nrrd(scan, a.nrrd_to)
+        except (ValueError, OSError) as e:
+            p.error(str(e))
+        print(f"Saved {f}. {scan_io.nrrd_notice(scan)}")
         return
     if a.anonymize_to and scan_io.is_volume_file(a.scan):
         f = scan_io.anonymize_volume_file(a.scan, a.anonymize_to)

@@ -416,6 +416,9 @@ def make_handler(app: App):
                     return self._json({"ok": True})
                 if p == "/api/save_log":
                     return self._json({"file": S.save_log(data["folder"])})
+                if p in ("/api/nrrd", "/api/private_report"):
+                    S.save_scan(data["folder"], str(data["text"]) if p == "/api/private_report" else None)
+                    return self._json({"ok": True})
                 if p == "/api/anonymize":
                     S.anonymize(data["folder"])
                     return self._json({"ok": True})

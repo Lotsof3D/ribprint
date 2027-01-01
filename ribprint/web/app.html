@@ -13,6 +13,21 @@
 </head>
 <body>
 <header>
+  <nav id="menus" role="menubar" aria-label="Application">
+    <button id="fileButton" role="menuitem" aria-haspopup="menu" aria-expanded="false" aria-controls="fileMenu">File</button>
+    <div id="fileMenu" role="menu" aria-labelledby="fileButton" hidden>
+      <button role="menuitem" id="menuOpen">Open scan folder…</button>
+      <button role="menuitem" id="menuFile">Open scan file…</button>
+      <button role="menuitem" id="btnNrrd" disabled>Save scan as one file (.nrrd)…</button>
+      <button role="menuitem" id="btnAnon" disabled>Save scan copy without patient details…</button>
+      <button role="menuitem" id="menuQuit">Close ribprint</button>
+    </div>
+    <button id="helpButton" role="menuitem" aria-haspopup="menu" aria-expanded="false" aria-controls="helpMenu">Help</button>
+    <div id="helpMenu" role="menu" aria-labelledby="helpButton" hidden>
+      <button role="menuitem" id="btnReport">Troubleshooting report…</button>
+      <button role="menuitem" id="btnLog">Save log…</button>
+    </div>
+  </nav>
   <strong class="brand"><img src="/web/logo.svg" alt="" width="24" height="24">ribprint</strong>
   <nav class="pages" aria-label="Pages">
     <button id="tabScan" class="on" title="Open a scan, look at the slices and change the settings">Scan</button><button id="tabView" disabled title="The 3D model, full screen">3D model</button>
@@ -204,9 +219,6 @@
             leave your computer: the file holds the model and the title you typed above. Never attach the scan itself.</p>
         </div>
       </div>
-      <button id="btnAnon" class="wide" disabled>Save scan copy without patient details…</button>
-      <button id="btnLog" class="wide" title="A text file listing every step (open, find, paint, erase, delete, undo) with sizes and slice numbers, no patient details. Share it when reporting a problem.">Save a log of what was done…</button>
-      <button id="btnReport" class="wide" title="Everything needed to look into a problem (this computer, what was done, timings, errors), with no scan, pictures or patient details. You see all of it before it is copied or saved.">Troubleshooting report…</button>
     </section>
   </aside>
 
@@ -261,16 +273,24 @@
 
 <div id="report" hidden role="dialog" aria-modal="true" aria-labelledby="reportTitle"><div class="box">
   <h2 id="reportTitle">Troubleshooting report</h2>
-  <p>This is <b>everything</b> that will be copied or saved. Nothing is sent anywhere by ribprint: you choose where it goes.
+  <p>Report a crash, an error or a model that differs from the slices, including missing or wrong ribs or
+    cartilage. A report cannot fix thick slices, grain or details the scan did not capture.</p>
+  <p>Copy and Save as a file use only the text below. Nothing is sent anywhere by ribprint: you choose where it goes.
     It has no scan, no pictures and no patient details, and folder and file names are replaced with
     <code>&lt;scan&gt;</code>, <code>&lt;folder&gt;</code>, <code>~</code> and <code>&lt;path&gt;</code>.
     Please read it first, and remove anything you'd rather not share.</p>
   <p class="muted">To report a problem, open a new issue at github.com/Lotsof3D/ribprint/issues and paste the report
-    there, or drag the saved file in. Everything posted there is public.</p>
+    there, or drag the text file in. Everything posted there is public.</p>
   <textarea id="reportText" spellcheck="false" aria-label="The report"></textarea>
   <p id="reportNote" class="muted"></p>
   <div class="row2"><button id="btnReportCopy" class="primary">Copy</button><button id="btnReportSave">Save as a file…</button>
-    <button id="btnReportClose">Close</button></div></div></div>
+    <button id="btnReportClose">Close</button></div>
+  <details id="privateReport" hidden>
+    <summary>The maintainer asked for my scan</summary>
+    <p>This ZIP contains your scan with known patient details removed. Share it only privately with someone
+      you trust, never on a public GitHub issue.</p>
+    <button id="btnPrivateReport">Save report with my scan…</button>
+  </details></div></div>
 
 <div id="dialog" hidden><div class="box"><p id="dlgText"></p><input id="dlgInput" spellcheck="false">
   <div class="row2"><button id="dlgOk" class="primary">OK</button><button id="dlgCancel">Cancel</button></div></div></div>
