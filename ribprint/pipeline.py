@@ -11,6 +11,8 @@ Output files (all in millimeters, lined up with each other for multi-color print
   print_model.3mf all of the above in one file, as separate named, colored parts lined up in
                   place: open it in Bambu Studio / OrcaSlicer / PrusaSlicer / Cura and give each
                   part its own filament
+  stand.3mf, stand_arm.stl, stand_base.stl
+                  a display stand made to measure for the print, only when asked for (see stand.py)
   viewer.html     one-file 3D viewer to share: turn, zoom, hide parts, download the 3MF or STLs
   report.json     what was found, what was repaired, and places worth checking by hand
 """
@@ -33,7 +35,8 @@ def estimate_noise(hu: np.ndarray, body: np.ndarray, spacing) -> float:
 
 
 OUTPUT_FILES = tuple(n + ".stl" for n in ("bone", "spine", "cartilage", "calcium", "metal", "skin_metal",
-                                          "skin_markers", "all_parts")) + ("print_model.3mf", "viewer.html", "report.json")
+                                          "skin_markers", "all_parts", "stand_arm", "stand_base")) + (
+    "print_model.3mf", "stand.3mf", "viewer.html", "report.json")
 
 
 def _made_here(out_dir) -> list:
@@ -50,12 +53,13 @@ def check_output_folder(out_dir):
 
 
 def _whole_or_nothing(fn):
-    """Only into a folder without a model, and if saving fails, without leaving part of one."""
+    """Only into a folder without a model, and if saving fails, without leaving part of one. fn returns the report, and what
+    there is to do once all of the model is saved: from then on nothing takes the model's files away again."""
     @functools.wraps(fn)
     def run(scan_path, out_dir, *args, **kw):
         check_output_folder(out_dir)
         try:
-            return fn(scan_path, out_dir, *args, **kw)
+            report, extra = fn(scan_path, out_dir, *args, **kw)
         except BaseException:
             for name in _made_here(out_dir):     # none were there before, so these are this run's
                 try:
@@ -63,6 +67,8 @@ def _whole_or_nothing(fn):
                 except OSError:
                     kw.get("log", print)(f"Warning: couldn't remove the unfinished {name}. Don't print it.")
             raise
+        extra()
+        return report
     return run
 
 
@@ -71,13 +77,15 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
             z_range_mm: tuple | None = None, settings: seg.Settings | None = None,
             seeds_vox: list | None = None,
             scale: float = 1.0, smooth_iters: int = 15, make_viewer: bool = True,
-            viewer_title: str = "3D model from CT scan", log=print, fill_hollows: bool = False) -> dict:
+            viewer_title: str = "3D model from CT scan", log=print, fill_hollows: bool = False,
+            stand: str | None = None) -> dict:
     """region: 'chest' (the rib cage height, with the spine beside it: the whole scan for
     a chest CT, just the chest on a whole-body scan), 'whole' (everything scanned) or
     'lower-ribs' (a height band around ribs 8-12, with the spine at that height).
     z_range_mm: (bottom, top) in mm from the first slice, overrides the region.
     fill_hollows: save the one-color file with its sealed hollows filled in (off unless
-    asked for; the separate parts and the 3MF keep them: see mesh.fill_one_color)."""
+    asked for; the separate parts and the 3MF keep them: see mesh.fill_one_color).
+    stand: also save a display stand for the print, with these words on its base ("" for none)."""
     settings = settings or seg.Settings()
     scan = scan_io.load_scan(scan_path)
     log(f"Loaded {scan.modality} scan: {scan.hu.shape[0]} slices, {scan.shape_mm} mm")
@@ -204,4 +212,9 @@ def convert(scan_path: str, out_dir: str, region: str = "chest",
             "(listed in report.json)")
     with open(os.path.join(out_dir, "report.json"), "w") as f:
         json.dump(report, f, indent=2, default=float)
-    return report
+
+    def display_stand():
+        if stand is not None:
+            from . import stand as standlib
+            standlib.save(placed, single, scale, stand, out_dir, report, log)
+    return report, display_stand

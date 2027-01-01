@@ -43,7 +43,7 @@ function newPage(code) {
     open(b) { Object.assign(srv, { folder: b.folder, uid: b.series_uid, range: [0, 40], labels: false, model: null, exported: null, pick: "found" }); srv.version++; },
     find() { srv.labels = true; srv.kept = 2; srv.sealed = 3; srv.version++; },
     preview() { srv.model = { version: srv.now.version }; },
-    export(b) { srv.model = srv.now.old; srv.exported = srv.version; srv.job.result = { folder: b.folder + "/x", files: ["print_model.3mf"], model: srv.pick, turned_down: [] }; },
+    export(b) { srv.model = srv.now.old; srv.exported = srv.version; srv.job.result = { folder: b.folder + "/x", files: ["print_model.3mf"], model: srv.pick, turned_down: [], stand: srv.stand }; },
   };
   const TASK = { open: "opening the scan", find: "finding tissues", preview: "building the 3D preview", export: "exporting" };
   srv.finish = () => { const { path, body } = srv.now; finish[path](body); srv.now = null; srv.job.busy = false; };
@@ -177,6 +177,30 @@ const tests = {
     await p.step("open"); await p.until(() => p.srv.job.busy); await p.stop(); await p.idle();
     assert.deepEqual(named(), ["C:/second", "2a,2b", 0, false]);
     assert.equal(p.$("#printSkin").checked, false); assert.equal(p.$("#exportDone").hidden, true);
+  },
+  async "the display stand: only when asked for, with the words on screen, and chosen anew for each scan"(p) {
+    const type = (q, t) => { p.$(q).value = t; p.$(q).fire("input"); }, ask = on => { p.$("#makeStand").checked = on; p.$("#makeStand").fire("change"); };
+    const shown = () => [p.$("#makeStand").checked, p.$("#standWordsRow").hidden ? null : p.$("#standWords").value];
+    const sent = async stand => {
+      p.click("#btnExport"); await p.until(() => p.srv.job.busy && p.srv.now.path === "export");
+      const b = p.srv.now.body; p.srv.stand = stand; p.srv.finish(); await p.idle(); return [b.stand, b.stand_words];
+    };
+    type("#title", "My rib cage"); ask(true); assert.deepEqual(shown(), [true, "My rib cage"]);                // the title, until ...
+    type("#title", "My ribs"); assert.deepEqual(shown(), [true, "My ribs"]);
+    type("#standWords", "For the shelf"); type("#title", "Ribs"); assert.deepEqual(shown(), [true, "For the shelf"]);   // ... others are typed
+    assert.deepEqual(await sent({ made: true, note: "Saved a display stand." }), [true, "For the shelf"]);
+    assert.match(p.$("#exportDoneText").textContent, /Saved a display stand\.$/);
+    assert(p.$("#notice").hidden); await sent({ made: false, note: "No display stand was made: no room." });
+    assert.match(p.$("#exportDoneText").textContent, /No display stand was made: no room\.$/);               // said by the files, and where warnings go
+    assert.match(p.$("#noticeText").children.map(c => c.textContent).join(), /No display stand was made: no room\./); assert(!p.$("#notice").hidden);
+    await sent({ made: true, note: "Saved a display stand." });                                             // the box doesn't go on about the one before
+    assert(p.$("#notice").hidden); assert.match(p.$("#exportDoneText").textContent, /Saved a display stand\.$/);
+    // a scan that is opened and stopped again changes nothing here. One that opens starts anew
+    p.$("#folderPath").value = "C:/second"; p.click("#btnGo"); await p.until(() => p.srv.job.busy); assert.deepEqual(shown(), [false, null]);
+    await p.stop(); await p.idle(); assert.deepEqual(shown(), [true, "For the shelf"]);
+    await p.open("C:/second"); assert.deepEqual(shown(), [false, null]); assert.equal((await sent())[0], false);
+    ask(true); assert.deepEqual(shown(), [true, "Ribs"]);
+    ask(false); assert.deepEqual([shown(), (await sent())[0]], [[false, null], false]);
   },
   async "A: the last export's button comes back only with its model"(p) {
     p.exported(); p.click("#btnFind"); await p.until(() => p.srv.job.busy); await p.stop(); await p.idle();

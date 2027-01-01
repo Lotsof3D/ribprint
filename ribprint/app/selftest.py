@@ -255,6 +255,17 @@ def run(report_path: str | None = None) -> int:
             return f"{len(m.faces)} -> {len(small.faces)} faces"
         check("shrink a model for the viewer", decimate)
 
+        def display_stand():
+            # the letters on its base and the fit to the ribs use compiled code that must be packed in
+            from types import SimpleNamespace
+            from ribprint import stand
+            words = stand._words(SimpleNamespace(side_mm=100.0, thick=18.0, balance=0.0), "Self-test")
+            assert words.is_watertight and words.extents[0] > 20, words.extents
+            *_, slope = stand._shelves([(np.array([0.0, -10.0]), np.array([5.0, 4.0]))] * 2)
+            assert abs(slope - 0.1) < 1e-6, slope
+            return f"letters with {len(words.faces)} triangles"
+        check("display stand", display_stand)
+
         def anonymize():
             from ribprint import scan_io
             n = scan_io.anonymize_dicom_folder(scan_dir, anon_dir)

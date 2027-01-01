@@ -17,7 +17,7 @@ sys.path.insert(0, SPECPATH)
 import collect_licenses
 datas += [(collect_licenses.write(ROOT, os.path.join(ROOT, "build", "about", "licenses.txt")), os.path.join("ribprint", "web"))]
 hidden = ["tkinter", "tkinter.filedialog", "tkinter.messagebox", "skimage.measure", "skimage.morphology", "skimage.segmentation", "fast_simplification",
-          "scipy.spatial", "scipy.ndimage", "scipy.sparse", "scipy.sparse.csgraph", "SimpleITK", "pydicom", "webview", "ribprint.app.selftest"]
+          "scipy.spatial", "scipy.ndimage", "scipy.optimize", "scipy.sparse", "scipy.sparse.csgraph", "PIL.ImageFont", "PIL.ImageDraw", "SimpleITK", "pydicom", "webview", "ribprint.app.selftest"]
 
 a = Analysis(
     [os.path.join(SPECPATH, "ribprint_launcher.py")],
