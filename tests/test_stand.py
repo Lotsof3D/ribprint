@@ -268,9 +268,10 @@ def test_it_holds_the_print_by_its_top_ribs_only():
 def test_the_words_are_in_front():
     """The words are on the side the chest is on, and that looks like the front: more of the base is in front of the post than
     behind it. Right under the balance point, the base had the chest hanging out over the words, as if they were on the back.
-    But the print still stands well: its balance point is over the middle half of the base."""
-    for placed, single in (prints(LABELS, 0.55), prints(heavier()[0], 0.55)):
-        r = stand.make(placed, single, 0.55, "Front")
+    But the print still stands well, a small one too: its balance point is over the middle half of the base."""
+    for labels, scale in ((LABELS, 0.55), (heavier()[0], 0.25)):
+        placed, single = prints(labels, scale)
+        r = stand.make(placed, single, scale, "Front")
         base, words, post = r.parts["base"].bounds[:, 1], r.parts["words"].bounds[:, 1].mean(), (-r.sizes.depth, 0.0)
         chest, spine = ((np.asarray(placed[n].vertices) @ r.turn.T + r.shift)[:, 1].mean() for n in ("cartilage", "spine"))
         assert abs(words - base[0]) < 1.0 and chest < post[0] < post[1] < spine, (words, base, chest, spine)
