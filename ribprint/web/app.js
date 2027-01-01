@@ -127,11 +127,12 @@ function enable() {
   $("#fixKey").hidden = !(lab && $("#c_fixes").checked);
   if (!lab) dropSize();
   updatePrintSize();
-  for (const id of ["#btnOpen", "#btnOpenFile", "#btnGo", "#series"]) $(id).disabled = !idle;
+  for (const id of ["#btnOpen", "#btnOpenFile", "#menuOpen", "#menuFile", "#btnGo", "#series"]) $(id).disabled = !idle;
   $("#processing").disabled = !idle;
   updateSearchControls();
   $("#btnFind").disabled = !open || !idle;
-  $("#btnAnon").disabled = !open || !idle;
+  $("#btnAnon").disabled = $("#btnNrrd").disabled = !open || !idle;
+  $("#privateReport").hidden = !open || !idle;
   $("#btnInspect").disabled = !lab || !idle;
   if (!idle || !lab) clearProbe();
   for (const id of ["#btnPreview", "#btnExport", "#btnUndo", "#btnClear", "#btnSpecks"]) $(id).disabled = !lab || !idle;
@@ -197,9 +198,12 @@ const TASKS = {
   "finding tissues": ["Finding bone and cartilage", "usually 2 to 10 minutes, longer for detailed scans or older computers"],
   "building the 3D preview": ["Building the 3D model", "usually under a minute"],
   "exporting": ["Making the print files", "usually 1 to 3 minutes"],
+  "saving the scan": ["Saving the scan as one file", "compressing the pictures"],
+  "saving the private report": ["Saving the private report with your scan", "compressing the pictures"],
   "making an anonymous copy": ["Copying the scan without patient details", "usually under a minute"],
 };
 const TASK_OF = { open: "opening the scan", find: "finding tissues", preview: "building the 3D preview",
+  nrrd: "saving the scan", private_report: "saving the private report",
   export: "exporting", anonymize: "making an anonymous copy" };
 const NEXT = { find: "find bone and cartilage", preview: "build the 3D model" };
 let polling = false;
@@ -435,7 +439,10 @@ async function start(path, body) {
   if (path === "preview") dropRebuild();     // this is that rebuild
   jobSizeGen = sizeGen;
   try { await api(path, typeof body === "function" ? body() : body); } catch (e) {
-    if (e.busy) return waitForJob();   // something else is still running: wait for that
+    if (e.busy) {                      // something else is still running: wait for that
+      await waitForJob();
+      return path === "nrrd" || path === "private_report" ? start(path, body) : undefined;   // never drop a save unsaid
+    }
     chain = []; showProblem("Could not start: " + ((TASKS[TASK_OF[path]] || [path])[0]).toLowerCase(), e.message);
     setBusy(false); return;
   }
@@ -493,6 +500,13 @@ async function afterJob(s) {
       ? `3D model built, ${asFound() ? "as found" : "with the automatic fixes"}. Check thin walls and gaps on the original slices before printing.` + (r.left_out ? " " + r.left_out : "")
       : "The model changed while the 3D preview was being built, so it doesn't show your latest changes. Press “Update 3D preview” again."));
     st.summary = "";
+  } else if (s.task === "saving the scan" || s.task === "saving the private report") {
+    setLog(s.result.message);
+    if ($("#notice").hidden) showNotice([]);
+    const saved = document.createElement("p");
+    saved.textContent = s.result.message;
+    $("#noticeText").append(saved);
+    $("#notice").hidden = false;
   } else if (s.task === "making an anonymous copy") {
     setLog(s.result && s.result.message ? s.result.message : "Made the copy without patient details.");
     if (s.result && s.result.skipped) showNotice([s.result.skipped]);
@@ -1397,6 +1411,63 @@ $("#btnExport").onclick = async () => {
                                 stand: $("#makeStand").checked, stand_words: $("#standWords").value,
                                 title: $("#title").value, scale: +$("#s_scale").value / 100 });
 };
+// File and Help use the same actions as the main buttons.
+const menuBar = $("#menus");
+const menus = [
+  { button: $("#fileButton"), panel: $("#fileMenu"),
+    items: [$("#menuOpen"), $("#menuFile"), $("#btnNrrd"), $("#btnAnon"), $("#menuQuit")] },
+  { button: $("#helpButton"), panel: $("#helpMenu"), items: [$("#btnReport"), $("#btnLog")] },
+];
+let activeMenu = null;
+function closeMenu(restore = true) {
+  if (!activeMenu) return;
+  const { button, panel } = activeMenu;
+  activeMenu = null;
+  panel.hidden = true;
+  button.setAttribute("aria-expanded", "false");
+  if (restore) button.focus();
+}
+function openMenu(menu, last = false) {
+  closeMenu(false);
+  activeMenu = menu;
+  menu.panel.hidden = false;
+  menu.button.setAttribute("aria-expanded", "true");
+  const enabled = menu.items.filter(b => !b.disabled);
+  enabled[last ? enabled.length - 1 : 0].focus();
+}
+for (const menu of menus) {
+  menu.button.onclick = () => activeMenu === menu ? closeMenu() : openMenu(menu);
+  menu.panel.addEventListener("click", e => { if (menu.items.includes(e.target)) closeMenu(); }, true);
+  for (const item of menu.items) item.tabIndex = -1;
+}
+menuBar.onkeydown = e => {
+  const menu = menus.find(m => m.button === e.target) || activeMenu;
+  if (!menu) return;
+  if (e.key === "Tab") { closeMenu(); return; }
+  if (e.key === "Escape") closeMenu();
+  else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    const other = menus.find(m => m !== menu);
+    if (activeMenu) openMenu(other); else other.button.focus();
+  } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    const up = e.key === "ArrowUp";
+    if (!activeMenu) openMenu(menu, up);
+    else {
+      const items = menu.items.filter(b => !b.disabled);
+      items[(items.indexOf(e.target) + (up ? -1 : 1) + items.length) % items.length].focus();
+    }
+  } else return;   // native buttons handle Enter and Space
+  e.preventDefault();
+  e.stopPropagation();
+};
+document.addEventListener("click", e => { if (activeMenu && !menuBar.contains(e.target)) closeMenu(false); });
+$("#menuOpen").onclick = () => $("#btnOpen").click();
+$("#menuFile").onclick = () => $("#btnOpenFile").click();
+$("#menuQuit").onclick = () => $("#btnQuit").click();
+
+$("#btnNrrd").onclick = async () => {
+  const folder = await chooseFolder("Choose where to save your scan as one .nrrd file");
+  if (folder) start("nrrd", { folder });
+};
 $("#btnAnon").onclick = async () => {
   const folder = await chooseFolder("Choose an EMPTY folder for the copy without patient details");
   if (folder) start("anonymize", { folder });
@@ -1575,23 +1646,27 @@ window.addEventListener("unhandledrejection", e => logPageError("Unhandled: " + 
     scale: String(window.devicePixelRatio || 1), webgl }).catch(() => {});
 })();
 
-async function openReport() {
+// failed: opened from the error box or after a crash, when the scan is most likely needed too
+async function openReport(failed) {
   $("#crashNote").hidden = true;
+  $("#privateReport").open = failed === true;
+  $("#btnPrivateReport").disabled = true;
   $("#report").hidden = false;
   const t = $("#reportText"); t.value = "Putting the report together…"; $("#reportNote").textContent = "";
   try {
     const r = await api("report");
     t.value = r.text;
+    $("#btnPrivateReport").disabled = false;
     $("#reportNote").textContent = r.too_long_to_paste
-      ? "This report is too long to paste into a GitHub issue. Save it as a file, then drag the file into the issue."
+      ? "This report is too long to paste into a GitHub issue. Save it as a text file, then drag the text file into the issue."
       : `${r.text.split("\n").length} lines.`;
     api("forget_last_run", {}).catch(() => {});
   } catch (e) { t.value = "Couldn't make the report: " + e.message; }
   t.scrollTop = 0; $("#btnReportCopy").focus();
 }
 $("#btnReport").onclick = openReport;
-$("#btnProblemReport").onclick = openReport;
-$("#btnCrashReport").onclick = openReport;
+$("#btnProblemReport").onclick = () => openReport(true);
+$("#btnCrashReport").onclick = () => openReport(true);
 $("#btnCrashClose").onclick = () => { $("#crashNote").hidden = true; api("forget_last_run", {}).catch(() => {}); };
 $("#btnReportClose").onclick = () => { $("#report").hidden = true; };
 $("#report").onclick = e => { if (e.target.id === "report") $("#btnReportClose").click(); };
@@ -1605,6 +1680,16 @@ $("#btnReportCopy").onclick = async () => {
   if (!ok) { t.focus(); t.select(); try { ok = document.execCommand("copy"); } catch (_) { ok = false; } }
   $("#reportNote").textContent = ok ? "Copied. Paste it into the GitHub issue (Ctrl+V, or Cmd+V on a Mac)."
                                     : "Couldn't copy by itself: click in the report, select all (Ctrl+A), then copy (Ctrl+C).";
+};
+$("#btnPrivateReport").onclick = async () => {
+  $("#report").hidden = true;   // the browser's path prompt needs to be in front
+  const folder = await chooseFolder("Choose where to save the private ZIP containing your scan");
+  if (!folder) { $("#report").hidden = false; return; }
+  await start("private_report", { folder, text: $("#reportText").value });
+  if ($("#work").classList.contains("err")) {   // back to the report as edited: a new one would bring back what was removed
+    $("#reportNote").textContent = "Not saved: " + $("#workStep").textContent;
+    $("#report").hidden = false;
+  }
 };
 $("#btnReportSave").onclick = async () => {
   const folder = await chooseFolder("Choose where to save the troubleshooting report");

@@ -2700,6 +2700,16 @@ def test_troubleshooting_log_keeps_patient_details_out():
                 assert _api(base, key, "undo", {})["undone"]
                 _api(base, key, "export", {"folder": out, "title": "Jane Testpatient model"})
                 _wait_http(base, key)
+                for action in ("nrrd", "private_report"):
+                    assert _api(base, key, action, {"folder": out, "text": "edited"})["ok"]
+                    _wait_http(base, key)
+                assert _api(base, key, "nrrd", {"folder": out})["ok"]
+                while _api(base, key, "status")["busy"]:
+                    time.sleep(0.1)
+                assert "already exists" in _api(base, key, "status")["error"]
+                history = app.session.log_text()
+                assert "saving the private report finished" in history and "saving the scan failed" in history
+                assert "already exists" in history and out not in history
                 # failures are logged with what went wrong, but not where
                 bad = os.path.join(home, "Desktop", "DOE JANE missing scan")
                 _api(base, key, "open", {"folder": bad})
@@ -2725,6 +2735,8 @@ def test_troubleshooting_log_keeps_patient_details_out():
             for want in ("Computer:", "Scan:", "spacing_mm", "DICOM series: CHEST WO", "Settings:",
                          "Step finished: finding tissues", "Step finished: exporting", "Model: painted cartilage",
                          "Model: erased", "Model: undo", "cartilage +", "memory now", "Print files:",
+                         "Step finished: saving the scan", "Step finished: saving the private report",
+                         "Step failed: saving the scan", "already exists",
                          "Step failed: opening the scan", "Error in the app page", "<scan>", "<folder>",
                          "== report.json of the last export =="):
                 assert want in log, want
@@ -3227,6 +3239,122 @@ def test_series_split_over_folders_is_whole():
             assert scan.hu[:, 0, 0].tolist() == z and scan.spacing[0] == 2.0 and not scan.warnings
 
 
+def test_private_scan_copies():
+    import zipfile
+    from pathlib import Path
+    from unittest.mock import patch
+    from ribprint import scan_io, tlog, __main__ as cli
+    with tempfile.TemporaryDirectory() as tmp:
+        src, out = Path(tmp) / "source", Path(tmp) / "DOE JANE"
+        uid = "1.2.345.6789"
+        _tiny_series(src, [0, 2, 4], uid, PatientName="DOE^JANE", PatientID="FAKE12345",
+                     PatientBirthDate="19800101", SeriesDescription="CHEST DOE JANE", RescaleSlope=0.125,
+                     ImageOrientationPatient=[0.8, 0.6, 0, -0.6, 0.8, 0])
+        _tiny_series(src, [10, 12, 14, 16], "1.2.3.8", first=10)
+        s = Session()
+        s.open(str(src), uid); wait(s)
+        with patch.object(s, "_find", side_effect=RuntimeError("search failed")):
+            s.find_tissues({})
+            while s.job["busy"]:
+                time.sleep(0.01)
+            assert "search failed" in s.job["error"]
+        s.save_scan(str(out), "edited report " + str(out)); wait(s)
+        archive, = out.iterdir()
+        assert archive.name in s.job["result"]["message"]
+        with zipfile.ZipFile(archive) as z:
+            assert set(z.namelist()) == {"README.txt", "report.txt", "scan.nrrd",
+                                         *(f"DICOM/slice_{i:05d}.dcm" for i in range(3))}
+            assert z.read("report.txt").startswith(b"edited report")
+            for name in z.namelist():
+                for secret in (b"DOE", b"JANE", b"FAKE12345", b"19800101", uid.encode()):
+                    assert secret not in name.encode() + z.read(name)
+            z.extractall(out)
+        for file in (out / "scan.nrrd", out / "DICOM"):
+            reopened = scan_io.load_scan(str(file))
+            assert np.array_equal(reopened.hu, s.scan.hu)
+            assert reopened.hu[1, 0, 0] == 0.25
+            assert reopened.direction == s.scan.direction and reopened.spacing == s.scan.spacing
+        plain = tlog.save_report(str(out), "edited report")
+        assert Path(plain).read_text() == "edited report"
+        before = archive.read_bytes()
+        with np.testing.assert_raises(FileExistsError):
+            scan_io.save_private_report(s.scan, out, "")
+        assert archive.read_bytes() == before
+        failed = Path(tmp) / "copy-destination"
+        with patch.object(scan_io.os, "replace", side_effect=OSError("disk full")):
+            with np.testing.assert_raises(OSError):
+                scan_io.save_private_report(s.scan, failed, "")
+            with np.testing.assert_raises(OSError):
+                scan_io.save_nrrd(s.scan, failed)
+        assert not list(failed.iterdir())
+        s.save_scan(str(out)); wait(s)
+        copy = out / "CHEST.nrrd"
+        assert copy.name in s.job["result"]["message"]
+        before = copy.read_bytes()
+        with np.testing.assert_raises(FileExistsError):
+            scan_io.save_nrrd(s.scan, out)
+        assert copy.read_bytes() == before
+        with patch.object(sys, "argv", ["ribprint", str(src), "--nrrd-to", str(failed)]), patch.object(tlog, "setup"):
+            cli.main()
+        assert np.array_equal(scan_io.load_scan(str(failed / "CHEST.nrrd")).hu, scan_io.load_scan(str(src)).hu)
+        (src / "0001.dcm").unlink()
+        partial, note = scan_io.save_private_report(s.scan, Path(tmp) / "partial", "")
+        with zipfile.ZipFile(partial) as z:
+            assert "incomplete" in note and note.encode() in z.read("README.txt")
+        # a copied file is a new one on the disk, but still the same slice; another scan's is not
+        two = src / "0002.dcm"
+        raw, when = two.read_bytes(), two.stat().st_mtime_ns
+        two.unlink(); two.write_bytes(raw); os.utime(two, ns=(when, when))
+        assert "Only 2 of 3" in scan_io.save_private_report(s.scan, Path(tmp) / "same", "")[1]
+        os.utime(two, ns=(when + 10**9, when + 10**9))
+        assert "Only 1 of 3" in scan_io.save_private_report(s.scan, Path(tmp) / "changed", "")[1]
+        s.open(str(copy)); wait(s)
+        s.save_scan(str(failed), "single file"); wait(s)
+        with zipfile.ZipFile(failed / archive.name) as z:
+            assert set(z.namelist()) == {"README.txt", "report.txt", "scan.nrrd"}
+
+
+def test_saved_scan_says_which_warnings_it_loses():
+    import contextlib, io, zipfile
+    from unittest.mock import patch
+    from ribprint import scan_io, tlog, __main__ as cli
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "src")
+        _tiny_series(src, [0, 2, 4, 20, 22], "1.2.3.4")
+        s = Session()
+        s.open(src); wait(s)
+        lost, = s.scan.warnings
+        s.save_scan(os.path.join(tmp, "a")); wait(s)
+        assert lost in s.job["result"]["message"]
+        path, _ = scan_io.save_private_report(s.scan, tmp, "")
+        with zipfile.ZipFile(path) as z:
+            assert lost in z.read("README.txt").decode()
+        said = io.StringIO()
+        with patch.object(sys, "argv", ["ribprint", src, "--nrrd-to", os.path.join(tmp, "b")]), \
+                patch.object(tlog, "setup"), contextlib.redirect_stdout(said):
+            cli.main()
+        assert lost in said.getvalue()
+
+
+def test_unsafe_scan_copies_refused():
+    from ribprint import scan_io
+    with tempfile.TemporaryDirectory() as tmp:
+        src, out = os.path.join(tmp, "src"), os.path.join(tmp, "out")
+        for tags in ({"BurnedInAnnotation": "YES"}, {"SeriesDescription": "SCREENSHOT"}, {"Modality": "MR"}):
+            _tiny_series(src, [0, 2, 4], "1.2.3.4", **({"Modality": "MR"} if "Modality" in tags else {}))
+            _tiny_series(src, [6], "1.2.3.4", first=3, **tags)
+            scan = scan_io.load_scan(src)
+            with np.testing.assert_raises(ValueError):
+                scan_io.save_nrrd(scan, out)
+            with np.testing.assert_raises(ValueError):
+                scan_io.save_private_report(scan, out, "")
+            assert os.listdir(out) == []
+        color = scan_io.Scan(hu=np.zeros((3, 4, 4, 3), np.float32), spacing=(1, 1, 1), origin=(0, 0, 0))
+        with np.testing.assert_raises(ValueError):
+            scan_io.save_nrrd(color, out)
+        assert os.listdir(out) == []
+
+
 def test_anonymous_copy_blanks_all_patient_fields():
     import pydicom
     from ribprint import scan_io
@@ -3335,6 +3463,9 @@ if __name__ == "__main__":
     test_missing_slices_are_said()
     test_tilted_scan_is_said()
     test_series_split_over_folders_is_whole()
+    test_private_scan_copies()
+    test_saved_scan_says_which_warnings_it_loses()
+    test_unsafe_scan_copies_refused()
     test_anonymous_copy_blanks_all_patient_fields()
     test_failed_export_leaves_nothing_behind()
     test_command_line_never_mixes_models()

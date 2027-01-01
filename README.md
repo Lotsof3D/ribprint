@@ -47,7 +47,7 @@ These links always give the newest test build (all the files are on the
 The app takes 10 to 20 seconds to open, because it unpacks itself first. Double-click
 it only once. Everything runs on your computer; scans are never uploaded.
 
-If something goes wrong, press **Troubleshooting report…** (step 4, or the button in
+If something goes wrong, choose **Help → Troubleshooting report…** (or the button in
 the error box) and see [Reporting a problem](#reporting-a-problem). If the app won't
 start at all, the troubleshooting log says why:
 Windows `%LOCALAPPDATA%\ribprint\ribprint-log.txt`,
@@ -55,6 +55,10 @@ Mac `~/Library/Logs/ribprint/ribprint-log.txt`,
 Linux `~/.cache/ribprint/ribprint-log.txt`.
 
 ## Reporting a problem
+Please report crashes, errors and models that disagree with the slices, including
+missing or wrong ribs or cartilage. A report cannot fix thick slices, grain or details
+the scan did not capture.
+
 ribprint keeps a troubleshooting log on your computer. It records the app version, the
 kind of computer (system, processor, memory), the scan's size and spacing, the settings,
 how long each step took and how much memory it used, every paint, erase, delete
@@ -63,9 +67,9 @@ details. It is capped at about 6 MB (the oldest part is dropped first). If ribpr
 crashes in a way Python can't catch, it records what it can and offers a report the next
 time it starts.
 
-**Troubleshooting report…** puts that together with the last export's report.json and
+**Help → Troubleshooting report…** puts that together with the last export's report.json and
 shows you **all of it** before anything is copied or saved. ribprint never sends it
-anywhere. Paste it (or drag the saved file) into a
+anywhere. For a public issue, use only **Copy** or **Save as a file…** and add the text report to a
 [new issue](https://github.com/Lotsof3D/ribprint/issues/new/choose).
 
 The log never holds patient names, IDs, dates, scan header details or pictures. Folder
@@ -73,6 +77,12 @@ and file names are replaced with `<scan>`, `<folder>`, `~` (your home folder) an
 `<path>`, because they often contain names. A test plants a fake patient everywhere a
 detail could slip in and fails if any of it shows up. Still, read the report before you
 share it: everything posted on GitHub is public.
+
+If the maintainer asks for the scan, expand **The maintainer asked for my scan**
+and choose **Save report with my scan…**. The private ZIP includes the edited report,
+the open series as one compressed NRRD, and cleaned DICOM files for that series
+when available. **This is still your scan. Share it only privately with someone
+you trust, never on a public GitHub issue.**
 
 ## What you get
 
@@ -266,11 +276,17 @@ about both models.
 - **Contrast dye in the bowel** and loose bits deep in the belly are left out, and so
   are the shoulder blades, collar bones and arm bones (unless you ask to keep them).
 - **Patient details** (name, birth date, ID, hospital) are never copied into any
-  output. `--anonymize-to` (or the app's "copy without patient details") makes a cleaned
+  output. `--anonymize-to` (or **File → Save scan copy without patient details…**) makes a cleaned
   copy of a scan for sharing: names, dates, free text, overlays and the hospital's ID
   numbers are removed everywhere in each file, and files that can't be cleaned safely
   (the CD's DICOMDIR index, screenshots and dose reports that can show the name in the
   picture itself) are left out. It tells you how many it left out.
+- **File → Save scan as one file (.nrrd)…** saves the open CT pictures without the
+  original header. Use **Open scan file…** to reopen them. ribprint treats NRRD as CT,
+  so it refuses this export for known non-CT scans. Warnings about missing slices,
+  scanner tilt and non-CT scans do not carry over. For trouble reading DICOM files,
+  use the cleaned DICOM copy. Share scans only privately with someone you trust,
+  never on a public GitHub issue.
 
 ### The spinal canal is filled in
 
@@ -479,7 +495,7 @@ above). There is nothing to install first. Then:
    own piece, so deleting it never takes the found cartilage or bone it touches.
    Ctrl+Z brings it back. Delete modes switch off when you change page, so a click
    meant to look around never deletes anything.
-   **Save a log of what was done** (step 4) writes a text file listing every step
+   **Help → Save log…** writes a text file listing every step
    (open, find, paint, erase, delete, undo) with sizes and slice numbers and no
    patient details. Attach it when you report a problem.
    **Remove loose cartilage specks** clears tiny cartilage bits that touch no bone.
@@ -490,7 +506,8 @@ above). There is nothing to install first. Then:
    (`print_model.3mf` with every part named and colored, the STLs and viewer.html). Each
    export goes into a new folder of its own inside the folder you pick, named after the
    title and the date and time (for example `3D model from CT scan 2026-12-13 19-30`),
-   so several exports never mix or overwrite each other. Or save a copy of the scan without patient details to send to someone.
+   so several exports never mix or overwrite each other. To send someone the scan itself, use
+   **File → Save scan copy without patient details…**.
    Above the preview button you choose the model: **As found**, which every scan starts
    with, or **With the automatic fixes**, which usually prints more reliably (see
    [See what the fixes did](#see-what-the-fixes-did)). The export button, the message
@@ -564,6 +581,7 @@ Useful options:
 - `--stand "..."`: also save a display stand for the print at this `--scale`, with these words
   on its base (or `--stand` by itself, after the two folders, for none)
 - `--title "..."`: title shown in the viewer
+- `--nrrd-to FOLDER`: save the selected CT series as one compressed NRRD, then stop
 - `--anonymize-to FOLDER`: write a copy of the scan with patient details removed, then stop
 
 ## What it has been tested on

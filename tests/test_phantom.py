@@ -83,6 +83,23 @@ def test_files_and_privacy():
         make_phantom.write_dicom(vol, src)
         scan = scan_io.load_scan(src)
         assert "PatientName" in scan.phi_found
+        import pydicom
+        ds = pydicom.dcmread(os.path.join(src, os.listdir(src)[0]))
+        path = scan_io.save_nrrd(scan, tmp)
+        assert os.path.basename(path) == "CHEST.nrrd"
+        with open(path, "rb") as f:
+            header = f.read(4096).split(b"\n\n", 1)[0].decode("ascii")
+        assert "encoding: gzip" in header and "type: short" in header
+        assert [line.split(":")[0] for line in header.splitlines()] == [
+            "NRRD0005", "type", "dimension", "space", "sizes", "space directions",
+            "space origin", "endian", "encoding"]
+        for secret in (ds.PatientName, ds.PatientID, ds.PatientBirthDate, ds.SeriesInstanceUID,
+                       ds.StudyInstanceUID, ds.SOPInstanceUID, ds.SeriesDescription, src):
+            assert str(secret) not in header + os.path.basename(path)
+        reopened = scan_io.load_scan(path)
+        assert np.array_equal(reopened.hu, scan.hu)
+        assert reopened.spacing == scan.spacing and reopened.origin == scan.origin
+        assert reopened.direction == scan.direction
         out = os.path.join(tmp, "out")
         rep = pipeline.convert(src, out, region="whole", log=lambda *a: None)
         for name in ("bone", "spine", "cartilage", "discs", "calcium"):

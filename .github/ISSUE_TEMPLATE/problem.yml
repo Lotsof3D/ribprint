@@ -24,8 +24,8 @@ body:
     attributes:
       label: Troubleshooting report (if you can)
       description: |
-        In ribprint, press **Troubleshooting report…** (in step 4, or in the error box), read it, then press **Copy** and paste it here.
-        If it's too long to paste, save it as a file and drag the file in here. It has no scan or patient details,
+        In ribprint, choose **Help → Troubleshooting report…** (or the button in the error box), read it, then press **Copy** and paste it here.
+        If it's too long to paste, press **Save as a file…** and drag that .txt file in here. Never attach the ZIP with your scan or a .nrrd file. The text report has no scan or patient details,
         and folder names are replaced with <scan>, <folder> and ~, but please read it first.
       render: text
   - type: input

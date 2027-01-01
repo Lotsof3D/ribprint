@@ -6,8 +6,13 @@ Spacing is (z, y, x) in millimeters.
 """
 from __future__ import annotations
 
+import gzip
+import io
 import os
 import re
+import tempfile
+import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,6 +50,9 @@ class Scan:
     description: str = ""
     phi_found: list = field(default_factory=list)  # names of PHI tags that were present (values never kept)
     warnings: list = field(default_factory=list)   # plain words on slices that are missing or unevenly spaced
+    direction: tuple = (1., 0., 0., 0., 1., 0., 0., 0., 1.)
+    copy_blocked: bool = False
+    dicom_sources: list = field(default_factory=list, repr=False)
 
     @property
     def shape_mm(self):
@@ -371,6 +379,8 @@ def load_scan(path: str, series_uid: str | None = None, progress=None) -> Scan:
         path, series_uid = series_uid[len(FILE_PREFIX):], None
     p = Path(path)
     phi, modality, desc, warnings = [], "CT", "", []
+    dicom_sources = []
+    copy_blocked = False
     if p.is_dir():
         if series_uid:
             places = _series_folders(path).get(series_uid)
@@ -384,6 +394,19 @@ def load_scan(path: str, series_uid: str | None = None, progress=None) -> Scan:
         modality = str(getattr(ds, "Modality", "CT")) or "CT"
         desc = str(getattr(ds, "SeriesDescription", ""))
         warnings = slice_warnings(files)
+        # Remember the decision for these exact slices, even if the CD is removed.
+        for f in files:
+            check()
+            try:
+                header = pydicom.dcmread(f, defer_size=1024, specific_tags=[
+                    "SOPClassUID", "SOPInstanceUID", "BurnedInAnnotation", "ImageType", "SeriesDescription",
+                    "DirectoryRecordSequence", "PixelData"])
+                copy_blocked = bool(_skip_reason(header, os.path.basename(f)))
+                dicom_sources.append((f, _file_mark(f, header)))
+            except Exception:
+                copy_blocked = True
+            if copy_blocked:
+                break
         r = sitk.ImageSeriesReader()
         r.SetFileNames(files)
         img = _read_watched(r, progress)   # applies RescaleSlope/Intercept -> HU for CT
@@ -399,7 +422,133 @@ def load_scan(path: str, series_uid: str | None = None, progress=None) -> Scan:
     arr = sitk.GetArrayFromImage(img).astype(np.float32)  # (z, y, x)
     sx, sy, sz = img.GetSpacing()
     return Scan(hu=arr, spacing=(sz, sy, sx), origin=img.GetOrigin(),
+                direction=img.GetDirection(), copy_blocked=copy_blocked, dicom_sources=dicom_sources,
                 modality=modality, description=desc, phi_found=phi, warnings=warnings)
+
+
+NRRD_NOTICE = ("This is still your scan. Share it only privately with someone you trust, "
+               "never on a public GitHub issue.")
+
+
+def nrrd_notice(scan):
+    """What to say of a saved .nrrd. It can't hold the warnings about this scan's slices, so
+    opened again it looks sound: they are said here."""
+    lost = ("The .nrrd file does not carry these warnings about this scan: " + " ".join(scan.warnings) + " "
+            if scan.warnings else "")
+    return lost + NRRD_NOTICE
+
+
+def _file_mark(path, ds):
+    """Tells whether a slice's file is still the one that was opened (another CD can use the same
+    names). No inode: USB sticks and network folders can give a file a new one at any time."""
+    now = os.stat(path)
+    return now.st_size, now.st_mtime_ns, str(getattr(ds, "SOPInstanceUID", ""))
+
+
+def _write_nrrd(scan, target):
+    """Stream only the open search input, without a second full-size image or source metadata."""
+    if scan.copy_blocked:
+        raise ValueError("A slice may be a screenshot or have text in the picture, or could not be "
+                         "checked. No file was saved.")
+    if scan.modality != "CT":
+        raise ValueError("Only CT scans can be saved this way. Ribprint reads every .nrrd as CT.")
+    hu = scan.hu
+    if hu.ndim != 3:
+        raise ValueError("This scan has color pictures, which may be pictures of a screen. No file was saved.")
+    short = (hu.min() >= -32768 and hu.max() <= 32767 and
+             all(np.array_equal(layer, layer.astype(np.int16)) for layer in hu))
+    dtype = "<i2" if short else "<f4"
+
+    def vector(values):
+        return "(" + ",".join(str(float(v)) for v in values) + ")"
+
+    axes = np.asarray(scan.direction).reshape(3, 3).T * np.asarray(scan.spacing[::-1])[:, None]
+    header = ("NRRD0005\n"
+              f"type: {'short' if short else 'float'}\n"
+              "dimension: 3\nspace: left-posterior-superior\n"
+              f"sizes: {' '.join(map(str, hu.shape[::-1]))}\n"
+              f"space directions: {' '.join(map(vector, axes))}\n"
+              f"space origin: {vector(scan.origin)}\n"
+              "endian: little\nencoding: gzip\n\n")
+    target.write(header.encode("ascii"))
+    with gzip.GzipFile(filename="", mode="wb", fileobj=target, mtime=0, compresslevel=3) as data:
+        for layer in hu:
+            data.write(np.ascontiguousarray(layer, dtype=dtype))
+
+
+@contextmanager
+def _new_file(out):
+    taken = f"{out.name} already exists. Choose another folder."
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():         # said before the long work, and made sure of after it
+        raise FileExistsError(taken)
+    tmp = tempfile.NamedTemporaryFile(dir=out.parent, suffix=".tmp", delete=False)
+    try:
+        with tmp:
+            yield tmp
+            tmp.flush()
+            os.fsync(tmp.fileno())       # a USB stick may be pulled out right after "Saved"
+        # Take the name first, which fails if it is in use, then put the complete file there.
+        # Not a hard link: USB sticks (FAT, exFAT) and many network folders have none.
+        try:
+            out.open("xb").close()
+        except FileExistsError:
+            raise FileExistsError(taken) from None
+        try:
+            os.replace(tmp.name, out)
+        except BaseException:
+            out.unlink()
+            raise
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+
+
+def save_nrrd(scan: Scan, dst: str) -> str:
+    out = Path(dst) / (safe_series_name(scan.description) + ".nrrd")
+    with _new_file(out) as target:
+        _write_nrrd(scan, target)
+    return str(out)
+
+
+def save_private_report(scan, dst, text):
+    """The caller supplies scrubbed report text. Keep only one DICOM slice at a time."""
+    import pydicom
+    out = Path(dst) / "ribprint private report with scan.zip"
+    missing = ""
+    with _new_file(out) as target, zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("report.txt", text)
+        with archive.open("scan.nrrd", "w", force_zip64=True) as image:
+            _write_nrrd(scan, image)
+        sources = scan.dicom_sources
+        clean = _dicom_cleaner()
+        copied = 0
+        for path, original in sources:
+            try:
+                ds = pydicom.dcmread(path)
+                if _file_mark(path, ds) != original:
+                    continue
+                why = clean(ds, os.path.basename(path))
+                if not why:
+                    buf = io.BytesIO()
+                    ds.save_as(buf)
+            except Exception:
+                continue
+            if why == "screenshot":
+                raise ValueError("A picture may contain text. No report was saved.")
+            if not why:
+                archive.writestr(f"DICOM/slice_{copied:05d}.dcm", buf.getbuffer(), zipfile.ZIP_DEFLATED)
+                copied += 1
+        if not sources:
+            missing = "The scan came from one file, so there are no DICOM files."
+        elif copied != len(sources):
+            missing = (f"The DICOM copy is incomplete. Only {copied} of {len(sources)} files could be "
+                       "checked and cleaned. Use scan.nrrd for the full pictures.")
+        archive.writestr("README.txt", nrrd_notice(scan) + "\nKnown patient details were removed.\n"
+                         "report.txt is the troubleshooting text. scan.nrrd holds the pictures as opened, "
+                         "without DICOM warnings. DICOM/ holds cleaned source images when available. "
+                         "Other series are left out.\n" + missing)
+    return str(out), missing
 
 
 def anonymize_volume_file(src: str, dst: str) -> str:
@@ -524,6 +673,30 @@ def _scrub(ds, new_uid) -> None:
     ds.PatientIdentityRemoved = "YES"
 
 
+def _dicom_cleaner():
+    from pydicom.uid import generate_uid
+    uids = {}
+
+    def new_uid(old):
+        old = str(old).strip()
+        if old not in uids:
+            uids[old] = generate_uid()
+        return uids[old]
+
+    def clean(ds, name):
+        try:
+            why = _skip_reason(ds, name)
+            if not why:
+                _scrub(ds, new_uid)
+                if "PixelData" not in ds:
+                    return "uncleanable"
+            return why
+        except (ValueError, TypeError, OverflowError, OSError):
+            return "uncleanable"
+
+    return clean
+
+
 def anonymize_dicom_folder(src: str, dst: str, summary: dict | None = None) -> int:
     """Copy a DICOM folder with everything that can identify the patient removed, so a
     scan can be shared with whoever does the printing. Returns the number of files
@@ -535,15 +708,7 @@ def anonymize_dicom_folder(src: str, dst: str, summary: dict | None = None) -> i
     If `summary` (a dict) is given, it gets "copied", "skipped" ({reason: count}) and
     "other_files" (files that aren't DICOM at all, like a CD's viewer program)."""
     import pydicom
-    from pydicom.uid import generate_uid
-    uids = {}
-
-    def new_uid(old):
-        old = str(old).strip()
-        if old not in uids:
-            uids[old] = generate_uid()
-        return uids[old]
-
+    clean = _dicom_cleaner()
     dest = Path(dst).resolve()
     if dest == Path(src).resolve() or (dest.exists() and any(dest.iterdir())):
         raise ValueError("Choose an empty folder for the anonymous copy so scans cannot be mixed.")
@@ -557,14 +722,7 @@ def anonymize_dicom_folder(src: str, dst: str, summary: dict | None = None) -> i
             except Exception:
                 other += 1
                 continue
-            try:
-                why = _skip_reason(ds, name)
-                if not why:
-                    _scrub(ds, new_uid)
-                    if "PixelData" not in ds:
-                        why = "uncleanable"
-            except (ValueError, TypeError, OverflowError, OSError):
-                why = "uncleanable"
+            why = clean(ds, name)
             if why:
                 skipped[why] = skipped.get(why, 0) + 1
                 continue

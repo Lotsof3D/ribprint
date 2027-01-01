@@ -21,7 +21,8 @@ class El {
   get parentElement() { return this.up = this.up || new El(); }
   append(...els) { this.children.push(...els); if (this.selectedIndex < 0) this.selectedIndex = 0; }
   addEventListener(name, fn) { (this.on[name] = this.on[name] || []).push(fn); }
-  setAttribute() {}
+  setAttribute(key, value) { this[key] = value; }
+  focus() { this.focused = true; }
   querySelector(q) { return this.found[q] = this.found[q] || new El(); }
   getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 }; }
   getContext() { return new Proxy({}, { get: () => () => ({ data: [] }), set: () => true }); }
@@ -44,8 +45,11 @@ function newPage(code) {
     find() { srv.labels = true; srv.kept = 2; srv.sealed = 3; srv.version++; },
     preview() { srv.model = { version: srv.now.version }; },
     export(b) { srv.model = srv.now.old; srv.exported = srv.version; srv.job.result = { folder: b.folder + "/x", files: ["print_model.3mf"], model: srv.pick, turned_down: [], stand: srv.stand }; },
+    nrrd() { srv.job.result = { message: "Saved CHEST.nrrd." }; },
+    private_report() { srv.job.error = "it already exists"; },
   };
-  const TASK = { open: "opening the scan", find: "finding tissues", preview: "building the 3D preview", export: "exporting" };
+  const TASK = { open: "opening the scan", find: "finding tissues", preview: "building the 3D preview", export: "exporting",
+    nrrd: "saving the scan", private_report: "saving the private report" };
   srv.finish = () => { const { path, body } = srv.now; finish[path](body); srv.now = null; srv.job.busy = false; };
   const answer = {
     status: () => ({ ...srv.job, compute: {}, progress: [null, ""], elapsed: 1, can_stop: srv.job.busy, has_scan: !!srv.folder, has_labels: !!srv.labels }),
@@ -61,6 +65,8 @@ function newPage(code) {
     model(b) { const changed = b.model !== srv.pick; srv.pick = b.model; if (changed) srv.model = null; return { changed, model: srv.pick, kept: false }; },
     dark_spots: () => ({ cartilage_cuts: [], cartilage_dark_not_cut: [], ...srv.dark }),
     undo: () => ({ undone: true, piece: 0, gen: 1 }),
+    report: () => ({ text: "plain report" }),
+    save_report: b => { srv.saved = b; return { file: "report.txt" }; },
     pick_folder: () => ({ available: true, folder: "C:/out" }),
     list_series: b => ({ series: (SERIES[b.folder] || []).map(uid => ({ uid, slices: 40, modality: "CT", description: uid })) }),
     stop() {
@@ -124,6 +130,61 @@ function newPage(code) {
 }
 
 const tests = {
+  async "public Copy and Save use edited text alone even when the private choice is expanded"(p) {
+    p.js("navigator.clipboard = { writeText(text) { this.copied = text; } }");
+    await p.click("#btnReport");
+    assert.equal(p.$("#privateReport").open, false);
+    await p.click("#btnProblemReport");
+    assert.equal(p.$("#privateReport").open, true);
+    p.$("#reportText").value = "my edits";
+    await p.click("#btnReportCopy");
+    assert.equal(p.js("navigator.clipboard.copied"), "my edits");
+    await p.click("#btnReportSave");
+    assert.deepEqual(p.srv.saved, { folder: "C:/out", text: "my edits" });
+    assert(!p.srv.asked.includes("do private_report") && !p.srv.asked.includes("do nrrd"));
+  },
+  async "a private report that can't be saved comes back as edited"(p) {
+    await p.click("#btnReport");
+    p.$("#reportText").value = "my edits";
+    const saving = p.click("#btnPrivateReport");
+    await p.step("private_report");
+    await saving;
+    assert.equal(p.$("#report").hidden, false);
+    assert.equal(p.$("#reportText").value, "my edits");
+    assert(p.$("#reportNote").textContent.includes("already exists"));
+  },
+  async "saving the scan waits for a 3D model being built, and is then done"(p) {
+    p.js("start('preview', {})");
+    await p.until(() => p.srv.job.busy);
+    p.srv.refuse.nrrd = "still working";
+    const saving = p.js("polling = false; start('nrrd', { folder: 'C:/out' })");
+    await p.until(() => p.srv.asked.includes("do nrrd"));
+    p.srv.refuse.nrrd = "";
+    p.srv.finish();
+    await p.step("nrrd");
+    await saving; await p.idle();
+    assert.equal(p.srv.asked.filter(a => a === "do nrrd").length, 2);
+    assert.equal(p.$("#notice").hidden, false);
+  },
+  async "File and Help work with arrows, skip disabled actions and return focus on Escape"(p) {
+    const key = key => p.$("#menus").onkeydown({ key, target: p.$("#fileButton"), preventDefault() {}, stopPropagation() {} });
+    p.js("st.info.open = false; enable()");
+    assert(p.$("#btnNrrd").disabled && p.$("#btnAnon").disabled && p.$("#privateReport").hidden);
+    key("ArrowUp");
+    assert(p.$("#menuQuit").focused);
+    p.$("#menus").onkeydown({ key: "ArrowUp", target: p.$("#menuQuit"), preventDefault() {}, stopPropagation() {} });
+    assert(p.$("#menuFile").focused);
+    key("ArrowRight");
+    assert(p.$("#fileMenu").hidden && !p.$("#helpMenu").hidden && p.$("#btnReport").focused);
+    key("Escape");
+    assert(p.$("#helpMenu").hidden && p.$("#helpButton").focused);
+    p.js("st.info.open = true; enable()");
+    assert(!p.$("#btnNrrd").disabled && !p.$("#btnAnon").disabled && !p.$("#privateReport").hidden);
+    p.click("#fileButton");
+    assert.equal(p.$("#fileButton")["aria-expanded"], "true");
+    p.click("#fileButton");
+    assert(p.$("#fileMenu").hidden);
+  },
   async "every scan starts as found, and the page says which model is shown and saved"(p) {
     const chosen = () => p.models.filter(r => r.checked).map(r => r.value).join(), said = q => p.$(q).hidden ? "" : p.$(q).textContent;
     const fixes = () => {
