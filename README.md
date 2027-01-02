@@ -200,7 +200,7 @@ or print the bone and the cartilage separately from the STLs.
 
 Checked in Bambu Studio 2.9, OrcaSlicer 2.5, PrusaSlicer 2.7 and UltiMaker Cura 5.14
 in December 2026, when the discs were still one part with the cartilage and the spinal canal
-was left empty. The two new parts are written the same way, but haven't been opened in these yet.
+was left empty. The two new parts are written the same way, but haven't been checked in each of these yet.
 
 ### A stand to show it on
 
