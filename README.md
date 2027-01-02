@@ -12,23 +12,35 @@ so check every model before printing.
 
 ## Why I made this
 
-I hurt my lower ribs in a fall, and it took over a year to get answers. Five scans were
-read as normal. A nerve block and physical therapy didn't help, and each time I went back,
-my doctor pointed to the radiology reports that said everything looked fine.
+**I felt the pop before I hit the floor.**
 
-Going back through my own scans with Claude's help, I saw what looked like a slipping rib.
-Then I found a slipping rib community on Reddit and learned that people were making 3D
-models of their ribs from their CT scans. Immediately, I thought about 3D printing mine.
-I found out how to turn a scan into a 3D file, but it took several steps: go here, convert
-the scan to NRRD, download this. I figured there needed to be an easier way.
+I'd slipped on a wet floor and hurt my lower ribs. It took over a year to get answers. I
+had X-rays, a CT and MRIs, five scans in all, and not one report explained the pain. A
+nerve block didn't help. Physical therapy didn't help. Every time I went back, my doctor
+pointed to the reports that said everything looked fine.
 
-My CT was done that January. If I'd had a printed model from it then, something I could put
-in my doctor's hands, I think it could have saved me a year of pain. In the end it was my
-doctor's hands-on exam (the "hooking" test) that felt the rib move and got me sent to a
-thoracic surgeon.
+So I got my scans and went through them myself, with Claude's help. The side that hurt
+didn't match the other side. It looked like slipping rib syndrome, so I went back and
+asked about it by name. My doctor hooked a few fingers under my ribs, pulled, and felt the
+rib move. Then a thoracic surgeon looked at an MRI that had been read as fine, and saw
+what looked like an abnormal rib.
 
-So I made ribprint, free for anyone, so you can turn your own CT scan into a model you can
-hold and take to your doctor. It doesn't diagnose anything. Only your doctor can do that.
+What still makes me mad is my CT from January 2026. I look at it now and I can see the
+injury clearly. But nobody hands your doctor your ribs. They hand over a report. If I'd
+walked in with a 3D print of that scan and said "right there," I think it could have saved
+me a year of pain and runaround.
+
+I run a 3D printing shop, so printing my ribs should have been the easy part. It wasn't.
+People in a slipping rib group on Reddit were making 3D models from their CT scans, but it
+took a pile of steps: go here, convert this, download that. When you're hurting, that's
+the last thing you need.
+
+So I built ribprint. Open your CT in it and you get a model of your ribs that you can
+print, hold and put in your doctor's hands. It's free for anyone.
+
+It doesn't diagnose anything. Only your doctor can do that. And if yours looks normal,
+that doesn't rule out a slipping rib: a CT is taken lying still, and a rib that only slips
+when you move can look fine on it. But you'll walk in with more than a report.
 
 ## Download (nothing else to install)
 
