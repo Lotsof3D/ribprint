@@ -2999,6 +2999,16 @@ def test_print_service_link_and_reveal_folder():
     shipped = links.PRINT_SERVICE_URL
     # a set address that fails the check would hide the link without a word: it must pass
     assert not shipped or links.print_service_url() == shipped, f"PRINT_SERVICE_URL fails the check: {shipped!r}"
+    # the order form, not the page about the app: lotsof3d.com/ribprint is that page, and begins the same way
+    order = "https://lotsof3d.com/ribprinted"
+    assert shipped == order, shipped
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name, start, end in (("README.md", "### No 3D printer?", "\n## "),
+                             (os.path.join("packaging", "release_notes.md"), "and a way to get your model printed.**", "\n\n")):
+        with open(os.path.join(root, name), encoding="utf-8") as f:
+            part = f.read().split(start, 1)[1].split(end, 1)[0]
+        assert re.findall(r"\]\((https://lotsof3d\.com[^)]*)\)", part) == [order], name
+        assert not re.search(r"lotsof3d\.com/ribprint(?![\w-])", part), name
     good = "https://example.com/print-request"
     for bad in ("", "http://example.com/x", "https://example.com/x?from=ribprint", "https://example.com/#a",
                 "https://user@example.com/", "javascript:alert(1)", "file:///etc/passwd", "https:///x"):

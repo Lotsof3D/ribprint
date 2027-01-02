@@ -11,7 +11,9 @@ details, version numbers or tracking codes). See server.App.open_print_service.
 # print_model.3mf (and report.json); nothing is uploaded by ribprint.
 # Leave it empty to hide the link (the "Reveal export folder" button still shows).
 # Must be a plain https address with no query string or fragment.
-PRINT_SERVICE_URL = "https://lotsof3d.com/ribprint"
+# /ribprinted is the order form. /ribprint is the page about the app (versions up to
+# 0.3.34 opened that address, when it still was the form): don't swap them back.
+PRINT_SERVICE_URL = "https://lotsof3d.com/ribprinted"
 PRINT_SERVICE_NAME = "Lotsof3D"
 
 
