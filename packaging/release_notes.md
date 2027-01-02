@@ -1,4 +1,35 @@
-### New in this version (since 0.3.33)
+### New in this version (since 0.3.34)
+
+**No more winding support up the middle of the spine.** Left empty, the spinal canal is a shaft up the middle of the spine. Slicers build a thin support inside it, all the way up, where you can't reach to take it out. ribprint now finds the canal and fills it in, as a part of its own, in both models. The openings at the sides, where the nerves leave the spine, stay open. To get it, open your scan again in this version and make a new model.
+
+* **It is the space, not the spinal cord.** A CT can't tell the cord from the fluid and fat around it, so this isn't the shape of the cord. It can't show a bulging disc, or a pressed cord or nerve.
+* After a search, **Last search** in step 1 says from where to where the canal was filled in. Where ribprint can't follow its walls, it leaves the canal open and names that stretch. Your slicer can still build supports there.
+* Now and then an automatic fix used to fill a stretch of the canal with bone by mistake, mostly in scans of the neck. Where ribprint finds the canal, it now undoes that and says how much it was, and where. If a vertebra is broken there, compare with the slices: bone pushed into the canal can look the same.
+* Press **Spine** above the 3D model to hide the bone of the spine and see the canal and the discs in it. That only changes what you see.
+* Don't want it? Uncheck **Spinal canal, filled in** in step 1 before you press **Find bone and cartilage**, or take it out afterwards with **Delete piece**.
+
+We tried it on 24 public research scans with the spinal cord already marked in them. The canal was found in 23 of them, and no wrong space was filled. In the other one, dye in the canal is as bright as bone and shows as bone. We also sliced a model made from a real scan: the support inside the spine was gone.
+
+**Every kind of tissue is now a part of its own.** The discs and the spinal canal are separate parts in `print_model.3mf`, next to bone, spine, cartilage, calcium and metal, so each can have its own filament. The file still suggests four filaments, for a printer that holds four. The README has [recommended colors](https://github.com/Lotsof3D/ribprint#recommended-colors).
+
+**If you print from the STL files:** the discs are no longer in `cartilage.stl`. Load `discs.stl` and `spinal_canal.stl` as well.
+
+**New: a display stand made to measure.** Check **Also make a display stand for this print** in step 4, and type the words you want on its base. It is a T-shaped stand that goes up inside the rib cage and is made to hold the print by its top pair of ribs only. Set the print size first: the stand fits only that size.
+
+* **Many models can't have one.** Of 60 public research scans, 7 to 9 got a stand, depending on the print size. In 17 of the 60, the top of the scan cuts into the first ribs or leaves them out. When no stand can be made, the message after the export says why, and your model's files are saved as usual.
+* So far it has only been fitted and tried on the computer. Check that the print sits firmly before you let go of it.
+
+**New: File and Help menus** at the top of the window. **Save scan copy without patient details…**, **Troubleshooting report…** and **Save log…** are there now, and no longer in step 4.
+
+**New: save your scan as one file.** **File → Save scan as one file (.nrrd)…** saves the open CT scan as one compressed file without patient details, which opens again in ribprint with the same images. It is still your scan: share it only privately with someone you trust, never on a public GitHub issue.
+
+**New: a problem report with your scan, only for when you are asked for it.** In **Help → Troubleshooting report…**, open **The maintainer asked for my scan** to save one ZIP with the report and your scan, with known patient details removed. ribprint doesn't send it anywhere. Share it only privately with someone you trust, never on a public GitHub issue. The ordinary report still has no scan in it.
+
+**Changed:** **Get this printed by Lotsof3D** opens the order form at its new address, [lotsof3d.com/ribprinted](https://lotsof3d.com/ribprinted).
+
+As always, a normal-looking model doesn't rule slipping rib out: a still CT can miss a rib that only slips when the body moves.
+
+### Earlier changes (0.3.34)
 
 **Better rib cartilage, for more people's scans.** The search had been tuned on too few people. In this version:
 
